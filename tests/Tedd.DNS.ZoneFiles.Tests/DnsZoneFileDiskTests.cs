@@ -12,7 +12,7 @@ public sealed class DnsZoneFileDiskTests
     /// <summary>A directory for the files of one test. Dispose deletes it.</summary>
     private sealed class TestDirectory : IDisposable
     {
-        // The full form of the path, as the reader gives it: a test root such as "D:\_temp/test-data" has mixed separators.
+        // The full form of the path, as the reader gives it: a test root such as "D:\a\_temp/test-data" has mixed separators.
         public string Root { get; } = System.IO.Path.GetFullPath(System.IO.Path.Combine(
             Environment.GetEnvironmentVariable("TEDD_DNS_TEST_ROOT") is { Length: > 0 } root ? root : System.IO.Path.Combine(System.IO.Path.GetTempPath(), "tedd-dns-tests"),
             "zone-files", Guid.NewGuid().ToString("N")));
