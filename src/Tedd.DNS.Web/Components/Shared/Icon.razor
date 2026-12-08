@@ -1,0 +1,10 @@
+<svg class="icon @Class" viewBox="0 0 24 24" aria-hidden="true" focusable="false">@((MarkupString)Icons.Get(Name))</svg>
+
+@code {
+    /// <summary>A name from <see cref="Icons"/>.</summary>
+    [Parameter, EditorRequired]
+    public string Name { get; set; } = "";
+
+    [Parameter]
+    public string? Class { get; set; }
+}

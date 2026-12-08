@@ -1,0 +1,428 @@
+# Install the Tedd.DNS server
+
+This document is about **the server**: the DNS server product with its web interface. If you want DNS in your own
+.NET program, you need **the libraries** and no installation: see [README.md](README.md#1-the-libraries).
+
+- [What you install](#what-you-install)
+- [First-time setup](#first-time-setup) (the same on all platforms)
+- [Windows](#windows)
+- [Docker](#docker)
+- [Kubernetes](#kubernetes)
+- [Configuration reference](#configuration-reference)
+- [Use the server in your network](#use-the-server-in-your-network)
+- [Update, backup, and problems](#update-backup-and-problems)
+
+## What you install
+
+| Component | Content | Use it when |
+|---|---|---|
+| `Tedd.DNS.Web` | DNS server and web interface in one process | Always, for the first server. |
+| `Tedd.DNS.ModularServer.Host` | DNS server only, a console program | You add more DNS nodes on the same database. |
+
+Both keep **all** configuration and data in one store. The program itself needs two values only: the storage module
+and its configuration string. The default is SQLite in one file.
+
+Ports:
+
+| Port | Protocol | Function |
+|---|---|---|
+| 53 | UDP and TCP | DNS |
+| 853 | TCP | DNS over TLS (off until you add a `tls://` listen endpoint) |
+| 5380 | TCP | Web interface, HTTP |
+| 5381 | TCP | Web interface, HTTPS with the certificate of the store (self-signed at first) |
+
+Passkeys and the sign-in with Google or Microsoft Entra ID work only over HTTPS or on `localhost`.
+
+## First-time setup
+
+1. Start the server. While no user exists, it writes a **setup key** to its log:
+
+   ```
+   First-time setup: no user exists. Open /setup in a browser and enter this setup key: XXXXX-XXXXX-XXXXX-XXXXX
+   ```
+
+   To select the key yourself, set the environment variable `TEDD_DNS_SETUP_KEY` before the first start. The log then
+   does not show the key.
+2. Open `http://<server>:5380`. The server sends you to `/setup`.
+3. Enter the setup key and create the first administrator. The password needs 10 characters or more.
+4. Sign in. The dashboard opens, and the server already forwards requests to its default upstream resolvers
+   (1.1.1.1, 1.0.0.1, 8.8.8.8). Change them in **Settings > DNS**.
+5. Add block lists in **Lists**, then [point your network to the server](#use-the-server-in-your-network).
+
+The setup key has no function after the first administrator exists.
+
+## Windows
+
+Requirement: Windows 10, Windows 11, or Windows Server 2019 and later, 64-bit.
+
+### 1. Build the program
+
+No binary download exists yet, so you build the program from the source. This needs the .NET 10 SDK and Git.
+
+```powershell
+winget install Microsoft.DotNet.SDK.10
+```
+
+```powershell
+git clone https://github.com/tedd/Tedd.DNS.git
+```
+
+```powershell
+dotnet publish Tedd.DNS/src/Tedd.DNS.Web -c Release -o C:\Tedd.DNS
+```
+
+The folder `C:\Tedd.DNS` now contains `Tedd.DNS.Web.exe`. A computer that only runs the program needs the
+ASP.NET Core Runtime 10 (`winget install Microsoft.DotNet.AspNetCore.10`), not the SDK.
+
+### 2. First start in a console
+
+Open PowerShell **as administrator** (port 53 needs it) and start the program from its own folder:
+
+```powershell
+cd C:\Tedd.DNS
+```
+
+```powershell
+.\Tedd.DNS.Web.exe
+```
+
+The console shows the setup key. Do the [first-time setup](#first-time-setup) at `http://localhost:5380`, then stop
+the program with Ctrl+C.
+
+The program finds its files and its default data folder relative to the current folder. If you start it from a
+different folder, add `--contentRoot C:\Tedd.DNS`.
+
+### 3. Install it as a Windows service
+
+The program contains the Windows service support of .NET. As a service it uses its own folder as the content root.
+
+```powershell
+New-Service -Name "Tedd.DNS" -DisplayName "Tedd.DNS" -Description "DNS server with web interface" -BinaryPathName "C:\Tedd.DNS\Tedd.DNS.Web.exe" -StartupType Automatic
+```
+
+```powershell
+Start-Service "Tedd.DNS"
+```
+
+The service runs as Local System by default. Its warnings and errors go to the Windows event log (log
+**Application**, source **Tedd.DNS.Web**).
+
+If you did not do the first-time setup in a console: a service has no console, so set the setup key yourself before
+the first start of the service.
+
+```powershell
+[Environment]::SetEnvironmentVariable("TEDD_DNS_SETUP_KEY", "<a long random text>", "Machine")
+```
+
+### 4. Open the firewall
+
+```powershell
+New-NetFirewallRule -DisplayName "Tedd.DNS (DNS, UDP)" -Direction Inbound -Protocol UDP -LocalPort 53 -Action Allow
+```
+
+```powershell
+New-NetFirewallRule -DisplayName "Tedd.DNS (DNS, TCP)" -Direction Inbound -Protocol TCP -LocalPort 53 -Action Allow
+```
+
+```powershell
+New-NetFirewallRule -DisplayName "Tedd.DNS (web interface)" -Direction Inbound -Protocol TCP -LocalPort 5380,5381 -Action Allow
+```
+
+### 5. Where the data is
+
+By default the store is the file `C:\Tedd.DNS\data\tedd-dns.db`. To keep the data outside the program folder, set the
+two storage values as machine environment variables and restart the service:
+
+```powershell
+[Environment]::SetEnvironmentVariable("TEDD_DNS_MODULE", "sqlite", "Machine")
+```
+
+```powershell
+[Environment]::SetEnvironmentVariable("TEDD_DNS_CONFIG", "C:\ProgramData\Tedd.DNS\tedd-dns.db", "Machine")
+```
+
+You can also edit `C:\Tedd.DNS\appsettings.json` (`Storage:Module`, `Storage:Config`), but a new publish to the same
+folder replaces that file.
+
+### If port 53 is in use
+
+Hyper-V, WSL, Docker Desktop, and Internet Connection Sharing put their own DNS on port 53 of their virtual network
+adapters. The server then cannot bind "all addresses". Find the owner of the port:
+
+```powershell
+Get-NetUDPEndpoint -LocalPort 53 | Select-Object LocalAddress, OwningProcess
+```
+
+Then let the server listen only on the address of your network adapter. Set it in **Settings > System**, or as a start
+argument of the service: `--Dns:Listen=192.168.1.2`.
+
+## Docker
+
+Requirement: Docker Engine 20.10 or later on Linux, or Docker Desktop.
+
+### 1. Build the image
+
+No published image exists yet. Docker can build directly from the repository:
+
+```bash
+docker build -t tedd-dns https://github.com/tedd/Tedd.DNS.git#main
+```
+
+The Dockerfile has three targets. The default is `web`, the DNS server with the web interface.
+
+| Target | Image content | Build |
+|---|---|---|
+| `web` (default) | DNS server and web interface | `docker build -t tedd-dns .` |
+| `server` | DNS server only (`Tedd.DNS.ModularServer.Host`) | `docker build -t tedd-dns-server --target server .` |
+| `simple` | The sample server `Tedd.DNS.SimpleDnsServer` | `docker build -t tedd-dns-simple --target simple .` |
+
+For `linux/arm64` (for example a Raspberry Pi 4 or 5 with a 64-bit system), build on the device itself, or use
+`docker buildx build --platform linux/arm64`.
+
+### 2. Start the container
+
+```bash
+docker run -d --name tedd-dns --restart unless-stopped \
+  -p 53:53/udp -p 53:53/tcp \
+  -p 5380:5380 -p 5381:5381 \
+  -v tedd-dns-data:/data \
+  tedd-dns
+```
+
+```bash
+docker logs tedd-dns
+```
+
+The log shows the setup key. Continue with the [first-time setup](#first-time-setup) at `http://<host>:5380`.
+
+- The store is `/data/tedd-dns.db` on the volume `tedd-dns-data`. The process runs as the user `app` (UID 1654), not
+  as root. If you mount a host folder in place of a named volume, give it to that user: `sudo chown 1654 /srv/tedd-dns`.
+- For DNS over TLS, add `-p 853:853` and a `tls://*:853` listen endpoint in **Settings > System**.
+
+### Docker Compose
+
+```yaml
+services:
+  tedd-dns:
+    image: tedd-dns
+    build: https://github.com/tedd/Tedd.DNS.git#main
+    restart: unless-stopped
+    ports:
+      - "53:53/udp"
+      - "53:53/tcp"
+      - "5380:5380"
+      - "5381:5381"
+    environment:
+      TEDD_DNS_SETUP_KEY: "<a long random text>"
+    volumes:
+      - tedd-dns-data:/data
+
+volumes:
+  tedd-dns-data:
+```
+
+### If port 53 is in use on the host
+
+On many Linux systems `systemd-resolved` listens on `127.0.0.53:53`, and Docker then cannot publish port 53 on all
+addresses. Publish on the address of the network adapter only:
+
+```bash
+docker run -d --name tedd-dns --restart unless-stopped \
+  -p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp \
+  -p 5380:5380 -p 5381:5381 -v tedd-dns-data:/data tedd-dns
+```
+
+Or turn the stub listener off: set `DNSStubListener=no` in `/etc/systemd/resolved.conf` and restart
+`systemd-resolved`.
+
+### Client addresses
+
+With published ports, Docker can replace the address of a client with the address of its own gateway. The
+functions for each client (groups, the restriction of a user to client addresses, the client column of the query log)
+then see one address for all devices. On Linux, host networking gives the server the real addresses:
+
+```bash
+docker run -d --name tedd-dns --restart unless-stopped --network host -v tedd-dns-data:/data tedd-dns
+```
+
+With host networking no `-p` option applies: the server uses ports 53, 5380, and 5381 of the host directly.
+
+### A database server as the store
+
+```bash
+docker run -d --name tedd-dns --restart unless-stopped \
+  -p 53:53/udp -p 53:53/tcp -p 5380:5380 -p 5381:5381 \
+  -e TEDD_DNS_MODULE=postgresql \
+  -e TEDD_DNS_CONFIG="Host=db.example.net;Database=tedddns;Username=tedddns;Password=<password>" \
+  tedd-dns
+```
+
+The server creates its tables in an empty database. See the [storage modules](#storage-modules).
+
+## Kubernetes
+
+The folder [`deploy/kubernetes`](deploy/kubernetes) contains one manifest for a single server with SQLite on a
+persistent volume. It is a starting point: it was written for this release but not applied to a cluster by the
+author, so examine it before you use it.
+
+### 1. Put the image in your registry
+
+No published image exists yet. Build the image and push it to a registry that your cluster can read:
+
+```bash
+docker build -t registry.example.net/tedd-dns:0.1.0 https://github.com/tedd/Tedd.DNS.git#main
+docker push registry.example.net/tedd-dns:0.1.0
+```
+
+Then replace the `image:` value in `deploy/kubernetes/tedd-dns.yaml`.
+
+### 2. Apply
+
+```bash
+kubectl create namespace tedd-dns
+kubectl -n tedd-dns create secret generic tedd-dns-setup --from-literal=key="$(openssl rand -hex 16)"
+kubectl apply -f deploy/kubernetes/tedd-dns.yaml
+```
+
+```bash
+kubectl -n tedd-dns get secret tedd-dns-setup -o jsonpath='{.data.key}' | base64 -d
+kubectl -n tedd-dns port-forward service/tedd-dns-web 5380:5380
+```
+
+Open `http://localhost:5380` and do the [first-time setup](#first-time-setup) with the key from the secret.
+
+### What the manifest does, and why
+
+| Part | Reason |
+|---|---|
+| `Deployment`, 1 replica, strategy `Recreate` | SQLite is one file on one volume. Two pods must not open it at the same time. |
+| `Dns__Listen: "*:1053"` and Service port 53 → 1053 | The container runs as a user that is not root. A port above 1024 needs no special right in any cluster. |
+| `securityContext.fsGroup: 1654` | Gives the user of the image write access to the volume. |
+| Service `tedd-dns` of type `LoadBalancer` with UDP and TCP | The address that your devices use as DNS server. A load balancer with both protocols on one address needs Kubernetes 1.26 or later and support in the load balancer (MetalLB has it). |
+| `externalTrafficPolicy: Local` | Keeps the source address of the client. Without it, all requests come from a node address and the functions for each client do not work. |
+| Service `tedd-dns-web` of type `ClusterIP` | The web interface. Put an Ingress or a Gateway with TLS before it. |
+| `TEDD_DNS_SETUP_KEY` from an optional secret | Without the secret, the key is in the log: `kubectl -n tedd-dns logs deploy/tedd-dns`. |
+
+If the web interface is behind an Ingress, tell the server which proxy it can trust, so that it reads the browser
+address from `X-Forwarded-For`: set the environment variable `Ui__TrustedProxies__0` to the address or the network of
+the Ingress controller pods, for example `10.42.0.0/16`.
+
+### More than one DNS node
+
+Use a database server as the store, then all nodes share the configuration, the lists, and the scripts. A change
+reaches the other nodes at their next synchronization poll (60 seconds by default).
+
+1. Set `TEDD_DNS_MODULE` and `TEDD_DNS_CONFIG` (from a secret) to a PostgreSQL, MySQL, or SQL Server database, and
+   remove the volume.
+2. Keep **one** replica of the `web` image for the web interface. The interface is Blazor Server: each browser keeps a
+   connection to one pod.
+3. Add DNS nodes with the `server` image and the same two storage values, as a second Deployment with as many replicas
+   as you need. Give each node its own name: `TEDD_DNS_NODE` from the pod name. Use `--listen "*:1053"` as argument.
+
+## Configuration reference
+
+The program reads only the values of this section. All other settings (upstream resolvers, lists, records, scripts,
+users, the certificate) are in the store, and you change them in the web interface.
+
+### `Tedd.DNS.Web`
+
+Each value can be a command-line argument (`--Dns:Listen=...`), an environment variable with `__` in place of `:`
+(`Dns__Listen`), or an entry in `appsettings.json`.
+
+| Value | Default | Meaning |
+|---|---|---|
+| `TEDD_DNS_MODULE` or `Storage:Module` | `sqlite` | The storage module. |
+| `TEDD_DNS_CONFIG` or `Storage:Config` | `data/tedd-dns.db` below the content root | The configuration string of the module. |
+| `TEDD_DNS_SETUP_KEY` or `SetupKey` | a random key in the log | The key for the first-time setup. |
+| `Dns:Enabled` | `true` | `false`: this process is the web interface only, and other processes are the DNS servers. |
+| `Dns:Listen` | the stored value, at first `*` | DNS listen endpoints for this process. See below. |
+| `Dns:DohListen` | the stored value, at first none | DNS over HTTPS endpoints for this process (`address:port`). |
+| `Dns:NodeName` | the computer name | The name of this server in a cluster. |
+| `Ui:HttpPort` | `5380` | HTTP port of the web interface. `0` turns it off. |
+| `Ui:HttpsPort` | `5381` | HTTPS port of the web interface. `0` turns it off. |
+| `Ui:HttpsRedirect` | `false` | Send HTTP requests to HTTPS. |
+| `Ui:TrustedProxies` | none | Addresses or networks of reverse proxies whose `X-Forwarded-*` headers are trusted. |
+
+The standard keys of ASP.NET Core (`ASPNETCORE_URLS`, `HTTP_PORTS`, `HTTPS_PORTS`, `Kestrel:Endpoints`) replace
+`Ui:HttpPort` and `Ui:HttpsPort` if you set them.
+
+### `Tedd.DNS.ModularServer.Host`
+
+```
+Tedd.DNS.ModularServer.Host --module <name> --config <text> [options]
+```
+
+| Option | Environment variable | Meaning |
+|---|---|---|
+| `-m`, `--module` | `TEDD_DNS_MODULE` | The storage module. Required. |
+| `-c`, `--config` | `TEDD_DNS_CONFIG` | The configuration string of the module. Required. |
+| `-l`, `--listen` | `TEDD_DNS_LISTEN` | DNS listen endpoints for this process. |
+| `--doh` | `TEDD_DNS_DOH` | DNS over HTTPS endpoints for this process. |
+| `--node` | `TEDD_DNS_NODE` | The name of this server in a cluster. |
+| `--set key=value` | | Store a configuration value before start. |
+| `--import-script <file>` | | Store a C# script file before start. |
+| `--stats <seconds>` | | Interval of the statistics line. `0` turns it off. |
+
+### Listen endpoints
+
+A list with commas between the entries.
+
+| Form | Meaning |
+|---|---|
+| `*` or `*:5300` | All addresses of the computer, IPv4 and IPv6, UDP and TCP. |
+| `192.168.1.2`, `192.168.1.2:5300`, `[fd00::2]:53` | One address. |
+| `if:eth0` | All addresses of one network interface. |
+| `udp://…`, `tcp://…` | One protocol only. |
+| `tls://*:853` | DNS over TLS with the certificate of the store. |
+
+Do not use port 5353: multicast DNS owns it.
+
+### Storage modules
+
+| Module | Configuration string | Example |
+|---|---|---|
+| `sqlite` | A file path or an SQLite connection string | `/data/tedd-dns.db` |
+| `filesystem` | A folder. All data is in files that you can read and edit. | `/var/lib/tedd-dns` |
+| `sqlserver` | A SQL Server connection string | `Server=sql.example.net;Database=TeddDns;User Id=tedddns;Password=…;Encrypt=true` |
+| `postgresql` | A PostgreSQL (Npgsql) connection string | `Host=db.example.net;Database=tedddns;Username=tedddns;Password=…` |
+| `mysql` | A MySQL or MariaDB (MySqlConnector) connection string | `Server=db.example.net;Database=tedddns;User ID=tedddns;Password=…` |
+
+The MySQL and PostgreSQL modules are not yet tested against a database server.
+
+## Use the server in your network
+
+The server has an effect only on the devices that send their DNS requests to it.
+
+- **All devices:** in the DHCP settings of your router, set the DNS server to the address of the Tedd.DNS server.
+  Devices get the new value when they renew their address.
+- **One device:** set the DNS server in the network settings of the device.
+
+Test from a different computer:
+
+```
+nslookup example.com 192.168.1.2
+```
+
+The request then shows in the query log of the web interface.
+
+## Update, backup, and problems
+
+**Update.** Make a backup first.
+
+- Windows: `Stop-Service "Tedd.DNS"`, then `git pull` and the same `dotnet publish` command to the same folder, then
+  `Start-Service "Tedd.DNS"`. Keep the data outside the program folder, or do not delete the `data` folder.
+- Docker: build the image again, then `docker rm -f tedd-dns` and the same `docker run` command. The volume keeps the data.
+- Kubernetes: push a new image tag and change `image:`.
+
+**Backup.** **Settings > Backup** exports the configuration data as one file and imports such a file. The file holds
+no password and no key. For a complete copy of an installation, copy the store itself (the database or the data
+folder) while the program is stopped.
+
+**Problems.**
+
+| Symptom | Cause and correction |
+|---|---|
+| "The listeners did not start" or a bind error for port 53 | A different program owns port 53. See the port 53 sections for [Windows](#if-port-53-is-in-use) and [Docker](#if-port-53-is-in-use-on-the-host). |
+| The browser warns about the certificate on port 5381 | The first certificate is self-signed. Import your own in **Settings > Certificate**. |
+| Passkeys or Google and Entra ID sign-in do not work | They need HTTPS with a name that the browser trusts, or `localhost`. |
+| All clients show the same address | A NAT step replaces the address. See [Client addresses](#client-addresses) and `externalTrafficPolicy: Local`. |

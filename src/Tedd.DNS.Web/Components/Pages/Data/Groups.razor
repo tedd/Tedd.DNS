@@ -1,0 +1,317 @@
+@page "/groups"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@implements IDisposable
+
+@inject DnsData Data
+@inject StoreWatcher Watcher
+@inject ToastService Toasts
+
+<PageTitle>Groups · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Groups</h1>
+        <p class="page-lead">A group is a set of blocking rules. Put clients in groups, then select for each domain rule and each list the groups that it applies to.</p>
+    </div>
+    <div class="page-actions">
+        <button type="button" class="btn btn-primary" @onclick="OpenAdd"><Icon Name="plus" /> Add group</button>
+    </div>
+</header>
+
+@if (loadError is not null)
+{
+    <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>The groups could not be read: @loadError</span></div>
+}
+
+<section class="card">
+    @if (groups is null)
+    {
+        <div class="card-body"><div class="skeleton" style="height:8rem"></div></div>
+    }
+    else
+    {
+        <div class="table-wrap">
+            <table class="table table-md">
+                <thead>
+                    <tr>
+                        <th class="cell-switch">On</th>
+                        <th>Name</th>
+                        <th>Description</th>
+                        <th class="num">Clients</th>
+                        <th class="num">Domain rules</th>
+                        <th class="num">Lists</th>
+                        <th><span class="sr-only">Actions</span></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (DnsGroup group in groups)
+                    {
+                        Usage usage = usageOf.GetValueOrDefault(group.Id);
+                        <tr class="@(group.Enabled ? "" : "row-disabled")" @key="(group.Id, version)">
+                            <td class="cell-switch">
+                                <Toggle Value="group.Enabled" ValueChanged="value => SetEnabledAsync(group, value)" Disabled="busy" Label="@($"Group {group.Name} is on")" />
+                            </td>
+                            <td>
+                                <strong>@group.Name</strong>
+                                @if (group.Id == DnsGroup.DefaultId)
+                                {
+                                    <span class="badge badge-accent" title="Every client that is not in the client list uses this group.">Default</span>
+                                }
+                            </td>
+                            <td class="muted">@group.Description</td>
+                            <td class="num">@usage.Clients.ToString("N0")</td>
+                            <td class="num">@usage.Rules.ToString("N0")</td>
+                            <td class="num">@usage.Lists.ToString("N0")</td>
+                            <td class="actions">
+                                <button type="button" class="btn btn-ghost btn-sm btn-icon" title="Edit" aria-label="@($"Edit the group {group.Name}")" @onclick="() => OpenEdit(group)"><Icon Name="edit" /></button>
+                                @if (group.Id != DnsGroup.DefaultId)
+                                {
+                                    <button type="button" class="btn btn-ghost btn-sm btn-icon" title="Delete" aria-label="@($"Delete the group {group.Name}")" @onclick="() => deleting = group"><Icon Name="trash" /></button>
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+        @if (groups.Count == 1)
+        {
+            <EmptyState Icon="groups" Title="Only the Default group exists" Text="One group is sufficient if all devices get the same rules. Add a group if some devices need other rules, for example the devices of children.">
+                <button type="button" class="btn btn-primary" @onclick="OpenAdd"><Icon Name="plus" /> Add group</button>
+            </EmptyState>
+        }
+        <div class="card-foot">
+            <Icon Name="info" />
+            <span>A group that is off has no effect: its rules and lists do not apply, and a client that is only in such groups gets no blocking.</span>
+        </div>
+    }
+</section>
+
+@if (editing is not null)
+{
+    <Modal Title="@(editing.Id.Length == 0 ? "Add group" : "Edit group")" OnClose="CloseEdit" CloseOnBackdrop="false">
+        <ChildContent>
+            <form id="group-form" @onsubmit="SaveAsync">
+                <div class="field">
+                    <label for="group-name">Name</label>
+                    <input id="group-name" class="input @(nameError is null ? "" : "invalid")" maxlength="60" autocomplete="off" @ref="nameInput" @bind="editName" @bind:event="oninput" disabled="@(editing.Id == DnsGroup.DefaultId)" aria-describedby="group-name-hint" />
+                    @if (nameError is not null)
+                    {
+                        <span class="field-error" role="alert">@nameError</span>
+                    }
+                    <p class="field-hint" id="group-name-hint">@(editing.Id == DnsGroup.DefaultId ? "The Default group keeps its name, because every client that is not in the client list uses it." : "For example \"Children\" or \"Guests\".")</p>
+                </div>
+                <div class="field">
+                    <label for="group-description">Description <span class="optional">optional</span></label>
+                    <input id="group-description" class="input" maxlength="200" autocomplete="off" @bind="editDescription" />
+                </div>
+                <Toggle @bind-Value="editEnabled">The group is on</Toggle>
+                @if (!editEnabled && editing.Id == DnsGroup.DefaultId)
+                {
+                    <div class="alert alert-warn" style="margin:1rem 0 0"><Icon Name="alert" /><span>With the Default group off, every client that is not in the client list gets no blocking.</span></div>
+                }
+            </form>
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="CloseEdit">Cancel</button>
+            <button type="submit" form="group-form" class="btn btn-primary" disabled="@busy">@(editing.Id.Length == 0 ? "Add group" : "Save")</button>
+        </Footer>
+    </Modal>
+}
+
+<ConfirmDialog Open="deleting is not null" Title="Delete group" ConfirmText="Delete" Danger="true" Busy="busy" OnConfirm="DeleteAsync" OnCancel="() => deleting = null"
+               Message="@(deleting is null ? null : $"Delete the group \"{deleting.Name}\"?")">
+    @if (deleting is not null)
+    {
+        Usage usage = usageOf.GetValueOrDefault(deleting.Id);
+        if (usage.Clients + usage.Rules + usage.Lists > 0)
+        {
+            <div class="alert alert-warn" style="margin-bottom:0">
+                <Icon Name="alert" />
+                <span>
+                    @usage.Clients.ToString("N0") clients, @usage.Rules.ToString("N0") domain rules and @usage.Lists.ToString("N0") lists use this group. They stay, but lose this group.
+                    A client that is left without a group gets no blocking. A rule or a list without a group has no effect.
+                </span>
+            </div>
+        }
+    }
+</ConfirmDialog>
+
+@code {
+    private readonly record struct Usage(int Clients, int Rules, int Lists);
+
+    private static readonly string[] Tokens =
+    [
+        DnsSyncTokens.ForKeyValue("ui.groups"), DnsSyncTokens.ForKeyValue("ui.clients"), DnsSyncTokens.ForKeyValue("ui.domains"), DnsSyncTokens.ForKeyValue("ui.lists"),
+    ];
+
+    private List<DnsGroup>? groups;
+    private Dictionary<string, Usage> usageOf = [];
+    private string? loadError;
+    private DnsGroup? editing, deleting;
+    private string editName = "", editDescription = "";
+    private bool editEnabled = true;
+    private string? nameError;
+    private bool busy, focusPending;
+    // A new number makes new table rows, so that a switch shows the stored state again after a change that failed.
+    private int version;
+    private ElementReference nameInput;
+
+    protected override async Task OnInitializedAsync()
+    {
+        Watcher.Changed += OnStoreChanged;
+        await LoadAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!focusPending) return;
+        focusPending = false;
+        try
+        {
+            await nameInput.FocusAsync();
+        }
+        catch (Exception e) when (e is JSException or JSDisconnectedException or InvalidOperationException or OperationCanceledException)
+        {
+            // The dialog works without the focus.
+        }
+    }
+
+    private async Task LoadAsync()
+    {
+        try
+        {
+            List<DnsGroup> all = await Data.GetGroupsAsync();
+            List<DnsClientEntry> clients = await Data.Clients.GetAllAsync();
+            List<DomainRule> rules = await Data.Domains.GetAllAsync();
+            List<SubscribedList> lists = await Data.Lists.GetAllAsync();
+            usageOf = all.ToDictionary(g => g.Id, g => new Usage(clients.Count(c => c.GroupIds.Contains(g.Id)), rules.Count(r => r.GroupIds.Contains(g.Id)), lists.Count(l => l.GroupIds.Contains(g.Id))));
+            groups = all;
+            loadError = null;
+        }
+        catch (Exception e)
+        {
+            loadError = e.Message;
+        }
+    }
+
+    // Another administrator, or another server of a cluster, changed the data.
+    private void OnStoreChanged(string token)
+    {
+        if (Array.IndexOf(Tokens, token) < 0) return;
+        _ = InvokeAsync(async () =>
+        {
+            await LoadAsync();
+            StateHasChanged();
+        });
+    }
+
+    private void OpenAdd() => Open(new DnsGroup());
+
+    private void OpenEdit(DnsGroup group) => Open(group);
+
+    private void Open(DnsGroup group)
+    {
+        editing = group;
+        editName = group.Name;
+        editDescription = group.Description;
+        editEnabled = group.Enabled;
+        nameError = null;
+        focusPending = group.Id != DnsGroup.DefaultId;
+    }
+
+    private void CloseEdit() => editing = null;
+
+    private async Task SaveAsync()
+    {
+        if (editing is null || busy || groups is null) return;
+        string name = editName.Trim();
+        bool isDefault = editing.Id == DnsGroup.DefaultId;
+        if (!isDefault)
+        {
+            nameError = name.Length == 0 ? "Enter a name."
+                : groups.Any(g => g.Id != editing.Id && string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)) ? "A group with this name exists."
+                : null;
+            if (nameError is not null) return;
+        }
+
+        busy = true;
+        try
+        {
+            bool isNew = editing.Id.Length == 0;
+            // The stored object is read again, so that a change that another person made in the meantime is not lost.
+            DnsGroup group = isNew ? new DnsGroup() : await Data.Groups.GetAsync(editing.Id) ?? new DnsGroup { Id = editing.Id, Name = editing.Name };
+            if (!isDefault) group.Name = name;
+            group.Description = editDescription.Trim();
+            group.Enabled = editEnabled;
+            await Data.Groups.SaveAsync(group);
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show(isNew ? $"The group \"{group.Name}\" was added." : $"The group \"{group.Name}\" was saved.");
+            editing = null;
+            await LoadAsync();
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The group was not saved: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private async Task SetEnabledAsync(DnsGroup shown, bool enabled)
+    {
+        if (busy) return;
+        busy = true;
+        try
+        {
+            DnsGroup group = await Data.Groups.GetAsync(shown.Id) ?? shown;
+            group.Enabled = enabled;
+            await Data.Groups.SaveAsync(group);
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show(enabled ? $"The group \"{group.Name}\" is on." : shown.Id == DnsGroup.DefaultId
+                ? "The Default group is off. Clients that are not in the client list get no blocking."
+                : $"The group \"{group.Name}\" is off.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The group did not change: " + e.Message);
+            version++;
+        }
+        finally
+        {
+            busy = false;
+        }
+        await LoadAsync();
+    }
+
+    private async Task DeleteAsync()
+    {
+        if (deleting is null || busy || deleting.Id == DnsGroup.DefaultId) return;
+        busy = true;
+        string id = deleting.Id, name = deleting.Name;
+        try
+        {
+            // The objects that use the group lose its identifier first. If a step fails, the group still exists and the delete can be repeated.
+            foreach (DnsClientEntry client in (await Data.Clients.GetAllAsync()).Where(c => c.GroupIds.RemoveAll(g => g == id) > 0)) await Data.Clients.SaveAsync(client);
+            foreach (DomainRule rule in (await Data.Domains.GetAllAsync()).Where(r => r.GroupIds.RemoveAll(g => g == id) > 0)) await Data.Domains.SaveAsync(rule);
+            foreach (SubscribedList list in (await Data.Lists.GetAllAsync()).Where(l => l.GroupIds.RemoveAll(g => g == id) > 0)) await Data.Lists.SaveAsync(list);
+            await Data.Groups.DeleteAsync(id);
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show($"The group \"{name}\" was deleted.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The group was not deleted: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+            deleting = null;
+        }
+        await LoadAsync();
+    }
+
+    public void Dispose() => Watcher.Changed -= OnStoreChanged;
+}

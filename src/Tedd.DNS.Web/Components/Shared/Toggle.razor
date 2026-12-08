@@ -1,0 +1,33 @@
+<label class="switch" title="@Title">
+    <input @key="version" type="checkbox" checked="@Value" disabled="@Disabled" @onchange="OnChange" aria-label="@(Label ?? Title)" />
+    <span class="switch-track"></span>
+    @if (ChildContent is not null)
+    {
+        <span>@ChildContent</span>
+    }
+</label>
+
+@code {
+    [Parameter] public bool Value { get; set; }
+    [Parameter] public EventCallback<bool> ValueChanged { get; set; }
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter] public string? Title { get; set; }
+    /// <summary>The accessible name, for a switch without visible text.</summary>
+    [Parameter] public string? Label { get; set; }
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+
+    private int version;
+
+    private async Task OnChange(ChangeEventArgs e)
+    {
+        bool requested = e.Value is true;
+        await ValueChanged.InvokeAsync(requested);
+        // The browser has moved the switch already. If the owner did not accept the value (a save failed, or the user
+        // did not confirm), a new element shows the real value again.
+        if (Value != requested)
+        {
+            version++;
+            StateHasChanged();
+        }
+    }
+}

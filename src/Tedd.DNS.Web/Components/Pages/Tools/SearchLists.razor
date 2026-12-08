@@ -1,0 +1,270 @@
+@page "/tools/search"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+
+@inject DnsData Data
+@inject GravityService Gravity
+@inject SettingsService Settings
+
+<PageTitle>Search lists · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Search lists</h1>
+        <p class="page-lead">Enter one domain. The page shows the rules and the subscribed lists that have it, and what the server does with it for each group.</p>
+    </div>
+</header>
+
+<div class="stack">
+    <section class="card">
+        <form class="card-body" @onsubmit="SearchAsync">
+            <div class="field" style="margin-bottom:0">
+                <label for="search-domain">Domain</label>
+                <div class="input-group">
+                    <input id="search-domain" class="input mono @(inputError is null ? "" : "invalid")" autocomplete="off" spellcheck="false" placeholder="ads.example.com" @bind="text" @bind:event="oninput" aria-describedby="search-domain-hint" />
+                    <button type="submit" class="btn btn-primary" disabled="@searching">
+                        @if (searching)
+                        {
+                            <span class="spinner" aria-hidden="true"></span>
+                        }
+                        else
+                        {
+                            <Icon Name="search" />
+                        }
+                        Search
+                    </button>
+                </div>
+                @if (inputError is not null)
+                {
+                    <span class="field-error" role="alert">@inputError</span>
+                }
+                <p class="field-hint" id="search-domain-hint">A full name such as <code>ads.example.com</code>. A list also matches when it has a parent domain (<code>example.com</code>). The search reads all lists, so it can take some seconds.</p>
+            </div>
+        </form>
+    </section>
+
+    @if (searchError is not null)
+    {
+        <div class="alert alert-danger" style="margin-bottom:0" role="alert"><Icon Name="alert" /><span>The search did not complete: @searchError</span></div>
+    }
+
+    @if (result is { } r)
+    {
+        @if (!Settings.IsBlockingActive)
+        {
+            <div class="alert alert-warn" style="margin-bottom:0"><Icon Name="shield-off" /><span>Blocking is off at this time, so the server blocks nothing. The results show what applies when blocking is on.</span></div>
+        }
+        @if (r.LocalRecords > 0)
+        {
+            <div class="alert" style="margin-bottom:0"><Icon Name="home" /><span><span class="mono">@r.Name</span> has @r.LocalRecords local DNS @(r.LocalRecords == 1 ? "record" : "records"). Local records answer before the blocking rules apply, so the result below has no effect for this name.</span></div>
+        }
+
+        <section class="card">
+            <div class="card-head">
+                <h2>Result for <span class="mono">@r.Name</span></h2>
+                <span class="spacer"></span>
+                <a class="btn btn-sm" href="@("queries?domain=" + Uri.EscapeDataString(r.Name))"><Icon Name="list" /> Query log</a>
+                <a class="btn btn-sm" href="@($"domains?domain={Uri.EscapeDataString(r.Name)}&kind=deny")"><Icon Name="ban" /> Deny rule</a>
+                <a class="btn btn-sm" href="@($"domains?domain={Uri.EscapeDataString(r.Name)}&kind=allow")"><Icon Name="check" /> Allow rule</a>
+            </div>
+            @if (r.Verdicts.Count == 0)
+            {
+                <div class="card-body"><p class="muted" style="margin:0">No group is on, so the server blocks nothing.</p></div>
+            }
+            else
+            {
+                <div>
+                    @foreach (DataGroupVerdict verdict in r.Verdicts)
+                    {
+                        <div class="verdict-row" @key="verdict.Group.Id">
+                            <span class="verdict-group" title="@verdict.Group.Name">@verdict.Group.Name</span>
+                            <span class="badge @DataDisplay.VerdictBadge(verdict.Kind)">@DataDisplay.VerdictLabel(verdict.Kind)</span>
+                            <span class="verdict-reason">@verdict.Reason</span>
+                        </div>
+                    }
+                </div>
+            }
+            <div class="card-foot">
+                <Icon Name="info" />
+                <span>The result is for a client that is in this one group. For a client in more than one group, an allow in one of its groups wins over a block in another.</span>
+            </div>
+        </section>
+
+        <section class="card">
+            <div class="card-head"><h2>Domain rules</h2><span class="card-sub">@r.Rules.Count.ToString("N0") of your rules match</span></div>
+            @if (r.Rules.Count == 0)
+            {
+                <div class="card-body"><p class="muted" style="margin:0">None of your rules on the page <a href="domains">Domains</a> matches this name.</p></div>
+            }
+            else
+            {
+                <div class="table-wrap">
+                    <table class="table table-md">
+                        <thead>
+                            <tr>
+                                <th>Rule</th>
+                                <th>Match</th>
+                                <th>Kind</th>
+                                <th>Groups</th>
+                                <th>State</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (DomainRule rule in r.Rules)
+                            {
+                                DataRuleForm form = DataBlocking.FormOf(rule, out string shown);
+                                <tr class="@(rule.Enabled ? "" : "row-disabled")" @key="rule.Id">
+                                    <td class="cell-domain">@shown</td>
+                                    <td>@(form switch { DataRuleForm.Exact => "Exact", DataRuleForm.Subdomains => "With subdomains", _ => "Regular expression" })</td>
+                                    <td><span class="badge @(rule.Kind == DomainKind.Deny ? "badge-blocked" : "badge-ok")">@(rule.Kind == DomainKind.Deny ? "Deny" : "Allow")</span></td>
+                                    <td><DataGroupBadges Groups="r.Groups" Ids="rule.GroupIds" EmptyTitle="A rule without a group has no effect." /></td>
+                                    <td>@(rule.Enabled ? "On" : "Off, no effect")</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+            @if (r.RuleErrors.Count > 0)
+            {
+                <div class="card-foot">
+                    <Icon Name="alert" />
+                    <div>
+                        These expressions could not be tested:
+                        <ul class="note-list">
+                            @foreach ((DomainRule rule, string error) in r.RuleErrors)
+                            {
+                                <li><span class="mono">@rule.Domain</span>: @error</li>
+                            }
+                        </ul>
+                    </div>
+                </div>
+            }
+        </section>
+
+        <section class="card">
+            <div class="card-head"><h2>Subscribed lists</h2><span class="card-sub">@r.Lists.Count.ToString("N0") of @r.ListCount.ToString("N0") lists have the name</span></div>
+            @if (r.Lists.Count == 0)
+            {
+                <div class="card-body"><p class="muted" style="margin:0">@(r.ListCount == 0 ? "No list is subscribed." : "No list has this name or one of its parent domains.")</p></div>
+            }
+            else
+            {
+                <div class="table-wrap">
+                    <table class="table table-md">
+                        <thead>
+                            <tr>
+                                <th>List</th>
+                                <th>Kind</th>
+                                <th>Entry of the list</th>
+                                <th>Groups</th>
+                                <th>State</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach ((SubscribedList list, string match) in r.Lists)
+                            {
+                                <tr class="@(list.Enabled ? "" : "row-disabled")" @key="list.Id">
+                                    <td>
+                                        <div class="cell-address">@list.Address</div>
+                                        @if (list.Comment.Length > 0)
+                                        {
+                                            <div class="cell-note">@list.Comment</div>
+                                        }
+                                    </td>
+                                    <td><span class="badge @(list.Kind == ListKind.Block ? "badge-blocked" : "badge-ok")">@(list.Kind == ListKind.Block ? "Block" : "Allow")</span></td>
+                                    <td class="cell-domain">
+                                        @match
+                                        @if (match != r.Name)
+                                        {
+                                            <div class="cell-note">a parent domain</div>
+                                        }
+                                    </td>
+                                    <td><DataGroupBadges Groups="r.Groups" Ids="list.GroupIds" EmptyTitle="A list without a group has no effect." /></td>
+                                    <td>@(list.Enabled ? "On" : "Off, no effect")</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </section>
+    }
+    else if (!searching && searchError is null)
+    {
+        <section class="card">
+            <EmptyState Icon="search" Title="Why is a domain blocked?" Text="Copy the domain from the query log, or type it, then select Search. The page tests your rules and reads every subscribed list." />
+        </section>
+    }
+</div>
+
+@code {
+    private sealed record Result(string Name, IReadOnlyList<DnsGroup> Groups, List<DomainRule> Rules, List<(DomainRule Rule, string Error)> RuleErrors,
+        List<(SubscribedList List, string Match)> Lists, int ListCount, List<DataGroupVerdict> Verdicts, int LocalRecords);
+
+    private string text = "";
+    private string? inputError, searchError;
+    private bool searching;
+    private Result? result;
+
+    /// <summary>A domain to search for at once, from a link.</summary>
+    [SupplyParameterFromQuery(Name = "domain")]
+    public string? QueryDomain { get; set; }
+
+    protected override void OnInitialized() => text = QueryDomain?.Trim() ?? "";
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        // The search reads every list, so it starts in the browser session only, not while the server makes the first HTML.
+        if (!firstRender || text.Length == 0) return;
+        await SearchAsync();
+        StateHasChanged();
+    }
+
+    /// <summary>The host name in a text. A person can paste a full web address; the host of that address is used.</summary>
+    private static string? ToName(string input)
+    {
+        input = input.Trim();
+        if (input.Contains("://", StringComparison.Ordinal) && Uri.TryCreate(input, UriKind.Absolute, out Uri? uri) && uri.Host.Length > 0) input = uri.Host;
+        return DnsData.ToHostName(input)?.ToLowerInvariant();
+    }
+
+    private async Task SearchAsync()
+    {
+        if (searching) return;
+        searchError = null;
+        if (ToName(text) is not { } name)
+        {
+            inputError = "Enter a domain name such as ads.example.com.";
+            return;
+        }
+        inputError = null;
+        text = name;
+        searching = true;
+        result = null;
+        // The page shows the spinner before the lists are read.
+        StateHasChanged();
+        try
+        {
+            List<DnsGroup> groups = await Data.GetGroupsAsync();
+            var rules = new List<DomainRule>();
+            var ruleErrors = new List<(DomainRule, string)>();
+            foreach (DomainRule rule in (await Data.Domains.GetAllAsync()).OrderBy(r => r.Kind).ThenBy(r => r.Domain, StringComparer.OrdinalIgnoreCase))
+            {
+                if (DataBlocking.Matches(rule, name, out string? error)) rules.Add(rule);
+                else if (error is not null) ruleErrors.Add((rule, error));
+            }
+            List<(SubscribedList List, string Match)> lists = await Gravity.SearchAsync(name);
+            int listCount = (await Data.Lists.GetAllAsync()).Count;
+            int localRecords = (await Data.Records.GetAllAsync()).Count(record => string.Equals(record.Name.Trim().TrimEnd('.'), name, StringComparison.OrdinalIgnoreCase));
+            result = new Result(name, groups, rules, ruleErrors, lists, listCount, DataBlocking.Evaluate(groups, rules, lists), localRecords);
+        }
+        catch (Exception e)
+        {
+            searchError = e.Message;
+        }
+        finally
+        {
+            searching = false;
+        }
+    }
+}

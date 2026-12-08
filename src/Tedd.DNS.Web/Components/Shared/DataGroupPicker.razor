@@ -1,0 +1,35 @@
+@using Tedd.DNS.Web.Services
+
+<div class="chips" role="group" aria-label="@Label">
+    @foreach (DnsGroup group in Groups)
+    {
+        bool on = Selected.Contains(group.Id);
+        <button type="button" class="chip @(on ? "on" : "")" aria-pressed="@(on ? "true" : "false")" title="@group.Description" @onclick="() => ToggleAsync(group.Id)">
+            @if (on)
+            {
+                <Icon Name="check" />
+            }
+            @group.Name
+            @if (!group.Enabled)
+            {
+                <span class="muted">(off)</span>
+            }
+        </button>
+    }
+</div>
+
+@code {
+    /// <summary>All groups that the user can select.</summary>
+    [Parameter, EditorRequired] public IReadOnlyList<DnsGroup> Groups { get; set; } = [];
+    /// <summary>The identifiers of the selected groups.</summary>
+    [Parameter, EditorRequired] public List<string> Selected { get; set; } = [];
+    [Parameter] public EventCallback<List<string>> SelectedChanged { get; set; }
+    [Parameter] public string Label { get; set; } = "Groups";
+
+    private Task ToggleAsync(string id)
+    {
+        // A new list in the order of the groups, so that the stored order does not depend on the order of the clicks.
+        List<string> next = [.. Groups.Select(g => g.Id).Where(g => g == id ? !Selected.Contains(g) : Selected.Contains(g))];
+        return SelectedChanged.InvokeAsync(next);
+    }
+}

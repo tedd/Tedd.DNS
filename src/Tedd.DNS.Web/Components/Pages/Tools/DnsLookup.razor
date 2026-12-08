@@ -1,0 +1,394 @@
+@page "/tools/lookup"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@using System.Diagnostics
+@using Tedd.DNS.Client
+@using Tedd.DNS.Client.Doh
+
+@inject DnsServerHost Host
+
+<PageTitle>DNS lookup · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>DNS lookup</h1>
+        <p class="page-lead">Send one DNS question to this server or to another server, and read the full answer. Use it to test a rule, a local record, or an upstream server.</p>
+    </div>
+</header>
+
+<div class="stack">
+    <section class="card">
+        <form class="card-body" @onsubmit="LookupAsync">
+            <div class="field-row">
+                <div class="field">
+                    <label for="lookup-name">Name</label>
+                    <input id="lookup-name" class="input mono @(nameError is null ? "" : "invalid")" autocomplete="off" spellcheck="false" placeholder="example.com" @bind="name" @bind:event="oninput" aria-describedby="lookup-name-hint" />
+                    @if (nameError is not null)
+                    {
+                        <span class="field-error" role="alert">@nameError</span>
+                    }
+                    <p class="field-hint" id="lookup-name-hint">A domain name. For the type PTR you can also type an IP address.</p>
+                </div>
+                <div class="field">
+                    <label for="lookup-type">Record type</label>
+                    <select id="lookup-type" class="select" @bind="type">
+                        @foreach (DnsRecordType option in DataDisplay.CommonTypes)
+                        {
+                            <option value="@option">@option.ToMnemonic()</option>
+                        }
+                    </select>
+                </div>
+            </div>
+            <div class="field-row">
+                <div class="field">
+                    <label for="lookup-server">Server</label>
+                    <select id="lookup-server" class="select" @bind="serverChoice">
+                        <option value="@ServerLocal" disabled="@(localEndPoint is null)">@(localEndPoint is null ? "This server (it has no DNS listener)" : $"This server ({localEndPoint})")</option>
+                        <option value="@ServerOther">Another server</option>
+                    </select>
+                </div>
+                @if (!UseLocal)
+                {
+                    <div class="field">
+                        <label for="lookup-address">Address of the server</label>
+                        <input id="lookup-address" class="input mono @(serverError is null ? "" : "invalid")" autocomplete="off" spellcheck="false" placeholder="@(transport == Transport.Https ? "https://dns.example/dns-query" : "9.9.9.9")" @bind="serverText" @bind:event="oninput" aria-describedby="lookup-address-hint" />
+                        <p class="field-hint" id="lookup-address-hint">
+                            @if (transport == Transport.Https)
+                            {
+                                <span>The full address of the service, for example <code>https://dns.quad9.net/dns-query</code>.</span>
+                            }
+                            else
+                            {
+                                <span>An IP address, with a port if it is not @(transport == Transport.Tls ? "853" : "53"): <code>192.168.1.1</code>, <code>192.168.1.1:5353</code>, <code>[2620:fe::fe]:53</code>.</span>
+                            }
+                        </p>
+                    </div>
+                }
+                <div class="field">
+                    <label for="lookup-transport">Transport</label>
+                    <select id="lookup-transport" class="select" @bind="transport">
+                        <option value="@Transport.Udp">UDP (TCP for a long answer)</option>
+                        <option value="@Transport.Tcp">TCP</option>
+                        <option value="@Transport.Tls">TLS (DNS over TLS)</option>
+                        <option value="@Transport.Https">HTTPS (DNS over HTTPS)</option>
+                    </select>
+                </div>
+            </div>
+            @if (serverError is not null)
+            {
+                <p class="field-error" role="alert">@serverError</p>
+            }
+            <div class="form-actions">
+                <label class="check" style="margin-bottom:0"><input type="checkbox" @bind="dnssec" /> Ask for DNSSEC records (DO flag)</label>
+                @if (transport is Transport.Tls or Transport.Https)
+                {
+                    <label class="check" style="margin-bottom:0" title="Use this for a server with a self-signed certificate, such as this server. The option applies to this one question only."><input type="checkbox" @bind="skipCertificateCheck" /> Do not check the certificate of the server</label>
+                }
+            </div>
+            <div class="form-actions" style="margin-top:1rem">
+                <button type="submit" class="btn btn-primary" disabled="@running">
+                    @if (running)
+                    {
+                        <span class="spinner" aria-hidden="true"></span>
+                    }
+                    else
+                    {
+                        <Icon Name="play" />
+                    }
+                    Look up
+                </button>
+                <span class="muted">The page waits at most @TimeLimitSeconds seconds for the answer.</span>
+            </div>
+        </form>
+    </section>
+
+    @if (failure is not null)
+    {
+        <div class="alert alert-danger" style="margin-bottom:0" role="alert">
+            <Icon Name="alert" />
+            <div>
+                <strong>No answer from @failedServer</strong>
+                <div>@failure</div>
+            </div>
+        </div>
+    }
+
+    @if (result is { } r)
+    {
+        DnsMessage message = r.Message;
+        <section class="card">
+            <div class="card-head">
+                <h2><span class="mono">@r.Question</span></h2>
+                <span class="spacer"></span>
+                <span class="badge @CodeBadge(message.ResponseCode)" title="@CodeHelp(message)">@message.ResponseCode.ToMnemonic()</span>
+            </div>
+            <div class="card-body">
+                <dl class="facts facts-tight">
+                    <dt>Result</dt>
+                    <dd>@CodeHelp(message)</dd>
+                    <dt>Server</dt>
+                    <dd class="mono">@r.Server</dd>
+                    <dt>Time</dt>
+                    <dd>@r.Milliseconds.ToString("0.0") ms</dd>
+                    <dt>Size</dt>
+                    <dd>@r.Length.ToString("N0") octets</dd>
+                    <dt>Flags</dt>
+                    <dd>
+                        <span class="flag-list">
+                            @foreach ((string flag, string meaning) in Flags(message))
+                            {
+                                <span class="badge" title="@meaning">@flag</span>
+                            }
+                        </span>
+                    </dd>
+                    @if (message.Edns is { } edns)
+                    {
+                        <dt>EDNS</dt>
+                        <dd class="mono">@edns.ToString()</dd>
+                    }
+                </dl>
+                @if (r.IsBlockedAnswer)
+                {
+                    <div class="alert alert-warn" style="margin:1rem 0 0"><Icon Name="shield" /><span>The address <span class="mono">0.0.0.0</span> or <span class="mono">::</span> is the answer that this server gives for a blocked domain. <a href="@("tools/search?domain=" + Uri.EscapeDataString(r.Name))">Find the rule or the list</a>.</span></div>
+                }
+            </div>
+        </section>
+
+        @RecordSection("Answer", message.Answers, message.ResponseCode == DnsResponseCode.NameError ? "The name does not exist, so there is no answer record." : "The answer has no record of this type.")
+        @if (message.Authorities.Count > 0)
+        {
+            @RecordSection("Authority", message.Authorities, "")
+        }
+        @if (message.Additionals.Count > 0)
+        {
+            @RecordSection("Additional", message.Additionals, "")
+        }
+    }
+    else if (failure is null && !running)
+    {
+        <section class="card">
+            <EmptyState Icon="globe" Title="No lookup yet" Text="Type a name and select Look up. The answer shows here with its records, its flags and the time that the server needed." />
+        </section>
+    }
+</div>
+
+@code {
+    private const int TimeLimitSeconds = 8;
+    private const string ServerLocal = "local", ServerOther = "other";
+
+    private enum Transport
+    {
+        Udp,
+        Tcp,
+        Tls,
+        Https,
+    }
+
+    private sealed record Result(string Name, string Question, string Server, DnsMessage Message, double Milliseconds, int Length, bool IsBlockedAnswer);
+
+    private string name = "", serverText = "", serverChoice = ServerOther;
+    private DnsRecordType type = DnsRecordType.A;
+    private Transport transport = Transport.Udp;
+    private bool dnssec, skipCertificateCheck, running;
+    private string? nameError, serverError, failure, failedServer;
+    private IPEndPoint? localEndPoint;
+    private Result? result;
+
+    protected override void OnInitialized()
+    {
+        localEndPoint = Host.Server is { } server ? DataDisplay.LocalQueryEndPoint(server) : null;
+        serverChoice = localEndPoint is null ? ServerOther : ServerLocal;
+    }
+
+    private bool UseLocal => serverChoice == ServerLocal;
+
+    private RenderFragment RecordSection(string title, List<DnsRecord> records, string emptyText) => @<section class="card">
+        <div class="card-head"><h2>@title</h2><span class="card-sub">@records.Count.ToString("N0") @(records.Count == 1 ? "record" : "records")</span></div>
+        @if (records.Count == 0)
+        {
+            <div class="card-body"><p class="muted" style="margin:0">@emptyText</p></div>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table class="table table-compact table-md">
+                    <thead>
+                        <tr>
+                            <th>Name</th>
+                            <th class="num">TTL</th>
+                            <th>Class</th>
+                            <th>Type</th>
+                            <th>Data</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (DnsRecord record in records)
+                        {
+                            <tr>
+                                <td class="cell-domain">@record.Name.ToString(trailingDot: true)</td>
+                                <td class="num" title="@BrowserClock.Duration(TimeSpan.FromSeconds(record.Ttl))">@record.Ttl</td>
+                                <td>@record.Class.ToMnemonic()</td>
+                                <td>@record.Type.ToMnemonic()</td>
+                                <td class="record-data">@record.Data.ToString()</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </section>;
+
+    /// <summary>Makes the question name. An IP address with the type PTR becomes its name under in-addr.arpa or ip6.arpa.</summary>
+    private bool TryGetName(out DnsName queryName)
+    {
+        string text = name.Trim();
+        if (type == DnsRecordType.PTR && IPAddress.TryParse(text, out IPAddress? address))
+        {
+            queryName = DnsClientExtensions.GetReverseName(address);
+            return true;
+        }
+        // A name with letters outside ASCII is changed to its "xn--" form. Other texts go to the parser as they are, so that "." works.
+        return DnsName.TryParse(DnsData.ToHostName(text) ?? text, out queryName) && text.Length > 0;
+    }
+
+    /// <summary>Makes the client for the selected server and transport.</summary>
+    /// <exception cref="FormatException">The address of the server is not valid; the message says why.</exception>
+    private (IDnsClient Client, string Label) CreateClient()
+    {
+        if (transport == Transport.Https)
+        {
+            Uri? endpoint;
+            if (UseLocal)
+            {
+                endpoint = Host.Server is { } server ? DataDisplay.LocalDohUrl(server) : null;
+                if (endpoint is null) throw new FormatException("This server has no DNS over HTTPS listener. Turn it on in the settings, or select another server.");
+            }
+            else if (!Uri.TryCreate(serverText.Trim(), UriKind.Absolute, out endpoint) || endpoint.Scheme != Uri.UriSchemeHttps)
+            {
+                throw new FormatException("For HTTPS, enter the full address of the service. It starts with https://.");
+            }
+            var options = new DohClientOptions { Endpoint = endpoint, Timeout = TimeSpan.FromSeconds(TimeLimitSeconds) };
+            if (skipCertificateCheck)
+                options.Handler = new SocketsHttpHandler { UseProxy = false, UseCookies = false, SslOptions = { RemoteCertificateValidationCallback = static (_, _, _, _) => true } };
+            return (new DohDnsClient(options), endpoint.ToString());
+        }
+
+        DnsTransportProtocol protocol = transport switch
+        {
+            Transport.Tcp => DnsTransportProtocol.Tcp,
+            Transport.Tls => DnsTransportProtocol.Tls,
+            _ => DnsTransportProtocol.Udp,
+        };
+        DnsServerAddress address;
+        if (UseLocal)
+        {
+            if (localEndPoint is null) throw new FormatException("This server has no DNS listener. Select another server.");
+            if (protocol == DnsTransportProtocol.Tls) throw new FormatException("For TLS, select \"Another server\" and enter the address and the port of the TLS listener, for example 127.0.0.1:853.");
+            address = new DnsServerAddress(localEndPoint, protocol);
+        }
+        else
+        {
+            string text = serverText.Trim();
+            if (text.Length == 0) throw new FormatException("Enter the address of the server.");
+            if (text.Contains("://", StringComparison.Ordinal)) throw new FormatException("Enter the IP address without \"://\". Select the transport in the list.");
+            // The parser takes the transport from a scheme, and with it the default port (853 for TLS).
+            address = DnsServerAddress.Parse($"{protocol.ToString().ToLowerInvariant()}://{text}");
+        }
+        var clientOptions = new DnsClientOptions { Attempts = 1, Timeout = TimeSpan.FromSeconds(3), TcpTimeout = TimeSpan.FromSeconds(5), FailoverOnServerFailure = false };
+        clientOptions.Servers.Add(address);
+        if (skipCertificateCheck) clientOptions.TlsCertificateValidationCallback = static (_, _, _, _) => true;
+        return (new DnsClient(clientOptions), address.ToString());
+    }
+
+    private async Task LookupAsync()
+    {
+        if (running) return;
+        nameError = serverError = failure = failedServer = null;
+        if (!TryGetName(out DnsName queryName))
+        {
+            nameError = type == DnsRecordType.PTR ? "Enter a domain name or an IP address." : "Enter a domain name such as example.com.";
+            return;
+        }
+        IDnsClient client;
+        string label;
+        try
+        {
+            (client, label) = CreateClient();
+        }
+        catch (Exception e) when (e is FormatException or ArgumentException)
+        {
+            serverError = e.Message;
+            return;
+        }
+
+        running = true;
+        result = null;
+        try
+        {
+            await using (client)
+            {
+                using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(TimeLimitSeconds));
+                byte[] query = DnsMessage.CreateQuery(queryName, type, DnsClass.IN, edns: true, dnssecOk: dnssec).ToArray();
+                byte[] buffer = new byte[DnsMessage.MaxLength];
+                long started = Stopwatch.GetTimestamp();
+                int length = await client.QueryAsync(query, buffer, limit.Token);
+                double milliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                DnsMessage message = DnsMessage.Parse(buffer.AsSpan(0, length));
+                bool blocked = UseLocal && message.Answers.Any(record => record.Data is ARecordData a && a.Address.Equals(IPAddress.Any) || record.Data is AaaaRecordData aaaa && aaaa.Address.Equals(IPAddress.IPv6Any));
+                string shownName = queryName.ToString(trailingDot: false);
+                result = new Result(shownName, $"{queryName.ToString(trailingDot: true)} {type.ToMnemonic()}", label, message, milliseconds, length, blocked);
+            }
+        }
+        catch (Exception e)
+        {
+            failedServer = label;
+            failure = e switch
+            {
+                DnsTimeoutException or OperationCanceledException => "The server did not answer in time. Check the address, the port and the transport, and that no firewall stops the question.",
+                DnsFormatException => "The server sent data that is not a DNS message: " + e.Message,
+                _ when IsCertificateError(e) => e.Message + " If the server has a self-signed certificate, such as this server, select \"Do not check the certificate of the server\".",
+                _ => e.Message,
+            };
+        }
+        finally
+        {
+            running = false;
+        }
+    }
+
+    /// <summary>True if the TLS handshake is the cause of an error. The transports put that error inside their own exception.</summary>
+    private static bool IsCertificateError(Exception? exception)
+    {
+        for (; exception is not null; exception = exception.InnerException)
+            if (exception is System.Security.Authentication.AuthenticationException) return true;
+        return false;
+    }
+
+    private static string CodeBadge(DnsResponseCode code) => code switch
+    {
+        DnsResponseCode.NoError => "badge-ok",
+        DnsResponseCode.NameError => "badge-local",
+        _ => "badge-blocked",
+    };
+
+    private static string CodeHelp(DnsMessage message) => message.ResponseCode switch
+    {
+        DnsResponseCode.NoError => message.Answers.Count > 0 ? "The server answered the question." : "The name exists, but the server has no record of this type for it.",
+        DnsResponseCode.NameError => "The name does not exist (NXDOMAIN).",
+        DnsResponseCode.ServerFailure => "The server could not get an answer (SERVFAIL). The cause can be an upstream server that does not reply, or a DNSSEC error.",
+        DnsResponseCode.Refused => "The server refused the question (REFUSED). The cause can be a rate limit, or that no script handles the request.",
+        DnsResponseCode.FormatError => "The server did not understand the question (FORMERR).",
+        DnsResponseCode.NotImplemented => "The server does not support this kind of question (NOTIMP).",
+        _ => "The server answered with the code " + message.ResponseCode.ToMnemonic() + ".",
+    };
+
+    private static IEnumerable<(string Flag, string Meaning)> Flags(DnsMessage message)
+    {
+        if (message.IsResponse) yield return ("QR", "This message is a response.");
+        if (message.IsAuthoritative) yield return ("AA", "Authoritative answer: the server holds this data itself.");
+        if (message.IsTruncated) yield return ("TC", "Truncated: the answer did not fit in the message.");
+        if (message.RecursionDesired) yield return ("RD", "Recursion desired: the question asked the server to find the answer.");
+        if (message.RecursionAvailable) yield return ("RA", "Recursion available: the server finds answers at other servers.");
+        if (message.AuthenticData) yield return ("AD", "Authentic data: the server verified the answer with DNSSEC.");
+        if (message.CheckingDisabled) yield return ("CD", "Checking disabled: DNSSEC validation was turned off for this question.");
+    }
+}

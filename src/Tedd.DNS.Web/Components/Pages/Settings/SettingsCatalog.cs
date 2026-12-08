@@ -1,0 +1,66 @@
+using Tedd.DNS.Modular;
+using Tedd.DNS.Web.Services;
+
+namespace Tedd.DNS.Web.Components.Pages.SettingsPages;
+
+/// <summary>The description of a configuration key that the DNS server, a built-in script, or the web interface reads.</summary>
+/// <param name="Default">The value that applies when the key is absent, as text for display.</param>
+/// <param name="Page">The address of the settings page that edits the key.</param>
+/// <param name="Secret">True: the value is never shown, and only its own page changes it.</param>
+public sealed record SettingsKeyInfo(string Key, string Description, string Default, string Page, string PageName, bool Secret = false);
+
+/// <summary>The known configuration keys, for the page that shows all settings.</summary>
+public static class SettingsCatalog
+{
+    private const string SystemPage = "settings", DnsPage = "settings/dns", BlockingPage = "settings/blocking", PrivacyPage = "settings/privacy", SignInPage = "settings/signin", CertificatePage = "settings/certificate";
+
+    public static IReadOnlyList<SettingsKeyInfo> All { get; } =
+    [
+        new(DnsConfigKeys.Listen, "The addresses that the DNS servers listen on, separated by commas, spaces, or line breaks: \"*\", an address, \"address:port\", \"[IPv6 address]:port\", or \"if:name\" for a network interface, with \"udp://\", \"tcp://\" or \"tls://\" in front for one transport. A change starts the listeners again. A wrong value stops all DNS answers. The page System shows the open listeners; only this page changes the key.", DnsConfigKeys.DefaultListen, SystemPage, "System"),
+        new(DnsConfigKeys.DohListen, "The addresses of DNS over HTTPS: \"address:port\" or \"*:port\", separated like server.listen. Empty: no DNS over HTTPS. The page System shows the open addresses; only this page changes the key.", "(none)", SystemPage, "System"),
+        new(DnsConfigKeys.Upstreams, "The upstream DNS servers in order of use, separated by commas or spaces: an address with an optional port, \"tcp://address\", \"tls://address#name\", or an https address for DNS over HTTPS.", DnsConfigKeys.DefaultUpstreams, DnsPage, "DNS"),
+        new(DnsConfigKeys.SyncSeconds, "The time in seconds between two looks of a DNS server at the store for changes (1 to 86400).", "60", DnsPage, "DNS"),
+        new(DnsConfigKeys.Unhandled, "The answer for a request that no script handled: \"refused\", \"servfail\", or \"drop\".", "refused", DnsPage, "DNS"),
+        new(DnsConfigKeys.Certificate, "The TLS certificate with its private key (PKCS #12, base64).", "(created at the first start)", CertificatePage, "Certificate", Secret: true),
+        new(DnsConfigKeys.CacheEnabled, "\"true\" or \"false\": the cache for the answers of the upstream servers.", "true", DnsPage, "DNS"),
+        new(DnsConfigKeys.CacheMaxEntries, "The largest number of answers in the cache (16 or more).", "100000", DnsPage, "DNS"),
+        new(DnsConfigKeys.LogEnabled, "\"true\" or \"false\": the query log.", "true", PrivacyPage, "Privacy and log"),
+        new(DnsConfigKeys.LogFlushSeconds, "The time in seconds after which a DNS server stores the log records that it holds in memory (1 to 3600).", "5", PrivacyPage, "Privacy and log"),
+        new(DnsConfigKeys.LogBufferBytes, "The size of one log buffer in bytes (65823 to 67108864).", "262144", PrivacyPage, "Privacy and log"),
+        new(DnsConfigKeys.LogResponseBytes, "The largest response in bytes that the log stores in full (0 to 65535). Of a longer response, only the header is stored.", "512", PrivacyPage, "Privacy and log"),
+        new(DnsConfigKeys.LogRetentionDays, "The age in days at which a DNS server deletes log data. 0 keeps the data.", "30", PrivacyPage, "Privacy and log"),
+        new(UiConfigKeys.BlockingEnabled, "\"true\" or \"false\": the built-in blocking script blocks.", "true", BlockingPage, "Blocking"),
+        new(UiConfigKeys.BlockingDisabledUntil, "With blocking off: the time (Unix seconds) at which blocking is on again. 0 or absent: off until it is turned on.", "0", BlockingPage, "Blocking"),
+        new(UiConfigKeys.BlockingMode, "The answer for a blocked name: \"null\", \"nxdomain\", \"nodata\", or \"ip\".", "null", BlockingPage, "Blocking"),
+        new(UiConfigKeys.BlockingIPv4, "The IPv4 address for the blocking mode \"ip\".", "0.0.0.0", BlockingPage, "Blocking"),
+        new(UiConfigKeys.BlockingIPv6, "The IPv6 address for the blocking mode \"ip\".", "::", BlockingPage, "Blocking"),
+        new(UiConfigKeys.BlockingTtl, "The time to live of a blocked answer in seconds (0 to 86400).", "2", BlockingPage, "Blocking"),
+        new(UiConfigKeys.ConditionalForwarding, "Conditional forwarding: one rule for each line, \"domain=server[,server]\". A line that starts with \"#\" is a comment.", "(none)", DnsPage, "DNS"),
+        new(UiConfigKeys.RateLimitCount, "The largest number of requests of one client in each time window. 0 turns the limit off.", "0", DnsPage, "DNS"),
+        new(UiConfigKeys.RateLimitSeconds, "The length of the rate limit window in seconds (1 to 86400).", "60", DnsPage, "DNS"),
+        new(UiConfigKeys.ListUpdateHours, "The interval of the automatic list update in hours. 0 turns it off.", "168", BlockingPage, "Blocking"),
+        new(UiConfigKeys.GoogleEnabled, "\"true\" or \"false\": sign-in through Google.", "false", SignInPage, "Sign-in"),
+        new(UiConfigKeys.GoogleClientId, "The client ID of the Google OAuth client.", "(none)", SignInPage, "Sign-in"),
+        new(UiConfigKeys.GoogleClientSecret, "The client secret of the Google OAuth client, encrypted.", "(none)", SignInPage, "Sign-in", Secret: true),
+        new(UiConfigKeys.EntraEnabled, "\"true\" or \"false\": sign-in through Microsoft Entra ID.", "false", SignInPage, "Sign-in"),
+        new(UiConfigKeys.EntraTenantId, "The tenant of Microsoft Entra ID: its GUID or a domain name of it.", "(none)", SignInPage, "Sign-in"),
+        new(UiConfigKeys.EntraClientId, "The application (client) ID of the app registration in Microsoft Entra ID.", "(none)", SignInPage, "Sign-in"),
+        new(UiConfigKeys.EntraClientSecret, "The client secret of the app registration in Microsoft Entra ID, encrypted.", "(none)", SignInPage, "Sign-in", Secret: true),
+        new(UiConfigKeys.SsoAutoCreate, "\"true\" or \"false\": the first sign-in through Google or Entra ID can create a user.", "false", SignInPage, "Sign-in"),
+        new(UiConfigKeys.SsoAllowedDomains, "The e-mail domains for which a first sign-in can create a user, separated by commas.", "(none)", SignInPage, "Sign-in"),
+        new(UiConfigKeys.PasswordSignIn, "\"true\" or \"false\": the sign-in page shows the password form.", "true", SignInPage, "Sign-in"),
+        new(UiConfigKeys.PasskeySignIn, "\"true\" or \"false\": the sign-in page offers passkeys.", "true", SignInPage, "Sign-in"),
+    ];
+
+    private static readonly Dictionary<string, SettingsKeyInfo> ByKey = All.ToDictionary(info => info.Key, StringComparer.Ordinal);
+
+    public static SettingsKeyInfo? Find(string key) => ByKey.GetValueOrDefault(key);
+
+    /// <summary>
+    /// True if the value must not show: a known secret, a value that <see cref="SettingsService.SetSecretAsync"/>
+    /// encrypted, or a key whose name says that it holds a secret.
+    /// </summary>
+    public static bool IsSecret(string key, string? value = null) =>
+        Find(key) is { Secret: true } || value?.StartsWith("protected:", StringComparison.Ordinal) == true
+        || key.Contains("secret", StringComparison.OrdinalIgnoreCase) || key.Contains("password", StringComparison.OrdinalIgnoreCase) || key.Contains("privatekey", StringComparison.OrdinalIgnoreCase);
+}

@@ -1,0 +1,404 @@
+@page "/tools/network"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@implements IDisposable
+@using System.Net.NetworkInformation
+@using System.Net.Sockets
+
+@inject DnsServerHost Host
+@inject DnsData Data
+@inject QueryLogIndex Log
+@inject UserContext CurrentUser
+@inject BrowserClock Clock
+
+<PageTitle>Network · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Network</h1>
+        <p class="page-lead">The addresses of this server, the address of your browser as the server sees it, and the clients that sent DNS requests.</p>
+    </div>
+    <div class="page-actions">
+        <button type="button" class="btn" disabled="@loading" @onclick="LoadAsync"><Icon Name="refresh" /> Refresh</button>
+    </div>
+</header>
+
+@if (loadError is not null)
+{
+    <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>Not all data could be read: @loadError</span></div>
+}
+
+<div class="stack">
+    <div class="grid grid-2">
+        <section class="card">
+            <div class="card-head"><h2>Your browser</h2></div>
+            <div class="card-body">
+                <dl class="facts facts-tight">
+                    <dt>Address</dt>
+                    <dd class="mono">@(CurrentUser.RemoteAddress ?? "not known")</dd>
+                    @if (browserAddress is not null)
+                    {
+                        <dt>Client entry</dt>
+                        <dd>
+                            @if (browserEntry is null)
+                            {
+                                <span>none, so the Default group applies</span>
+                            }
+                            else
+                            {
+                                <span class="mono">@browserEntry.Address</span>
+                                @if (browserEntry.Comment.Length > 0)
+                                {
+                                    <span class="muted"> · @browserEntry.Comment</span>
+                                }
+                            }
+                        </dd>
+                        <dt>Groups</dt>
+                        <dd><DataGroupBadges Groups="groups" Ids="@(browserEntry?.GroupIds ?? [DnsGroup.DefaultId])" EmptyTitle="The server blocks nothing for this client." /></dd>
+                        <dt>Queries in the log</dt>
+                        <dd>
+                            @if (browserSeen is null)
+                            {
+                                <span>none. This device does not use this server for DNS, or its requests come from another address.</span>
+                            }
+                            else
+                            {
+                                <a href="@("queries?client=" + Uri.EscapeDataString(browserSeen.Address))">@browserSeen.Queries.ToString("N0")</a>
+                                <span class="muted"> · last @BrowserClock.Relative(browserSeen.LastSeen)</span>
+                            }
+                        </dd>
+                    }
+                </dl>
+                <p class="field-hint" style="margin-top:.8rem">This is the address of the connection to the web interface. If a proxy or a router with address translation is between you and the server, it is the address of that device.</p>
+            </div>
+        </section>
+
+        <section class="card">
+            <div class="card-head"><h2>DNS listeners</h2></div>
+            <div class="card-body">
+                @if (Host.Server is not { } server)
+                {
+                    <p class="muted" style="margin:0">@(Host.IsEnabled ? "The DNS server starts." : "This process does not answer DNS requests (Dns:Enabled = false). Separate server processes use the same store.")</p>
+                }
+                else
+                {
+                    @if (server.ListenerError is { } listenerError)
+                    {
+                        <div class="alert alert-danger"><Icon Name="alert" /><span>The listeners did not start: @listenerError</span></div>
+                    }
+                    <dl class="facts facts-tight">
+                        <dt>DNS (UDP, TCP, TLS)</dt>
+                        <dd>
+                            @if (listeners.Count == 0)
+                            {
+                                <span class="badge badge-blocked">none</span>
+                            }
+                            else
+                            {
+                                <span class="chips">
+                                    @foreach (IPEndPoint listener in listeners)
+                                    {
+                                        <span class="badge mono">@listener</span>
+                                    }
+                                </span>
+                            }
+                        </dd>
+                        <dt>DNS over HTTPS</dt>
+                        <dd>
+                            @if (server.DohUrls.Count == 0)
+                            {
+                                <span class="muted">off</span>
+                            }
+                            else
+                            {
+                                <span class="chips">
+                                    @foreach (string url in server.DohUrls)
+                                    {
+                                        <span class="badge mono">@(url + DataDisplay.DohPath)</span>
+                                    }
+                                </span>
+                            }
+                        </dd>
+                        @if (serviceAddresses.Count > 0)
+                        {
+                            <dt>Use as DNS server</dt>
+                            <dd>
+                                <span class="chips">
+                                    @foreach (string address in serviceAddresses)
+                                    {
+                                        <span class="badge badge-accent mono">@address</span>
+                                    }
+                                </span>
+                            </dd>
+                        }
+                    </dl>
+                    @if (serviceAddresses.Count > 0)
+                    {
+                        <p class="field-hint" style="margin-top:.8rem">Enter one of the addresses in the last row as the DNS server in your router or in the network settings of a device.@(servicePort == 53 ? "" : $" The server listens on port {servicePort}, not on the normal port 53; most devices can use port 53 only.")</p>
+                    }
+                }
+            </div>
+        </section>
+    </div>
+
+    <section class="card">
+        <div class="card-head"><h2>Network interfaces</h2><span class="card-sub">of the machine that runs the web interface</span></div>
+        @if (interfaces is null)
+        {
+            <div class="card-body"><div class="skeleton" style="height:6rem"></div></div>
+        }
+        else if (interfaces.Count == 0)
+        {
+            <div class="card-body"><p class="muted" style="margin:0">The operating system gave no network interface.</p></div>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table class="table table-lg">
+                    <thead>
+                        <tr>
+                            <th>Interface</th>
+                            <th>State</th>
+                            <th>Addresses</th>
+                            <th>Gateway</th>
+                            <th>DNS servers</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (Nic nic in interfaces)
+                        {
+                            <tr class="@(nic.IsUp ? "" : "row-disabled")" @key="nic.Id">
+                                <td>
+                                    <strong>@nic.Name</strong>
+                                    <div class="cell-note">@nic.Description</div>
+                                    @if (nic.Mac.Length > 0)
+                                    {
+                                        <div class="cell-note mono">@nic.Mac</div>
+                                    }
+                                </td>
+                                <td><span class="badge @(nic.IsUp ? "badge-ok" : "badge-muted")">@(nic.IsUp ? "Up" : nic.Status)</span><div class="cell-note">@nic.Type</div></td>
+                                <td class="mono">
+                                    @foreach (string address in nic.Addresses)
+                                    {
+                                        <div>@address</div>
+                                    }
+                                </td>
+                                <td class="mono">
+                                    @foreach (string gateway in nic.Gateways)
+                                    {
+                                        <div>@gateway</div>
+                                    }
+                                </td>
+                                <td class="mono">
+                                    @foreach (string dns in nic.DnsServers)
+                                    {
+                                        <div>@dns</div>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </section>
+
+    <section class="card">
+        <div class="card-head">
+            <h2>Clients in the query log</h2>
+            @if (summary is not null)
+            {
+                <span class="card-sub">@summary.Clients.Count.ToString("N0") addresses in @(summary.IsPartial ? $"the newest {summary.Scanned:N0} of {summary.Total:N0}" : summary.Scanned.ToString("N0")) queries</span>
+            }
+        </div>
+        @if (summary is null)
+        {
+            <div class="card-body"><div class="skeleton" style="height:6rem"></div></div>
+        }
+        else if (summary.Clients.Count == 0)
+        {
+            <EmptyState Icon="clients" Title="No client yet" Text="No DNS request is in the query log. Set this server as the DNS server of a device, then load this page again.">
+                <button type="button" class="btn btn-primary" disabled="@loading" @onclick="LoadAsync"><Icon Name="refresh" /> Refresh</button>
+            </EmptyState>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table class="table table-compact table-lg">
+                    <thead>
+                        <tr>
+                            <th>Address</th>
+                            <th>Client entry</th>
+                            <th>Groups</th>
+                            <th class="num">Queries</th>
+                            <th class="num">Blocked</th>
+                            <th>Last seen</th>
+                            <th><span class="sr-only">Actions</span></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (DataClientSeen seen in summary.Clients.Skip(page * PageSize).Take(PageSize))
+                        {
+                            DnsClientEntry? entry = DataClientActivity.FindEntry(entries, seen.Client);
+                            <tr @key="seen.Address">
+                                <td class="mono nowrap">
+                                    <a href="@("queries?client=" + Uri.EscapeDataString(seen.Address))" title="Show the queries of this client">@seen.Address</a>
+                                    @if (seen.Address == browserAddress?.ToString())
+                                    {
+                                        <span class="badge badge-accent">you</span>
+                                    }
+                                </td>
+                                <td>
+                                    @if (entry is null)
+                                    {
+                                        <span class="muted">none</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="mono">@entry.Address</span>
+                                        @if (entry.Comment.Length > 0)
+                                        {
+                                            <div class="cell-note">@entry.Comment</div>
+                                        }
+                                    }
+                                </td>
+                                <td><DataGroupBadges Groups="groups" Ids="@(entry?.GroupIds ?? [DnsGroup.DefaultId])" EmptyTitle="The server blocks nothing for this client." /></td>
+                                <td class="num">@seen.Queries.ToString("N0")</td>
+                                <td class="num">@seen.Blocked.ToString("N0") <span class="muted">(@DataDisplay.Percent(seen.Blocked, seen.Queries))</span></td>
+                                <td class="nowrap" title="@Clock.Format(seen.LastSeen)">@BrowserClock.Relative(seen.LastSeen)</td>
+                                <td class="actions">
+                                    @if (entry is null || entry.Address.Contains('/'))
+                                    {
+                                        <a class="btn btn-ghost btn-sm" href="@("clients?address=" + Uri.EscapeDataString(seen.Address))" aria-label="@($"Add {seen.Address} as a client")"><Icon Name="plus" /> Add as client</a>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+            <div class="card-foot">
+                <span>A client without an entry uses the Default group.</span>
+                <Pager Page="page" PageSize="PageSize" Total="summary.Clients.Count" PageChanged="value => page = value" />
+            </div>
+        }
+    </section>
+</div>
+
+@code {
+    private const int PageSize = 50;
+
+    private sealed record Nic(string Id, string Name, string Description, string Type, bool IsUp, string Status, string Mac, List<string> Addresses, List<string> Gateways, List<string> DnsServers);
+
+    private List<Nic>? interfaces;
+    private IReadOnlyList<IPEndPoint> listeners = [];
+    private List<string> serviceAddresses = [];
+    private int servicePort = 53;
+    private IReadOnlyList<DnsGroup> groups = [];
+    private List<DnsClientEntry> entries = [];
+    private DataClientSummary? summary;
+    private NetAddress? browserAddress;
+    private DnsClientEntry? browserEntry;
+    private DataClientSeen? browserSeen;
+    private string? loadError;
+    private bool loading;
+    private int page;
+
+    protected override async Task OnInitializedAsync()
+    {
+        Clock.Changed += OnClockChanged;
+        await LoadAsync();
+    }
+
+    private void OnClockChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private async Task LoadAsync()
+    {
+        if (loading) return;
+        loading = true;
+        loadError = null;
+        try
+        {
+            interfaces = ReadInterfaces();
+            ReadListeners();
+            groups = await Data.GetGroupsAsync();
+            entries = await Data.Clients.GetAllAsync();
+            UserScope scope = await CurrentUser.GetScopeAsync();
+            // The read of the log is work for a processor; it must not hold up the page.
+            summary = await Task.Run(() => DataClientActivity.Read(Log, scope));
+            page = 0;
+
+            browserAddress = NetAddress.TryParse(CurrentUser.RemoteAddress, out NetAddress address) ? address : (NetAddress?)null;
+            browserEntry = browserAddress is { } browser ? DataClientActivity.FindEntry(entries, browser) : null;
+            browserSeen = browserAddress is { } own ? summary.Clients.FirstOrDefault(c => c.Client == own) : null;
+        }
+        catch (Exception e)
+        {
+            loadError = e.Message;
+            summary ??= new DataClientSummary([], 0, 0);
+        }
+        finally
+        {
+            loading = false;
+        }
+    }
+
+    private void ReadListeners()
+    {
+        listeners = Host.Server is { } server ? DataDisplay.Listeners(server) : [];
+        serviceAddresses = [];
+        if (listeners.Count == 0) return;
+        servicePort = listeners[0].Port;
+        // A listener on all addresses is reached at each address of the machine.
+        IEnumerable<IPAddress> addresses = listeners.Any(l => l.Address.Equals(IPAddress.Any) || l.Address.Equals(IPAddress.IPv6Any))
+            ? (interfaces ?? []).Where(n => n.IsUp).SelectMany(n => n.Addresses).Select(a => IPAddress.TryParse(a.Split('/')[0], out IPAddress? parsed) ? parsed : null).OfType<IPAddress>()
+            : listeners.Where(l => l.Port == servicePort).Select(l => l.Address);
+        serviceAddresses = [.. addresses.Where(a => !IPAddress.IsLoopback(a) && !a.IsIPv6LinkLocal && !a.Equals(IPAddress.Any) && !a.Equals(IPAddress.IPv6Any))
+            .OrderBy(a => a.AddressFamily != AddressFamily.InterNetwork).Select(a => a.ToString()).Distinct()];
+    }
+
+    private static List<Nic> ReadInterfaces()
+    {
+        var result = new List<Nic>();
+        NetworkInterface[] all;
+        try
+        {
+            all = NetworkInterface.GetAllNetworkInterfaces();
+        }
+        catch (NetworkInformationException)
+        {
+            return result;
+        }
+        foreach (NetworkInterface nic in all)
+        {
+            var addresses = new List<string>();
+            var gateways = new List<string>();
+            var dnsServers = new List<string>();
+            try
+            {
+                IPInterfaceProperties properties = nic.GetIPProperties();
+                foreach (UnicastIPAddressInformation unicast in properties.UnicastAddresses.OrderBy(u => u.Address.AddressFamily != AddressFamily.InterNetwork))
+                    addresses.Add($"{WithoutScope(unicast.Address)}/{unicast.PrefixLength}");
+                gateways.AddRange(properties.GatewayAddresses.Select(g => WithoutScope(g.Address)).Where(a => a is not ("0.0.0.0" or "::")));
+                dnsServers.AddRange(properties.DnsAddresses.Select(WithoutScope));
+            }
+            catch (Exception e) when (e is NetworkInformationException or PlatformNotSupportedException or NotImplementedException)
+            {
+                // Some kinds of interface do not give all values on all operating systems. The interface shows with what it gave.
+            }
+            byte[] mac = nic.GetPhysicalAddress().GetAddressBytes();
+            result.Add(new Nic(nic.Id, nic.Name, nic.Description, nic.NetworkInterfaceType.ToString(), nic.OperationalStatus == OperationalStatus.Up, nic.OperationalStatus.ToString(),
+                mac.Length == 0 || mac.All(b => b == 0) ? "" : string.Join(':', mac.Select(b => b.ToString("x2"))), addresses, gateways, dnsServers));
+        }
+        return [.. result.OrderBy(n => !n.IsUp).ThenBy(n => n.Type == nameof(NetworkInterfaceType.Loopback)).ThenBy(n => n.Name, StringComparer.OrdinalIgnoreCase)];
+    }
+
+    /// <summary>An address as text without the zone ("%12") that the system adds to a link-local IPv6 address.</summary>
+    private static string WithoutScope(IPAddress address)
+    {
+        string text = address.ToString();
+        int percent = text.IndexOf('%');
+        return percent < 0 ? text : text[..percent];
+    }
+
+    public void Dispose() => Clock.Changed -= OnClockChanged;
+}

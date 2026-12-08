@@ -1,0 +1,454 @@
+@page "/lists"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@implements IDisposable
+
+@inject DnsData Data
+@inject GravityService Gravity
+@inject SettingsService Settings
+@inject StoreWatcher Watcher
+@inject BrowserClock Clock
+@inject ToastService Toasts
+
+<PageTitle>Lists · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Lists</h1>
+        <p class="page-lead">Lists of domains that the server downloads from the internet or reads from a file. A block list blocks its domains and their subdomains; an allow list permits them.</p>
+    </div>
+    <div class="page-actions">
+        <button type="button" class="btn" disabled="@(Locked || lists is null || !lists.Any(l => l.Enabled))" @onclick="() => UpdateAsync(null)"><Icon Name="refresh" /> Update all</button>
+        <button type="button" class="btn btn-primary" @onclick="OpenAdd"><Icon Name="plus" /> Add list</button>
+    </div>
+</header>
+
+@if (loadError is not null)
+{
+    <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>The lists could not be read: @loadError</span></div>
+}
+
+<div class="stack">
+    @if (running && updater?.IsRunning != true)
+    {
+        <div class="alert" style="margin-bottom:0" role="status">
+            <span class="spinner" aria-hidden="true"></span>
+            <span>An update of the lists runs at this time (the automatic update, or another person started it). You can change the lists when it has ended.</span>
+        </div>
+    }
+
+    <DataListUpdater @ref="updater" OnCompleted="OnUpdateCompletedAsync" />
+
+    <section class="card">
+        @if (lists is null)
+        {
+            <div class="card-body"><div class="skeleton" style="height:8rem"></div></div>
+        }
+        else if (lists.Count == 0)
+        {
+            <EmptyState Icon="file" Title="No list yet" Text="Without a list, the server blocks only the domains of your own deny rules. Add a block list to block advertising and tracking domains.">
+                <button type="button" class="btn btn-primary" @onclick="OpenAdd"><Icon Name="plus" /> Add list</button>
+            </EmptyState>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table class="table table-lg">
+                    <thead>
+                        <tr>
+                            <th class="cell-switch">On</th>
+                            <th>Address</th>
+                            <th>Kind</th>
+                            <th>Groups</th>
+                            <th class="num">Domains</th>
+                            <th>Status</th>
+                            <th>Last update</th>
+                            <th><span class="sr-only">Actions</span></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (SubscribedList list in lists)
+                        {
+                            <tr class="@(list.Enabled ? "" : "row-disabled")" @key="(list.Id, version)">
+                                <td class="cell-switch"><Toggle Value="list.Enabled" ValueChanged="value => SetEnabledAsync(list, value)" Disabled="Locked" Label="@($"The list {list.Address} is on")" /></td>
+                                <td>
+                                    <div class="cell-address">@list.Address</div>
+                                    @if (list.Comment.Length > 0)
+                                    {
+                                        <div class="cell-note">@list.Comment</div>
+                                    }
+                                </td>
+                                <td><span class="badge @(list.Kind == ListKind.Block ? "badge-blocked" : "badge-ok")">@(list.Kind == ListKind.Block ? "Block" : "Allow")</span></td>
+                                <td><DataGroupBadges Groups="groups" Ids="list.GroupIds" EmptyTitle="A list without a group has no effect." /></td>
+                                <td class="num">
+                                    @if (!list.Enabled)
+                                    {
+                                        <span title="The domains of a list that is off are removed from the server.">–</span>
+                                    }
+                                    else
+                                    {
+                                        @list.EntryCount.ToString("N0")
+                                        @if (list.InvalidCount > 0)
+                                        {
+                                            <div class="cell-note" title="Lines that are not a domain, for example rules for parts of a web page.">@list.InvalidCount.ToString("N0") @(list.InvalidCount == 1 ? "line" : "lines") ignored</div>
+                                        }
+                                    }
+                                </td>
+                                <td>
+                                    @if (!list.Enabled)
+                                    {
+                                        <span class="badge badge-muted">Off</span>
+                                    }
+                                    else if (list.Status.Length > 0)
+                                    {
+                                        <span class="badge badge-blocked">Error</span>
+                                        <div class="cell-error">@list.Status</div>
+                                        @if (list.LastUpdated is not null)
+                                        {
+                                            <div class="cell-note">The content of the last good download stays in use.</div>
+                                        }
+                                    }
+                                    else if (list.LastUpdated is null)
+                                    {
+                                        <span class="badge badge-local">Not downloaded yet</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="badge badge-ok">OK</span>
+                                    }
+                                </td>
+                                <td class="nowrap">
+                                    @if (list.LastUpdated is { } updated)
+                                    {
+                                        <span title="@Clock.Format(updated)">@BrowserClock.Relative(updated)</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="muted">never</span>
+                                    }
+                                </td>
+                                <td class="actions">
+                                    <button type="button" class="btn btn-ghost btn-sm" disabled="@(Locked || !list.Enabled)" title="@(list.Enabled ? "Download this list now" : "Turn the list on to update it")" aria-label="@($"Update the list {list.Address}")" @onclick="() => UpdateAsync(list.Id)"><Icon Name="refresh" /> Update</button>
+                                    <button type="button" class="btn btn-ghost btn-sm btn-icon" disabled="@Locked" title="Edit" aria-label="@($"Edit the list {list.Address}")" @onclick="() => OpenEdit(list)"><Icon Name="edit" /></button>
+                                    <button type="button" class="btn btn-ghost btn-sm btn-icon" disabled="@Locked" title="Delete" aria-label="@($"Delete the list {list.Address}")" @onclick="() => deleting = list"><Icon Name="trash" /></button>
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+            <div class="card-foot">
+                <span><strong>@lists.Where(l => l.Enabled).Sum(l => (long)l.EntryCount).ToString("N0")</strong> domains on @lists.Count(l => l.Enabled).ToString("N0") active lists. @UpdateSchedule()</span>
+            </div>
+        }
+    </section>
+
+    <div class="alert alert-warn" style="margin-bottom:0">
+        <Icon Name="alert" />
+        <span>
+            A list that you turn off loses its domains at once: the server removes them. When you turn the list on again, the page downloads it again; until that update has ended, the list has no domains.
+        </span>
+    </div>
+</div>
+
+@if (editing is not null)
+{
+    <Modal Title="@(editing.Id.Length == 0 ? "Add list" : "Edit list")" OnClose="CloseEdit" CloseOnBackdrop="false">
+        <ChildContent>
+            <form id="list-form" @onsubmit="SaveAsync">
+                <div class="field">
+                    <label for="list-address">Address</label>
+                    <input id="list-address" class="input mono @(addressError is null ? "" : "invalid")" autocomplete="off" spellcheck="false" placeholder="https://example.org/hosts.txt" @ref="addressInput" @bind="editAddress" @bind:event="oninput" aria-describedby="list-address-hint" />
+                    @if (addressError is not null)
+                    {
+                        <span class="field-error" role="alert">@addressError</span>
+                    }
+                    <p class="field-hint" id="list-address-hint">
+                        A web address (<code>https://…</code> or <code>http://…</code>), or a file on the server: a full path or <code>file://…</code>.
+                        The server reads hosts files, lists with one domain for each line, and filter lists with lines such as <code>||ads.example.com^</code>.
+                    </p>
+                </div>
+                <div class="field">
+                    <span class="label" id="list-kind-label">Kind</span>
+                    <div class="btn-group" role="group" aria-labelledby="list-kind-label">
+                        <button type="button" class="btn @(editKind == ListKind.Block ? "active" : "")" aria-pressed="@(editKind == ListKind.Block ? "true" : "false")" @onclick="() => editKind = ListKind.Block"><Icon Name="ban" /> Block list</button>
+                        <button type="button" class="btn @(editKind == ListKind.Allow ? "active" : "")" aria-pressed="@(editKind == ListKind.Allow ? "true" : "false")" @onclick="() => editKind = ListKind.Allow"><Icon Name="check" /> Allow list</button>
+                    </div>
+                    <p class="field-hint">@(editKind == ListKind.Block ? "The server blocks the domains of the list and their subdomains." : "The server never blocks the domains of the list and their subdomains.")</p>
+                </div>
+                <div class="field">
+                    <span class="label">Groups</span>
+                    <DataGroupPicker Groups="groups" @bind-Selected="editGroups" Label="Groups of the list" />
+                    @if (editGroups.Count == 0)
+                    {
+                        <span class="field-error">Select a group. A list without a group has no effect.</span>
+                    }
+                </div>
+                <div class="field">
+                    <label for="list-comment">Comment <span class="optional">optional</span></label>
+                    <input id="list-comment" class="input" maxlength="200" autocomplete="off" @bind="editComment" />
+                </div>
+                @if (editing.Id.Length > 0)
+                {
+                    <Toggle @bind-Value="editEnabled">The list is on</Toggle>
+                }
+                else
+                {
+                    <p class="field-hint">The server downloads the list as soon as you add it.</p>
+                }
+            </form>
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="CloseEdit">Cancel</button>
+            <button type="submit" form="list-form" class="btn btn-primary" disabled="@Locked">@(editing.Id.Length == 0 ? "Add and download" : "Save")</button>
+        </Footer>
+    </Modal>
+}
+
+<ConfirmDialog Open="deleting is not null" Title="Delete list" ConfirmText="Delete" Danger="true" Busy="Locked" OnConfirm="DeleteAsync" OnCancel="() => deleting = null"
+               Message="@(deleting is null ? null : $"Delete the list {deleting.Address}? The server removes its {(deleting.Enabled ? deleting.EntryCount.ToString("N0") + " " : "")}domains.")" />
+
+@code {
+    private static readonly string[] Tokens = [DnsSyncTokens.ForKeyValue("ui.groups"), DnsSyncTokens.ForKeyValue("ui.lists")];
+
+    private List<SubscribedList>? lists;
+    private IReadOnlyList<DnsGroup> groups = [];
+    private string? loadError;
+    private bool busy, running, focusPending;
+    private int version;
+    private DataListUpdater? updater;
+    private Timer? timer;
+
+    private SubscribedList? editing, deleting;
+    private string editAddress = "", editComment = "";
+    private ListKind editKind;
+    private List<string> editGroups = [];
+    private bool editEnabled = true;
+    private string? addressError;
+    private ElementReference addressInput;
+
+    /// <summary>True while a change is stored or an update runs. The update writes the lists, so a change at that time could be lost.</summary>
+    private bool Locked => busy || running;
+
+    protected override async Task OnInitializedAsync()
+    {
+        Watcher.Changed += OnStoreChanged;
+        Clock.Changed += OnClockChanged;
+        running = Gravity.IsRunning;
+        // The update service has no event, so its state is read each second.
+        timer = new Timer(_ => ReadRunning(), null, 1000, 1000);
+        await LoadAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!focusPending) return;
+        focusPending = false;
+        try
+        {
+            await addressInput.FocusAsync();
+        }
+        catch (Exception e) when (e is JSException or JSDisconnectedException or InvalidOperationException or OperationCanceledException)
+        {
+            // The dialog works without the focus.
+        }
+    }
+
+    private async Task LoadAsync()
+    {
+        try
+        {
+            groups = await Data.GetGroupsAsync();
+            lists = [.. (await Data.Lists.GetAllAsync()).OrderBy(l => l.Address, StringComparer.OrdinalIgnoreCase)];
+            loadError = null;
+        }
+        catch (Exception e)
+        {
+            loadError = e.Message;
+        }
+    }
+
+    private void ReadRunning()
+    {
+        bool now = Gravity.IsRunning;
+        if (now == running) return;
+        _ = InvokeAsync(async () =>
+        {
+            running = now;
+            if (!now) await LoadAsync();
+            StateHasChanged();
+        });
+    }
+
+    private void OnStoreChanged(string token)
+    {
+        if (Array.IndexOf(Tokens, token) < 0) return;
+        _ = InvokeAsync(async () =>
+        {
+            await LoadAsync();
+            StateHasChanged();
+        });
+    }
+
+    private void OnClockChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private string UpdateSchedule()
+    {
+        int hours = Settings.GetInt32(UiConfigKeys.ListUpdateHours, 168);
+        if (hours <= 0) return "The automatic update is off.";
+        string interval = hours % 24 == 0 ? (hours == 24 ? "day" : $"{hours / 24} days") : hours == 1 ? "hour" : $"{hours} hours";
+        return $"The server updates the lists by itself every {interval}.";
+    }
+
+    // ----- Update -----
+
+    private async Task UpdateAsync(string? listId)
+    {
+        if (busy || updater is null) return;
+        if (running)
+        {
+            Toasts.Error("An update of the lists runs at this time. Start the update again when it has ended.");
+            return;
+        }
+        running = true;
+        await updater.StartAsync(listId);
+    }
+
+    private async Task OnUpdateCompletedAsync()
+    {
+        running = Gravity.IsRunning;
+        await LoadAsync();
+    }
+
+    // ----- Add, edit, switch, delete -----
+
+    private void OpenAdd()
+    {
+        editing = new SubscribedList();
+        editAddress = editComment = "";
+        editKind = ListKind.Block;
+        editGroups = [DnsGroup.DefaultId];
+        editEnabled = true;
+        addressError = null;
+        focusPending = true;
+    }
+
+    private void OpenEdit(SubscribedList list)
+    {
+        editing = list;
+        editAddress = list.Address;
+        editComment = list.Comment;
+        editKind = list.Kind;
+        editGroups = [.. groups.Select(g => g.Id).Where(list.GroupIds.Contains)];
+        editEnabled = list.Enabled;
+        addressError = null;
+        focusPending = true;
+    }
+
+    private void CloseEdit() => editing = null;
+
+    /// <summary>Checks an address against the forms that the update service can open. Returns null if it is valid, else the reason.</summary>
+    private static string? ValidateAddress(string address)
+    {
+        if (address.Length == 0) return "Enter the address of the list.";
+        if (Uri.TryCreate(address, UriKind.Absolute, out Uri? uri))
+            return uri.Scheme is "http" or "https" || uri.IsFile ? null : $"The server cannot read \"{uri.Scheme}:\" addresses. Use https, http, or a file on the server.";
+        return Path.IsPathFullyQualified(address) ? null : "Enter a web address that starts with https:// or http://, or the full path of a file on the server.";
+    }
+
+    private async Task SaveAsync()
+    {
+        if (editing is null || Locked || lists is null) return;
+        string address = editAddress.Trim();
+        addressError = ValidateAddress(address);
+        if (addressError is null && lists.Any(l => l.Id != editing.Id && string.Equals(l.Address, address, StringComparison.OrdinalIgnoreCase))) addressError = "This list is subscribed already.";
+        if (addressError is not null || editGroups.Count == 0) return;
+
+        busy = true;
+        string? updateId = null;
+        try
+        {
+            bool isNew = editing.Id.Length == 0;
+            // The stored object is read again: the update service writes the counters and the status of a list.
+            SubscribedList list = isNew ? new SubscribedList() : await Data.Lists.GetAsync(editing.Id) ?? editing;
+            bool download = isNew || !string.Equals(list.Address, address, StringComparison.Ordinal) || (editEnabled && !list.Enabled);
+            list.Address = address;
+            list.Kind = editKind;
+            list.Comment = editComment.Trim();
+            list.GroupIds = [.. editGroups];
+            list.Enabled = editEnabled;
+            await Data.Lists.SaveAsync(list);
+            await Data.RebuildRuntimeAsync();
+            if (download && list.Enabled) updateId = list.Id;
+            if (updateId is null) Toasts.Show(isNew ? "The list was added." : "The list was saved.");
+            editing = null;
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The list was not saved: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+        await LoadAsync();
+        if (updateId is not null) await UpdateAsync(updateId);
+    }
+
+    private async Task SetEnabledAsync(SubscribedList shown, bool enabled)
+    {
+        if (Locked) return;
+        busy = true;
+        bool saved = false;
+        try
+        {
+            SubscribedList list = await Data.Lists.GetAsync(shown.Id) ?? shown;
+            list.Enabled = enabled;
+            await Data.Lists.SaveAsync(list);
+            await Data.RebuildRuntimeAsync();
+            saved = true;
+            if (!enabled) Toasts.Show("The list is off. The server removed its domains.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The list did not change: " + e.Message);
+            version++;
+        }
+        finally
+        {
+            busy = false;
+        }
+        await LoadAsync();
+        // The domains of the list were removed when it was turned off, so it must be downloaded again.
+        if (saved && enabled) await UpdateAsync(shown.Id);
+    }
+
+    private async Task DeleteAsync()
+    {
+        if (deleting is null || Locked) return;
+        busy = true;
+        try
+        {
+            await Data.Lists.DeleteAsync(deleting.Id);
+            // The rebuild also deletes the stored domains of a list that does not exist any more.
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show("The list and its domains were deleted.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The list was not deleted: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+            deleting = null;
+        }
+        await LoadAsync();
+    }
+
+    public void Dispose()
+    {
+        Watcher.Changed -= OnStoreChanged;
+        Clock.Changed -= OnClockChanged;
+        timer?.Dispose();
+    }
+}

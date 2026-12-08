@@ -1,0 +1,153 @@
+@inherits LayoutComponentBase
+@implements IDisposable
+@using Tedd.DNS.Web.Data
+@using Tedd.DNS.Web.Services
+
+@inject NavigationManager Navigation
+@inject DnsServerHost Host
+@inject BrowserClock Clock
+@inject IJSRuntime JS
+
+<div class="shell">
+    @if (menuOpen)
+    {
+        <div class="sidebar-scrim" @onclick="() => menuOpen = false"></div>
+    }
+    <aside class="sidebar @(menuOpen ? "open" : "")">
+        <a class="brand" href="">
+            <span class="brand-mark" aria-hidden="true"></span>
+            <span>Tedd<span class="brand-dot">.</span>DNS</span>
+        </a>
+        <NavMenu Path="@path" />
+        <div class="sidebar-foot" title="@serverDetail">
+            <span class="status-dot @serverTone"></span>
+            <span class="grow" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">@serverText</span>
+        </div>
+    </aside>
+
+    <div class="main">
+        <header class="topbar">
+            <button type="button" class="btn btn-ghost btn-icon menu-toggle" @onclick="() => menuOpen = !menuOpen" aria-label="Menu"><Icon Name="menu" /></button>
+            <span class="grow"></span>
+            <AuthorizeView>
+                <Authorized>
+                    <AuthorizeView Policy="@AppRoles.Admin" Context="admin">
+                        <Authorized><BlockingControl CanChange="true" /></Authorized>
+                        <NotAuthorized><BlockingControl CanChange="false" /></NotAuthorized>
+                    </AuthorizeView>
+                    <button type="button" class="btn btn-ghost btn-icon" @onclick="ToggleThemeAsync" title="Light or dark theme" aria-label="Light or dark theme"><span class="theme-dark-only"><Icon Name="sun" /></span><span class="theme-light-only"><Icon Name="moon" /></span></button>
+                    <div class="dropdown">
+                        <button type="button" class="user-chip" @onclick="() => userOpen = !userOpen" aria-haspopup="menu" aria-expanded="@userOpen">
+                            <span class="avatar">@Initial(context.User.Identity?.Name)</span>
+                            <span class="hide-narrow">@context.User.Identity?.Name</span>
+                            <Icon Name="chevron-down" />
+                        </button>
+                        @if (userOpen)
+                        {
+                            <div class="sidebar-scrim" style="background:transparent;z-index:55" @onclick="() => userOpen = false"></div>
+                            <div class="dropdown-menu" role="menu">
+                                <div class="dropdown-label">@(context.User.IsInRole(AppRoles.Admin) ? "Administrator" : "User")</div>
+                                <a class="dropdown-item" role="menuitem" href="Account/Manage" @onclick="() => userOpen = false"><Icon Name="user" /> Your account</a>
+                                <a class="dropdown-item" role="menuitem" href="Account/Manage/Passkeys" @onclick="() => userOpen = false"><Icon Name="key" /> Passkeys</a>
+                                <div class="dropdown-sep"></div>
+                                <form action="Account/Logout" method="post">
+                                    <AntiforgeryToken />
+                                    <input type="hidden" name="ReturnUrl" value="" />
+                                    <button type="submit" class="dropdown-item danger" role="menuitem"><Icon Name="logout" /> Sign out</button>
+                                </form>
+                            </div>
+                        }
+                    </div>
+                </Authorized>
+            </AuthorizeView>
+        </header>
+
+        <main class="content">
+            <ErrorBoundary @ref="boundary">
+                @Body
+            </ErrorBoundary>
+        </main>
+    </div>
+</div>
+
+<Toasts />
+
+<div id="blazor-error-ui" data-nosnippet>
+    An unhandled error has occurred.
+    <a href="." class="reload">Reload</a>
+    <span class="dismiss">🗙</span>
+</div>
+
+@code {
+    private bool menuOpen, userOpen;
+    private string path = "";
+    private ErrorBoundary? boundary;
+    private Timer? timer;
+    private string serverText = "", serverDetail = "", serverTone = "";
+
+    protected override void OnInitialized()
+    {
+        path = Navigation.ToBaseRelativePath(Navigation.Uri).Split('?', '#')[0];
+        Navigation.LocationChanged += OnLocationChanged;
+        ReadServer();
+        timer = new Timer(_ =>
+        {
+            string before = serverText + serverTone;
+            ReadServer();
+            if (before != serverText + serverTone) _ = InvokeAsync(StateHasChanged);
+        }, null, 5000, 5000);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try
+        {
+            Clock.Set(await JS.InvokeAsync<int>("teddDns.timezoneOffset"));
+        }
+        catch (Exception e) when (e is JSException or InvalidOperationException or OperationCanceledException or JSDisconnectedException)
+        {
+            // A page without scripts (the static account pages) shows UTC.
+        }
+    }
+
+    private void ReadServer()
+    {
+        if (!Host.IsEnabled)
+        {
+            (serverText, serverDetail, serverTone) = ("DNS server: external", "This process does not answer DNS requests (Dns:Enabled = false). Separate server processes use the same store.", "");
+        }
+        else if (Host.Server is not { } server)
+        {
+            (serverText, serverDetail, serverTone) = ("DNS server: starting", "", "warn");
+        }
+        else if (server.ListenerError is { } error)
+        {
+            (serverText, serverDetail, serverTone) = ("DNS server: not listening", error, "bad");
+        }
+        else
+        {
+            string ports = string.Join(", ", server.LocalEndPoints.Select(e => e.Port).Distinct().Select(p => ":" + p));
+            (serverText, serverDetail, serverTone) = ($"DNS server on {ports}", $"Node {server.NodeName}, started {BrowserClock.Relative(server.StartedAt)}", "ok");
+        }
+    }
+
+    private void OnLocationChanged(object? sender, LocationChangedEventArgs e)
+    {
+        path = Navigation.ToBaseRelativePath(e.Location).Split('?', '#')[0];
+        menuOpen = userOpen = false;
+        // A page that failed must not keep the next page from showing.
+        boundary?.Recover();
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    private async Task ToggleThemeAsync() => await JS.InvokeVoidAsync("teddDns.toggleTheme");
+
+    private static string Initial(string? name) => string.IsNullOrEmpty(name) ? "?" : name[..1];
+
+    public void Dispose()
+    {
+        Navigation.LocationChanged -= OnLocationChanged;
+        timer?.Dispose();
+    }
+}

@@ -1,0 +1,131 @@
+# Tedd.DNS libraries
+
+DNS client and DNS server libraries for .NET 10. They are made for very high request volumes: asynchronous, pooled, and
+without allocation on the request path when you supply the buffers.
+
+These packages are **libraries for your own programs**. The ready-made DNS server with a web interface is a separate
+product in the same repository. See the [project site](https://tedd.no/Tedd.DNS/) for both.
+
+| Package | Content |
+|---|---|
+| `Tedd.DNS.Client` | Client for UDP, TCP, and DNS over TLS. Many servers with failover, a response cache, and DNSSEC validation. |
+| `Tedd.DNS.Client.Doh` | DNS over HTTPS (RFC 8484) transport for the client. |
+| `Tedd.DNS.Server` | Server for UDP, TCP, and DNS over TLS. Binds to one or many addresses or interfaces. |
+| `Tedd.DNS.Server.Doh` | DNS over HTTPS endpoint for ASP.NET Core, and a standalone host. |
+| `Tedd.DNS.Core` | The wire format: message reader and writer, all record types, EDNS(0), DNSSEC primitives. The other packages bring it in. |
+
+The packages use only .NET and ASP.NET Core. They have no other dependencies.
+
+## Client
+
+```
+dotnet add package Tedd.DNS.Client
+```
+
+```csharp
+using System.Net;
+using Tedd.DNS;
+using Tedd.DNS.Client;
+
+await using var client = new DnsClient("1.1.1.1", "8.8.8.8");
+
+// Addresses of a host: A and AAAA in parallel, CNAME records followed.
+IPAddress[] addresses = await client.ResolveAsync("example.com");
+foreach (IPAddress address in addresses) Console.WriteLine(address);
+
+// Any record type, with all sections of the response.
+DnsMessage response = await client.QueryAsync("example.com", DnsRecordType.MX);
+foreach (DnsRecord record in response.Answers) Console.WriteLine(record);
+```
+
+### Bring your own buffer
+
+`IDnsClient` has one method. You own the query memory and the response memory.
+
+```csharp
+byte[] query = new byte[DnsQuery.MaxLength];
+byte[] response = new byte[4096];
+
+int queryLength = DnsQuery.Write(query, DnsName.Parse("example.com"), DnsRecordType.A);
+int length = await client.QueryAsync(query.AsMemory(0, queryLength), response);
+
+// Or rent the response from the shared array pool. Dispose returns the memory.
+using DnsResponseLease lease = await client.QueryLeasedAsync(query.AsMemory(0, queryLength));
+```
+
+`DnsMessageReader` reads a response without allocation. `DnsMessage.Parse` gives the object model.
+
+### Transports, cache, and DNSSEC
+
+```csharp
+// DNS over TLS first, DNS over HTTPS as the fallback, and a response cache in front of both.
+await using var client = new CachingDnsClient(new FailoverDnsClient(
+    new DnsClient("tls://1.1.1.1#cloudflare-dns.com"),
+    new DohDnsClient("https://cloudflare-dns.com/dns-query")));   // package Tedd.DNS.Client.Doh
+
+var validator = new DnssecValidator(client);
+DnssecResult result = await validator.QueryAsync("ietf.org", DnsRecordType.A);
+Console.WriteLine(result.Status);   // Secure, Insecure, Indeterminate, or Bogus
+```
+
+## Server
+
+```
+dotnet add package Tedd.DNS.Server
+```
+
+```csharp
+using System.Net;
+using Tedd.DNS;
+using Tedd.DNS.Server;
+
+var handler = new DelegateDnsHandler(request =>
+{
+    DnsMessage response = DnsMessage.CreateResponse(request);
+    DnsQuestion question = request.Questions[0];
+    if (question.Name == "hello.test" && question.Type == DnsRecordType.A)
+        response.AddAnswer(IPAddress.Parse("192.0.2.10"), ttl: 60);
+    else
+        response.ResponseCode = DnsResponseCode.NameError;
+    return response;
+});
+
+// UDP and TCP on 127.0.0.1 and ::1. Port 53 needs administrator or root rights on most systems.
+await using var server = new DnsServer(handler, DnsListenEndpoint.Loopback(5335));
+server.Start();
+```
+
+For the highest volume, implement `IDnsRequestHandler`. It gets the request and the response as `Memory<byte>`, and a
+forwarder then needs no copy:
+
+```csharp
+sealed class Forwarder(IDnsClient upstream) : IDnsRequestHandler
+{
+    public async ValueTask<int> HandleAsync(DnsRequestContext context, Memory<byte> request,
+        Memory<byte> response, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await upstream.ForwardAsync(request, response, cancellationToken);
+        }
+        catch (DnsClientException)
+        {
+            return DnsResponses.WriteEmpty(request.Span, response.Span, DnsResponseCode.ServerFailure);
+        }
+    }
+}
+```
+
+Listen endpoints accept text: `"*:53"`, `"192.0.2.1"`, `"[::1]:5335"`, `"if:eth0"`, and `"tls://*:853"` with a
+certificate. `DnsCertificate` creates a self-signed certificate or loads PKCS #12 and PEM files.
+
+## Limits
+
+- The target framework is .NET 10.
+- DNSSEC validation supports RSA and ECDSA algorithms. Ed25519 and Ed448 are not supported.
+
+## Links
+
+- [Project site with more samples](https://tedd.no/Tedd.DNS/)
+- [Source code](https://github.com/tedd/Tedd.DNS)
+- [The Tedd.DNS server and its installation](https://github.com/tedd/Tedd.DNS/blob/main/INSTALL.md)

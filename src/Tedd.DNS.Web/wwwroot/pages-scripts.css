@@ -1,0 +1,117 @@
+/* Styles of the pages Scripts (/scripts) and Local DNS (/records). The base design system is in app.css. */
+
+/* ---------- Scripts: the list in run order ---------- */
+.script-list { position: sticky; top: calc(var(--topbar) + 1rem); max-height: calc(100vh - var(--topbar) - 2rem); overflow: hidden auto; }
+.script-list > .card-head { position: sticky; top: 0; z-index: 1; background: var(--surface); }
+.script-list .script-item { padding: 0 .8rem 0 0; gap: .4rem; cursor: default; }
+.script-open {
+    flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: .7rem; padding: .6rem .3rem .6rem .8rem;
+    border: 0; background: none; color: inherit; font: inherit; text-align: left;
+}
+button.script-open { cursor: pointer; }
+button.script-open:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--radius-s); }
+.script-order {
+    flex: none; min-width: 2.1rem; padding: .1rem .3rem; border-radius: 6px; background: var(--surface-3); color: var(--text-2);
+    font-family: var(--mono); font-size: .76rem; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums;
+}
+.script-item.active .script-order { background: var(--accent); color: var(--accent-ink); }
+.script-text { display: flex; flex-direction: column; gap: .3rem; min-width: 0; }
+.script-meta { display: flex; flex-wrap: wrap; gap: .3rem; }
+
+/* ---------- Scripts: the editor frame ---------- */
+.script-title { display: inline-flex; align-items: center; gap: .4rem; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.script-title .icon { flex: none; color: var(--muted); }
+.toolbar-fact { color: var(--text-2); font-size: .86rem; white-space: nowrap; }
+.toolbar-field { display: inline-flex; align-items: center; gap: .45rem; color: var(--text-2); font-size: .86rem; font-weight: 600; }
+.toolbar-field.grow { flex: 1 1 13rem; min-width: 9rem; max-width: 26rem; }
+.toolbar-order { width: 5.4rem; }
+.editor-toolbar .switch { font-size: .86rem; min-width: 4.6rem; }
+
+.editor-banner {
+    display: flex; align-items: flex-start; gap: .6rem; flex-wrap: wrap; padding: .55rem .8rem; border-bottom: 1px solid var(--border);
+    background: var(--cached-soft); font-size: .88rem;
+}
+.editor-banner > .icon { flex: none; margin-top: .15rem; color: var(--cached); }
+.editor-banner > span { flex: 1 1 18rem; min-width: 0; }
+.editor-banner.warn { background: var(--local-soft); }
+.editor-banner.warn > .icon { color: var(--local); }
+.editor-banner.danger { background: var(--blocked-soft); }
+.editor-banner.danger > .icon { color: var(--blocked); }
+
+/* The element that BlazorMonaco renders for the editor. The editor measures this element and follows its size. */
+.monaco-editor-container.editor-host { width: 100%; min-width: 0; overflow: hidden; }
+.editor-wait { display: flex; align-items: center; justify-content: center; gap: .6rem; padding: 1.5rem; color: var(--muted); }
+.editor-wait .alert { max-width: 44rem; margin: 0; flex-wrap: wrap; }
+
+.problems-head {
+    display: flex; align-items: center; gap: .75rem; padding: .4rem .8rem; border-bottom: 1px solid var(--border);
+    background: var(--surface); position: sticky; top: 0; z-index: 1; font-size: .84rem;
+}
+.problems-head .spinner { width: .85rem; height: .85rem; }
+.editor-problems .problem { width: 100%; align-items: flex-start; border-width: 0 0 1px; background: none; color: var(--text); text-align: left; }
+.editor-problems .problem:hover { background: var(--surface-2); }
+.editor-problems .problem:last-child { border-bottom: 0; }
+.editor-problems .problem:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.editor-problems .problem > .icon { flex: none; margin-top: .12rem; }
+.editor-problems .problem.static { cursor: default; }
+.editor-problems .problem.static:hover { background: none; }
+.problem-place { flex: none; color: var(--muted); white-space: nowrap; }
+.problem-text { min-width: 0; overflow-wrap: anywhere; }
+
+/* ---------- Lists of plain statements (dialogs and the help panel) ---------- */
+.note-lines { margin: .6rem 0 .9rem; padding-left: 1.2rem; display: grid; gap: .35rem; }
+
+/* ---------- Scripts: the help panel ---------- */
+.script-help { margin-top: 1.1rem; }
+.script-help > summary { display: flex; align-items: center; gap: .65rem; padding: .85rem 1.1rem; cursor: pointer; list-style: none; user-select: none; }
+.script-help > summary::-webkit-details-marker { display: none; }
+.script-help > summary > .icon:first-child { color: var(--cached); flex: none; }
+.script-help > summary > span { flex: 1 1 auto; min-width: 0; }
+.script-help > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--radius); }
+.script-help-mark { flex: none; color: var(--muted); transition: transform .2s; }
+.script-help[open] .script-help-mark { transform: rotate(180deg); }
+.script-help[open] > summary { border-bottom: 1px solid var(--border); }
+.script-help-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 27rem), 1fr)); gap: 1.4rem 2rem; padding: 1.1rem; font-size: .9rem; }
+.script-help-body section { min-width: 0; }
+.script-help-body h3 { font-size: .95rem; margin: 0 0 .5rem; }
+.script-help-body p { margin: 0 0 .6rem; }
+.script-help-list { display: flex; flex-wrap: wrap; gap: .3rem; }
+.script-help-members { margin: 0; }
+.script-help-members dt { margin-top: .6rem; overflow-wrap: anywhere; }
+.script-help-members dt:first-child { margin-top: 0; }
+.script-help-members dd { margin: .15rem 0 0; color: var(--text-2); }
+
+/* ---------- Local DNS ---------- */
+.record-tools { flex-wrap: wrap; }
+.record-tools .search { flex: 1 1 16rem; max-width: 30rem; }
+.record-filter { padding: .7rem 1.1rem; border-bottom: 1px solid var(--border); }
+.zone-view { margin: 0; white-space: pre; word-break: normal; tab-size: 8; }
+.bulk-text { min-height: 11rem; white-space: pre; overflow-x: auto; }
+.bulk-result { max-height: 17rem; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-s); }
+
+/* ---------- Account pages ---------- */
+.manage-form { max-width: 30rem; }
+.manage-actions { margin-top: 1rem; }
+.manage-section { margin-top: 1.5rem; padding-top: 1.3rem; border-top: 1px solid var(--border); }
+.manage-body .table .actions form { display: inline-flex; gap: .4rem; }
+.setup-steps > li::marker { font-weight: 650; color: var(--accent); }
+.secret-value + p { margin-top: .6rem; }
+.setup-steps { margin: 0 0 1rem; padding-left: 1.3rem; display: grid; gap: .9rem; }
+.setup-steps > li > p { margin: 0 0 .5rem; }
+.secret-value {
+    display: block; padding: .6rem .8rem; border-radius: var(--radius-s); border: 1px solid var(--border); background: var(--bg);
+    font-family: var(--mono); font-size: .9rem; overflow-wrap: anywhere; user-select: all;
+}
+.secret-value.large { font-size: 1.05rem; letter-spacing: .06em; }
+.recovery-codes { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: .45rem; margin: 0 0 1rem; padding: 0; list-style: none; }
+.recovery-codes li { padding: .45rem .7rem; border-radius: var(--radius-s); border: 1px solid var(--border); background: var(--bg); font-family: var(--mono); font-size: .92rem; text-align: center; user-select: all; }
+
+@media (max-width: 1180px) {
+    .script-list { position: static; max-height: none; }
+}
+
+@media (max-width: 640px) {
+    .toolbar-field.grow { flex-basis: 100%; max-width: none; }
+    .problem-place { white-space: normal; }
+    .editor-problems .problem { flex-wrap: wrap; }
+}

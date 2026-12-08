@@ -1,0 +1,147 @@
+# Tedd.DNS: one DNS server with web interface, SQLite on a persistent volume.
+#
+#   kubectl create namespace tedd-dns
+#   kubectl -n tedd-dns create secret generic tedd-dns-setup --from-literal=key="$(openssl rand -hex 16)"
+#   kubectl apply -f tedd-dns.yaml
+#
+# Replace the image with one in a registry that your cluster can read. See INSTALL.md, section "Kubernetes".
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tedd-dns-data
+  namespace: tedd-dns
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tedd-dns
+  namespace: tedd-dns
+  labels:
+    app.kubernetes.io/name: tedd-dns
+spec:
+  # SQLite is one file on one volume: one pod only, and the old pod stops before the new one starts.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tedd-dns
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tedd-dns
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1654
+        runAsGroup: 1654
+        # Write access to the volume for the user of the image.
+        fsGroup: 1654
+      containers:
+        - name: tedd-dns
+          image: registry.example.net/tedd-dns:0.1.0
+          env:
+            # A port above 1024 needs no special right. The Service maps port 53 to it.
+            - name: Dns__Listen
+              value: "*:1053"
+            - name: Dns__NodeName
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: TEDD_DNS_SETUP_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tedd-dns-setup
+                  key: key
+                  optional: true
+          ports:
+            - name: dns-udp
+              containerPort: 1053
+              protocol: UDP
+            - name: dns-tcp
+              containerPort: 1053
+              protocol: TCP
+            - name: http
+              containerPort: 5380
+              protocol: TCP
+            - name: https
+              containerPort: 5381
+              protocol: TCP
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket:
+              port: dns-tcp
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: tedd-dns-data
+---
+# The address that the devices of your network use as their DNS server.
+apiVersion: v1
+kind: Service
+metadata:
+  name: tedd-dns
+  namespace: tedd-dns
+spec:
+  type: LoadBalancer
+  # Keeps the source address of each client.
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: tedd-dns
+  ports:
+    - name: dns-udp
+      port: 53
+      targetPort: dns-udp
+      protocol: UDP
+    - name: dns-tcp
+      port: 53
+      targetPort: dns-tcp
+      protocol: TCP
+---
+# The web interface. Put an Ingress or a Gateway with TLS before it, or use "kubectl port-forward".
+apiVersion: v1
+kind: Service
+metadata:
+  name: tedd-dns-web
+  namespace: tedd-dns
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: tedd-dns
+  ports:
+    - name: http
+      port: 5380
+      targetPort: http
+      protocol: TCP
+    - name: https
+      port: 5381
+      targetPort: https
+      protocol: TCP

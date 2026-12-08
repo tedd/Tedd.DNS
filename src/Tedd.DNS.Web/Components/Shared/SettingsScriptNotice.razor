@@ -1,0 +1,35 @@
+@* A warning when the built-in script that reads the settings of a page is turned off or absent. *@
+@using Tedd.DNS.Web.Services
+@inject ScriptService Scripts
+
+@if (state is { } text)
+{
+    <div class="alert alert-warn" role="status">
+        <Icon Name="alert" />
+        <span>@text @Effect <a href="scripts">Open the scripts</a></span>
+    </div>
+}
+
+@code {
+    private string? state;
+
+    /// <summary>The name of the built-in script without the prefix, for example "blocking".</summary>
+    [Parameter, EditorRequired] public string Script { get; set; } = "";
+    /// <summary>What the missing script means for the settings of the page.</summary>
+    [Parameter, EditorRequired] public string Effect { get; set; } = "";
+
+    protected override async Task OnInitializedAsync()
+    {
+        string name = BuiltInScripts.Prefix + Script;
+        try
+        {
+            ScriptInfo? info = await Scripts.GetAsync(name);
+            state = info is null ? $"The built-in script {name} is not in the store." : info.Source.Enabled ? null : $"The built-in script {name} is turned off.";
+        }
+        catch (Exception)
+        {
+            // The store is not available at this moment. The page works without the notice.
+            state = null;
+        }
+    }
+}

@@ -1,0 +1,44 @@
+@* One setting: the name, a short help text and the configuration key at the left, the control at the right. *@
+<div class="setting">
+    <div>
+        @if (For is not null)
+        {
+            <label class="setting-name" for="@For">@Name</label>
+        }
+        else
+        {
+            <div class="setting-name">@Name</div>
+        }
+        @if (Help is not null || HelpContent is not null)
+        {
+            <div class="setting-help">
+                @Help
+                @HelpContent
+            </div>
+        }
+        @if (Key is not null)
+        {
+            <div class="setting-key">@Key</div>
+        }
+    </div>
+    <div class="settings-control">
+        @ChildContent
+        @if (!string.IsNullOrEmpty(Error))
+        {
+            <div class="field-error" role="alert">@Error</div>
+        }
+    </div>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public string Name { get; set; } = "";
+    [Parameter] public string? Help { get; set; }
+    /// <summary>A help text with markup, in place of or after <see cref="Help"/>.</summary>
+    [Parameter] public RenderFragment? HelpContent { get; set; }
+    /// <summary>The configuration key or the start-up setting that holds the value.</summary>
+    [Parameter] public string? Key { get; set; }
+    /// <summary>The id of the input element, so that a click on the name moves the focus to it.</summary>
+    [Parameter] public string? For { get; set; }
+    [Parameter] public string? Error { get; set; }
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+}

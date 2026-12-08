@@ -1,0 +1,28 @@
+﻿<h2>Recovery codes</h2>
+<StatusMessage Message="@StatusMessage" />
+
+<div class="alert alert-warn" role="alert">
+    <Icon Name="alert" />
+    <span>
+        <strong>Save these codes now in a safe place, for example in a password manager.</strong>
+        This page shows them one time only. If you lose the device with your authenticator app, a recovery code is the only way to sign in.
+        Each code works one time.
+    </span>
+</div>
+
+<ul class="recovery-codes" aria-label="Recovery codes">
+    @foreach (var recoveryCode in RecoveryCodes)
+    {
+        <li>@recoveryCode</li>
+    }
+</ul>
+
+<a class="btn btn-primary" href="Account/Manage/TwoFactorAuthentication">I saved the codes</a>
+
+@code {
+    [Parameter]
+    public string[] RecoveryCodes { get; set; } = [];
+
+    [Parameter]
+    public string? StatusMessage { get; set; }
+}

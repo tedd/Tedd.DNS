@@ -1,0 +1,75 @@
+﻿@page "/Account/Manage/GenerateRecoveryCodes"
+
+@using Microsoft.AspNetCore.Identity
+@using Tedd.DNS.Web.Data
+
+@inject UserManager<ApplicationUser> UserManager
+@inject IdentityRedirectManager RedirectManager
+@inject ILogger<GenerateRecoveryCodes> Logger
+
+<PageTitle>Recovery codes · Tedd.DNS</PageTitle>
+
+@if (recoveryCodes is not null)
+{
+    <ShowRecoveryCodes RecoveryCodes="recoveryCodes.ToArray()" StatusMessage="@message" />
+}
+else
+{
+    <h2>Make new recovery codes</h2>
+    <p>A recovery code lets you sign in when you can not use your authenticator app, for example after you lost your phone. Each code works one time.</p>
+
+    <div class="alert alert-warn" role="alert">
+        <Icon Name="alert" />
+        <span>
+            <strong>The recovery codes that you have now stop working.</strong>
+            You get 10 new codes. The page shows them one time only, so save them in a safe place at once.
+            The key in your authenticator app does not change. To change that key, <a href="Account/Manage/ResetAuthenticator">reset the authenticator key</a>.
+        </span>
+    </div>
+
+    <form @formname="generate-recovery-codes" @onsubmit="OnSubmitAsync" method="post" class="row">
+        <AntiforgeryToken />
+        <button class="btn btn-danger" type="submit">Make new recovery codes</button>
+        <a class="btn btn-ghost" href="Account/Manage/TwoFactorAuthentication">Cancel</a>
+    </form>
+}
+
+@code {
+    private string? message;
+    private ApplicationUser? user;
+    private IEnumerable<string>? recoveryCodes;
+
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    protected override async Task OnInitializedAsync()
+    {
+        user = await UserManager.GetUserAsync(HttpContext.User);
+        if (user is null)
+        {
+            RedirectManager.RedirectToInvalidUser(UserManager, HttpContext);
+            return;
+        }
+
+        var isTwoFactorEnabled = await UserManager.GetTwoFactorEnabledAsync(user);
+        if (!isTwoFactorEnabled)
+        {
+            throw new InvalidOperationException("Cannot generate recovery codes for user because they do not have 2FA enabled.");
+        }
+    }
+
+    private async Task OnSubmitAsync()
+    {
+        if (user is null)
+        {
+            RedirectManager.RedirectToInvalidUser(UserManager, HttpContext);
+            return;
+        }
+
+        var userId = await UserManager.GetUserIdAsync(user);
+        recoveryCodes = await UserManager.GenerateNewTwoFactorRecoveryCodesAsync(user, 10);
+        message = "You have generated new recovery codes.";
+
+        Logger.LogInformation("User with ID '{UserId}' has generated new 2FA recovery codes.", userId);
+    }
+}

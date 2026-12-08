@@ -1,0 +1,38 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TieredPGO>true</TieredPGO>
+    <Deterministic>true</Deterministic>
+    <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
+  </PropertyGroup>
+
+  <!-- One version for all projects. A change of this value on the deploy branch releases the NuGet packages. -->
+  <PropertyGroup>
+    <Version>0.1.0</Version>
+    <Authors>Tedd Hansen</Authors>
+    <Company>Tedd Hansen</Company>
+    <Product>Tedd.DNS</Product>
+    <Copyright>Copyright (c) Tedd Hansen</Copyright>
+  </PropertyGroup>
+
+  <!-- NuGet package metadata. Only the library projects set IsPackable to true: Tedd.DNS.Core, Tedd.DNS.Client,
+       Tedd.DNS.Client.Doh, Tedd.DNS.Server, and Tedd.DNS.Server.Doh. The server product is not a package. -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://tedd.no/Tedd.DNS/</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/tedd/Tedd.DNS</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>dns;dns-client;dns-server;dnssec;doh;dot;dns-over-https;dns-over-tls;resolver;networking</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+</Project>

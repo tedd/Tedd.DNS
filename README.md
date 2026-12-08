@@ -1,0 +1,250 @@
+# Tedd.DNS
+
+[![Build and test](https://github.com/tedd/Tedd.DNS/actions/workflows/nuget-publish.yml/badge.svg?branch=main)](https://github.com/tedd/Tedd.DNS/actions/workflows/nuget-publish.yml)
+[![Docker image check](https://github.com/tedd/Tedd.DNS/actions/workflows/docker.yml/badge.svg?branch=main)](https://github.com/tedd/Tedd.DNS/actions/workflows/docker.yml)
+[![NuGet](https://img.shields.io/nuget/v/Tedd.DNS.Client?logo=nuget&label=Tedd.DNS.Client)](https://www.nuget.org/packages/Tedd.DNS.Client)
+[![NuGet](https://img.shields.io/nuget/v/Tedd.DNS.Server?logo=nuget&label=Tedd.DNS.Server)](https://www.nuget.org/packages/Tedd.DNS.Server)
+
+DNS for .NET 10. This repository contains **two distinct things**:
+
+| | 1. The libraries | 2. The server |
+|---|---|---|
+| **What it is** | NuGet packages for your own .NET programs | A complete DNS server product with a web interface |
+| **For whom** | Developers who need DNS lookups or their own DNS server in code | Administrators of a home, office, or cluster network |
+| **You get it as** | `dotnet add package Tedd.DNS.Client` or `Tedd.DNS.Server` | A program for Windows, a Docker image, or a Kubernetes workload |
+| **Start here** | [Libraries](#1-the-libraries) | [Server](#2-the-server), then [INSTALL.md](INSTALL.md) |
+
+The server is built on the libraries. You do not need the server to use the libraries, and you do not write code to use
+the server.
+
+> **A note on names.** `Tedd.DNS.Server` is a *library package*: the building block for a DNS server in your code.
+> "The Tedd.DNS server" in this text is the *product*: the projects `Tedd.DNS.Web` and `Tedd.DNS.ModularServer.Host`.
+
+![The dashboard of the Tedd.DNS server](site/assets/screenshots/dashboard-dark.png)
+
+Project site with more samples: <https://tedd.no/Tedd.DNS/>
+
+---
+
+## 1. The libraries
+
+Asynchronous DNS client and server libraries for very high request volumes. The request path uses pooled buffers and
+allocates nothing in the steady state when you supply the memory. A simple object API is there for all other cases.
+
+| Package | Content |
+|---|---|
+| `Tedd.DNS.Client` | Client for UDP, TCP, and DNS over TLS. Many servers with failover, a response cache, DNSSEC validation. |
+| `Tedd.DNS.Client.Doh` | DNS over HTTPS (RFC 8484) transport for the client. |
+| `Tedd.DNS.Server` | Server for UDP, TCP, and DNS over TLS. Binds to one or many addresses or interfaces. |
+| `Tedd.DNS.Server.Doh` | DNS over HTTPS endpoint for ASP.NET Core, and a standalone host. |
+| `Tedd.DNS.Core` | The wire format: reader and writer, all record types, EDNS(0), DNSSEC primitives. The others bring it in. |
+
+- IPv4 and IPv6, Windows and Linux.
+- All record types of the IANA registry, with typed data for the common ones and a generic form for the others.
+- No dependencies outside .NET and ASP.NET Core.
+- Two API levels with the same interface for all transports: "bring your own buffer" and "give me the data".
+
+The packages appear on nuget.org with the first release from the `deploy` branch.
+
+### Look up names
+
+```
+dotnet add package Tedd.DNS.Client
+```
+
+```csharp
+using System.Net;
+using Tedd.DNS;
+using Tedd.DNS.Client;
+
+await using var client = new DnsClient("1.1.1.1", "8.8.8.8");
+
+// Addresses of a host: A and AAAA in parallel, CNAME records followed.
+IPAddress[] addresses = await client.ResolveAsync("example.com");
+foreach (IPAddress address in addresses) Console.WriteLine(address);
+
+// Any record type, with all sections of the response.
+DnsMessage response = await client.QueryAsync("example.com", DnsRecordType.MX);
+foreach (DnsRecord record in response.Answers) Console.WriteLine(record);
+```
+
+Bring your own buffer:
+
+```csharp
+byte[] query = new byte[DnsQuery.MaxLength];
+byte[] response = new byte[4096];
+
+int queryLength = DnsQuery.Write(query, DnsName.Parse("example.com"), DnsRecordType.A);
+int length = await client.QueryAsync(query.AsMemory(0, queryLength), response);
+
+// Or rent the response from the shared array pool. Dispose returns the memory.
+using DnsResponseLease lease = await client.QueryLeasedAsync(query.AsMemory(0, queryLength));
+```
+
+Encrypted transports, a cache, and DNSSEC:
+
+```csharp
+// DNS over TLS first, DNS over HTTPS as the fallback, and a response cache in front of both.
+await using var client = new CachingDnsClient(new FailoverDnsClient(
+    new DnsClient("tls://1.1.1.1#cloudflare-dns.com"),
+    new DohDnsClient("https://cloudflare-dns.com/dns-query")));   // package Tedd.DNS.Client.Doh
+
+var validator = new DnssecValidator(client);
+DnssecResult result = await validator.QueryAsync("ietf.org", DnsRecordType.A);
+Console.WriteLine(result.Status);   // Secure, Insecure, Indeterminate, or Bogus
+```
+
+### Answer requests in your own program
+
+```
+dotnet add package Tedd.DNS.Server
+```
+
+```csharp
+using System.Net;
+using Tedd.DNS;
+using Tedd.DNS.Server;
+
+var handler = new DelegateDnsHandler(request =>
+{
+    DnsMessage response = DnsMessage.CreateResponse(request);
+    DnsQuestion question = request.Questions[0];
+    if (question.Name == "hello.test" && question.Type == DnsRecordType.A)
+        response.AddAnswer(IPAddress.Parse("192.0.2.10"), ttl: 60);
+    else
+        response.ResponseCode = DnsResponseCode.NameError;
+    return response;
+});
+
+// UDP and TCP on 127.0.0.1 and ::1. Port 53 needs administrator or root rights on most systems.
+await using var server = new DnsServer(handler, DnsListenEndpoint.Loopback(5335));
+server.Start();
+```
+
+For the highest volume, implement `IDnsRequestHandler`. It gets the request and the response as `Memory<byte>`, so a
+forwarder needs no copy:
+
+```csharp
+sealed class Forwarder(IDnsClient upstream) : IDnsRequestHandler
+{
+    public async ValueTask<int> HandleAsync(DnsRequestContext context, Memory<byte> request,
+        Memory<byte> response, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await upstream.ForwardAsync(request, response, cancellationToken);
+        }
+        catch (DnsClientException)
+        {
+            return DnsResponses.WriteEmpty(request.Span, response.Span, DnsResponseCode.ServerFailure);
+        }
+    }
+}
+```
+
+[`src/Tedd.DNS.SimpleDnsServer`](src/Tedd.DNS.SimpleDnsServer) is a complete sample: a forwarding server with a cache,
+local records, DNS over TLS, and DNS over HTTPS in two small files.
+
+---
+
+## 2. The server
+
+A DNS server for a network, in the style of Pi-hole: it answers the DNS requests of your devices, blocks the names on
+your lists, and shows what happens. Its logic is a set of C# scripts that you can read, turn off, copy, and extend.
+
+| | |
+|---|---|
+| ![Query log](site/assets/screenshots/query-log-dark.png) | ![Script editor](site/assets/screenshots/scripts-dark.png) |
+| ![Local DNS records](site/assets/screenshots/local-dns-dark.png) | ![Dashboard, light theme](site/assets/screenshots/dashboard-light.png) |
+
+- **Blocking.** Block lists and allow lists from the internet or from files, exact and regular-expression rules, groups
+  of clients with their own rules, and a pause switch.
+- **Local DNS.** Records for the devices of your network, with zone-file import and export.
+- **Dashboard and query log.** Live statistics, search, and one-click allow or block from the log.
+- **C# scripts.** Each request runs through scripts with a request object and a response object, in the manner of
+  Varnish VCL. The built-in scripts are visible but not editable; you can clone them or turn them off. The editor is
+  Monaco. Scripts get a DNS client for forwarding, cached key-value tables and lists, timers, and start-up and
+  synchronization events.
+- **Protocols.** UDP, TCP, DNS over TLS, and DNS over HTTPS, with a certificate that the server creates or that you import.
+- **Users.** Administrators and users, sign-in with password, authenticator app, passkey, Google, or Microsoft Entra ID.
+  A user can be restricted to the data of given client addresses.
+- **Storage modules.** All configuration and data go through one module: SQLite (default), files, SQL Server,
+  MySQL or MariaDB, PostgreSQL. The program needs only the module name and its configuration string.
+- **Cluster.** Several servers can use one database. A change that one server stores reaches the others through
+  synchronization tokens (poll interval 60 seconds by default).
+
+### Install
+
+Full instructions for Windows, Docker, and Kubernetes are in **[INSTALL.md](INSTALL.md)**. The short form:
+
+**Docker**
+
+```bash
+docker build -t tedd-dns https://github.com/tedd/Tedd.DNS.git#main
+docker run -d --name tedd-dns --restart unless-stopped \
+  -p 53:53/udp -p 53:53/tcp -p 5380:5380 -p 5381:5381 \
+  -v tedd-dns-data:/data tedd-dns
+docker logs tedd-dns        # shows the setup key
+```
+
+**Windows** (PowerShell, with the .NET 10 SDK)
+
+```powershell
+git clone https://github.com/tedd/Tedd.DNS.git
+dotnet publish Tedd.DNS/src/Tedd.DNS.Web -c Release -o C:\Tedd.DNS
+cd C:\Tedd.DNS
+.\Tedd.DNS.Web.exe          # shows the setup key
+```
+
+Then open `http://<server>:5380`, enter the setup key, and create the first administrator. Point the DNS setting of
+your router or of your devices to the address of the server.
+
+### Server components
+
+| Project | Use |
+|---|---|
+| `Tedd.DNS.Web` | The DNS server and the web interface in one process. The usual choice. |
+| `Tedd.DNS.ModularServer.Host` | The DNS server as a console program without web interface, for more nodes on the same store. |
+| `Tedd.DNS.ModularServer` | The server engine: scripts, caches, synchronization, query log. |
+| `Tedd.DNS.Modules.*` | The storage modules. |
+| `Tedd.DNS.SimpleDnsServer` | A small sample server that uses only the libraries. Not a part of the product. |
+
+---
+
+## Build and test
+
+Requirement: the .NET 10 SDK.
+
+```bash
+dotnet build Tedd.DNS.slnx
+dotnet test Tedd.DNS.slnx
+```
+
+Some tests need external programs or servers and are inconclusive without them: `dig` and `nslookup` for the external
+protocol tests, SQL Server LocalDB, and the connection strings in `TEDD_DNS_TEST_MYSQL` and `TEDD_DNS_TEST_POSTGRESQL`.
+The tests write their data below `TEDD_DNS_TEST_ROOT`, or below the temporary folder if the variable is not set.
+
+## Releases
+
+| Trigger | Result |
+|---|---|
+| Push to `main` or a pull request | Build and tests on Linux and Windows, and a build and start test of the Docker images. |
+| Push to `deploy` with a new `<Version>` in `Directory.Build.props` | The five library packages go to nuget.org. |
+| Push to `deploy` that changes `site/` | The project site goes to GitHub Pages. |
+
+## Status and limits
+
+Version 0.1.0 is the first version.
+
+- The target framework is .NET 10.
+- DNSSEC validation supports the RSA and ECDSA algorithms. Ed25519 and Ed448 are not supported.
+- The server is not a recursive resolver: it forwards to upstream resolvers.
+- Scripts run inside the server process with full rights. Only administrators can change them.
+- The MySQL and PostgreSQL storage modules compile and pass the dialect tests, but they are not yet tested against a
+  database server.
+- The storage modules for databases use the packages MySqlConnector, Npgsql, Microsoft.Data.SqlClient, and
+  Microsoft.Data.Sqlite. The script editor uses BlazorMonaco. The libraries have no such dependencies.
+
+## License
+
+[Apache License 2.0](LICENSE)

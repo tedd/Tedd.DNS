@@ -1,0 +1,218 @@
+@page "/settings/blocking"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@inherits SettingsPageBase
+
+@inject DnsServerHost Host
+
+<SettingsPage Title="Blocking" Icon="shield" Lead="Turn blocking on or off, select the answer that a blocked name gets, and set how often the subscribed lists are downloaded.">
+    <SettingsScriptNotice Script="blocking" Effect="No name is blocked, and the settings of this page have no effect, until the script is on again." />
+
+    <SettingsCard Title="Blocking state" Icon="shield-check" Sub="A change applies at once.">
+        <Head>
+            @if (active)
+            {
+                <span class="badge badge-ok">On</span>
+            }
+            else
+            {
+                <span class="badge badge-blocked">@(resumesAt is null ? "Off" : "Paused")</span>
+            }
+        </Head>
+        <ChildContent>
+            <SettingsRow Name="@StateText" Key="@($"{UiConfigKeys.BlockingEnabled}, {UiConfigKeys.BlockingDisabledUntil}")">
+                <HelpContent>
+                    @if (active)
+                    {
+                        <span>Names on the lists and in the deny rules of a client's groups get the blocked answer. Turn blocking off to test if it is the cause of a problem.</span>
+                    }
+                    else if (resumesAt is { } time)
+                    {
+                        <span>All names are answered. Blocking starts again at @Clock.Format(time, "HH:mm:ss") (in @BrowserClock.Duration(time - DateTimeOffset.UtcNow)).</span>
+                    }
+                    else
+                    {
+                        <span>All names are answered. Blocking stays off until an administrator turns it on.</span>
+                    }
+                </HelpContent>
+                <ChildContent>
+                    @if (active)
+                    {
+                        <div class="settings-inline">
+                            <button type="button" class="btn" disabled="@Busy" @onclick="() => SetStateAsync(false, TimeSpan.FromSeconds(30))"><Icon Name="clock" /> Off for 30 seconds</button>
+                            <button type="button" class="btn" disabled="@Busy" @onclick="() => SetStateAsync(false, TimeSpan.FromMinutes(5))"><Icon Name="clock" /> 5 minutes</button>
+                            <button type="button" class="btn" disabled="@Busy" @onclick="() => SetStateAsync(false, TimeSpan.FromHours(1))"><Icon Name="clock" /> 1 hour</button>
+                        </div>
+                        <div class="settings-inline">
+                            <button type="button" class="btn btn-danger" disabled="@Busy" @onclick="() => confirmOff = true"><Icon Name="shield-off" /> Turn off until I turn it on</button>
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="settings-inline">
+                            <button type="button" class="btn btn-primary" disabled="@Busy" @onclick="() => SetStateAsync(true, null)"><Icon Name="shield-check" /> Turn blocking on now</button>
+                        </div>
+                    }
+                </ChildContent>
+            </SettingsRow>
+        </ChildContent>
+    </SettingsCard>
+
+    <SettingsCard Title="Answer for a blocked name" Icon="ban" Sub="What a device receives when it asks for a name that is blocked."
+                  Dirty="answer.IsDirty" Busy="Busy" ChangedElsewhere="answer.ChangedElsewhere" OnSave="SaveAnswerAsync" OnDiscard="() => Discard(answer)">
+        <SettingsRow Name="Blocking mode" Help="The default works for almost every device. Change it only if a device has a problem with the answer." Key="@UiConfigKeys.BlockingMode" Error="@mode.Error">
+            <div class="settings-options" role="radiogroup" aria-label="Blocking mode">
+                @foreach (ModeOption option in Modes)
+                {
+                    <label class="settings-option @(mode.Value == option.Value ? "on" : "")">
+                        <input type="radio" name="blocking-mode" checked="@(mode.Value == option.Value)" @onchange="() => mode.Value = option.Value" />
+                        <span>
+                            <span class="settings-option-title">@option.Title</span> <code>@option.Value</code>
+                            <span class="settings-option-text" style="display:block">@option.Text</span>
+                        </span>
+                    </label>
+                }
+            </div>
+        </SettingsRow>
+        @if (mode.Value == "ip")
+        {
+            <SettingsRow Name="IPv4 address" For="blocking-ipv4" Help="The answer for an A question in the mode ip. Empty: 0.0.0.0." Key="@UiConfigKeys.BlockingIPv4" Error="@ipv4.Error">
+                <input id="blocking-ipv4" class="input mono @(ipv4.Error is null ? "" : "invalid")" placeholder="0.0.0.0" autocomplete="off" spellcheck="false" @bind="ipv4.Value" @bind:event="oninput" />
+            </SettingsRow>
+            <SettingsRow Name="IPv6 address" For="blocking-ipv6" Help="The answer for an AAAA question in the mode ip. Empty: ::." Key="@UiConfigKeys.BlockingIPv6" Error="@ipv6.Error">
+                <input id="blocking-ipv6" class="input mono @(ipv6.Error is null ? "" : "invalid")" placeholder="::" autocomplete="off" spellcheck="false" @bind="ipv6.Value" @bind:event="oninput" />
+            </SettingsRow>
+        }
+        <SettingsRow Name="Time to live" For="blocking-ttl" Key="@UiConfigKeys.BlockingTtl" Error="@ttl.Error"
+                     Help="How long a device may remember a blocked answer. A short time makes a change of the rules work fast. Used by the modes null and ip; the default is 2 seconds.">
+            <div class="settings-inline">
+                <input id="blocking-ttl" class="input @(ttl.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="ttl.Value" @bind:event="oninput" />
+                <span class="settings-unit">seconds (0 to 86400)</span>
+            </div>
+        </SettingsRow>
+    </SettingsCard>
+
+    <SettingsCard Title="List update" Icon="refresh" Sub="The automatic download of the subscribed lists."
+                  Dirty="lists.IsDirty" Busy="Busy" ChangedElsewhere="lists.ChangedElsewhere" OnSave="SaveListsAsync" OnDiscard="() => Discard(lists)">
+        <SettingsRow Name="Update interval" For="lists-hours" Key="@UiConfigKeys.ListUpdateHours" Error="@updateHours.Error">
+            <HelpContent>
+                The web interface looks at the lists every 10 minutes, and downloads all of them when one is older than this interval. 0 turns the automatic update off; you can still <a href="tools">update the lists by hand</a>.
+            </HelpContent>
+            <ChildContent>
+                <div class="settings-inline">
+                    <input id="lists-hours" class="input @(updateHours.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="updateHours.Value" @bind:event="oninput" />
+                    <span class="settings-unit">hours (0 to 8760)</span>
+                </div>
+                <div class="chips" aria-label="Common intervals">
+                    @foreach ((string label, string hours) in Intervals)
+                    {
+                        <button type="button" class="chip @(updateHours.Value.Trim() == hours ? "on" : "")" @onclick="() => updateHours.Value = hours">@label</button>
+                    }
+                </div>
+            </ChildContent>
+        </SettingsRow>
+    </SettingsCard>
+</SettingsPage>
+
+<ConfirmDialog Open="confirmOff" Title="Turn blocking off?" ConfirmText="Turn blocking off" Danger="true" Busy="Busy"
+               Message="No name is blocked for any device until an administrator turns blocking on again."
+               OnConfirm="() => SetStateAsync(false, null)" OnCancel="() => confirmOff = false" />
+
+@code {
+    private sealed record ModeOption(string Value, string Title, string Text);
+
+    // The values that Scripts/blocking.cs reads. Every other text gives the answer of "null".
+    private static readonly ModeOption[] Modes =
+    [
+        new("null", "Null address (default)", "Answers 0.0.0.0 and ::. The device stops at once, without a wait for a connection. The best choice in most networks."),
+        new("nxdomain", "Name does not exist", "Answers NXDOMAIN, as if the name was never registered."),
+        new("nodata", "No data", "Answers that the name exists but has no record of the asked type (NOERROR without records)."),
+        new("ip", "Your own address", "Answers with the addresses below, for example of a web server in your network that shows a \"blocked\" page."),
+    ];
+
+    private static readonly (string Label, string Hours)[] Intervals = [("Off", "0"), ("Every day", "24"), ("Every week", "168"), ("Every 30 days", "720")];
+
+    private SettingsDraft answer = default!, lists = default!;
+    private SettingsField mode = default!, ipv4 = default!, ipv6 = default!, ttl = default!, updateHours = default!;
+    private bool active = true, confirmOff;
+    private DateTimeOffset? resumesAt;
+
+    private string StateText => active ? "Blocking is on" : resumesAt is null ? "Blocking is off" : "Blocking is paused";
+
+    protected override void OnInitialized()
+    {
+        base.OnInitialized();
+        answer = NewDraft();
+        mode = answer.Add(UiConfigKeys.BlockingMode, ReadMode);
+        ipv4 = answer.Text(UiConfigKeys.BlockingIPv4);
+        ipv6 = answer.Text(UiConfigKeys.BlockingIPv6);
+        ttl = answer.Number(UiConfigKeys.BlockingTtl, 2);
+        lists = NewDraft();
+        updateHours = lists.Number(UiConfigKeys.ListUpdateHours, 168);
+        ReadState();
+        // A timed pause ends without a change of a setting, so the page reads the clock.
+        StartTimer(TimeSpan.FromSeconds(1));
+    }
+
+    private static string ReadMode(string? raw) => raw?.Trim().ToLowerInvariant() switch
+    {
+        "nxdomain" => "nxdomain",
+        "nodata" => "nodata",
+        "ip" => "ip",
+        _ => "null",
+    };
+
+    private void ReadState()
+    {
+        active = Settings.IsBlockingActive;
+        resumesAt = Settings.BlockingResumesAt;
+    }
+
+    protected override void OnStoredValuesChanged() => ReadState();
+
+    // The page renders each second only while a countdown shows.
+    protected override bool OnTick()
+    {
+        bool wasActive = active;
+        ReadState();
+        return wasActive != active || resumesAt is not null;
+    }
+
+    private async Task SetStateAsync(bool enabled, TimeSpan? duration)
+    {
+        confirmOff = false;
+        await RunAsync(async () =>
+        {
+            await Settings.SetBlockingAsync(enabled, duration);
+            // The DNS server of this process reads the change before the message shows.
+            await Host.NotifyChangedAsync();
+        }, enabled ? "Blocking is on." : duration is { } time ? $"Blocking is off for {BrowserClock.Duration(time)}." : "Blocking is off until you turn it on.", "The blocking state did not change");
+    }
+
+    private async Task SaveAnswerAsync()
+    {
+        answer.ClearErrors();
+        ipv4.Value = ipv4.Value.Trim();
+        ipv6.Value = ipv6.Value.Trim();
+        if (mode.Value != "ip")
+        {
+            // The address fields do not show in the other modes, so an edit of them is not stored.
+            ipv4.Value = ipv4.Stored;
+            ipv6.Value = ipv6.Stored;
+        }
+        else
+        {
+            if (ipv4.Value.Length != 0 && !(NetAddress.TryParse(ipv4.Value, out NetAddress v4) && v4.IsIPv4)) ipv4.Error = "Enter an IPv4 address such as 192.168.1.10, or leave the field empty.";
+            if (ipv6.Value.Length != 0 && !(NetAddress.TryParse(ipv6.Value, out NetAddress v6) && v6.IsIPv6)) ipv6.Error = "Enter an IPv6 address such as fd00::10, or leave the field empty.";
+        }
+        ttl.RequireNumber(0, 86_400);
+        if (answer.HasErrors) return;
+        await SaveAsync(answer, "The answer for blocked names is saved.");
+    }
+
+    private async Task SaveListsAsync()
+    {
+        lists.ClearErrors();
+        if (!updateHours.RequireNumber(0, 8760)) return;
+        await SaveAsync(lists, updateHours.Value == "0" ? "The automatic list update is off." : "The list update interval is saved.");
+    }
+}

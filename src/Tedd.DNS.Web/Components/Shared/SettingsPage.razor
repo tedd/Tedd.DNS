@@ -1,0 +1,31 @@
+@* The frame of each settings page: one header style, and the cards below it in one column. *@
+<PageTitle>@Title · Settings · Tedd.DNS</PageTitle>
+
+<div class="settings-page @(Wide ? "wide" : "")">
+    <header class="page-header settings-header">
+        <div class="settings-title">
+            <span class="settings-icon"><Icon Name="@Icon" /></span>
+            <div>
+                <div class="settings-crumb">Settings</div>
+                <h1>@Title</h1>
+                <p class="page-lead">@Lead</p>
+            </div>
+        </div>
+        @if (Actions is not null)
+        {
+            <div class="page-actions">@Actions</div>
+        }
+    </header>
+    <div class="stack">@ChildContent</div>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public string Title { get; set; } = "";
+    /// <summary>One or two sentences that say what the page is for.</summary>
+    [Parameter, EditorRequired] public string Lead { get; set; } = "";
+    [Parameter] public string Icon { get; set; } = "settings";
+    /// <summary>True: the page uses the full width, for a page with a wide table.</summary>
+    [Parameter] public bool Wide { get; set; }
+    [Parameter] public RenderFragment? Actions { get; set; }
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+}

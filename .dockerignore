@@ -1,0 +1,17 @@
+# Only the sources of the server components go into the build context.
+.git
+.github
+.claude
+.vs
+.idea
+**/bin
+**/obj
+src/Tedd.DNS.Web/data/*
+!src/Tedd.DNS.Web/data/*.cs
+artifacts
+site
+tests
+*.md
+!src/NUGET.md
+Dockerfile
+.dockerignore

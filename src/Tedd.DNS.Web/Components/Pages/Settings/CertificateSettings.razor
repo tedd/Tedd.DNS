@@ -1,0 +1,285 @@
+@page "/settings/certificate"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@inherits SettingsPageBase
+
+@inject CertificateService Certificates
+@inject SettingsSystemInfo SystemInfo
+@inject IJSRuntime JS
+
+<SettingsPage Title="Certificate" Icon="certificate" Lead="The TLS certificate of this installation. The HTTPS port of the web interface, DNS over TLS and DNS over HTTPS use it.">
+    <div class="alert @(changed ? "alert-warn" : "")" role="status">
+        <Icon Name="@(changed ? "alert" : "info")" />
+        <span>
+            @if (changed)
+            {
+                <strong>The certificate was changed. Start the application again to use it. </strong>
+            }
+            A new certificate applies at the next start of the application: the web interface reads the certificate when it starts, and a DNS server reads it when it opens its listeners.
+            @if (SystemInfo.WebAddressesFromHostSettings)
+            {
+                <span> The addresses of this web interface come from the settings of the web server (ASPNETCORE_URLS or Kestrel:Endpoints), so its HTTPS port uses the certificate of those settings, and not this one.</span>
+            }
+        </span>
+    </div>
+
+    <SettingsCard Title="Stored certificate" Icon="certificate">
+        <Head>
+            @if (current is not null)
+            {
+                <span class="badge @(current.IsExpired ? "badge-blocked" : current.IsSelfSigned ? "badge-local" : "badge-ok")">@(current.IsExpired ? "Expired" : current.IsSelfSigned ? "Self-signed" : "From a certificate authority")</span>
+            }
+        </Head>
+        <ChildContent>
+            @if (!loaded)
+            {
+                <div class="card-body"><div class="skeleton" style="height:8rem"></div></div>
+            }
+            else if (current is null)
+            {
+                <EmptyState Icon="certificate" Title="No certificate" Text="The store has no certificate that can be read. The application creates a self-signed certificate at its next start, or you import or create one below." />
+            }
+            else
+            {
+                <div class="card-body">
+                    <dl class="facts settings-facts">
+                        <dt>Issued to</dt>
+                        <dd class="mono">@current.Subject</dd>
+                        <dt>Names</dt>
+                        <dd>
+                            @if (current.Names.Count == 0)
+                            {
+                                <span class="muted">The certificate lists no name.</span>
+                            }
+                            else
+                            {
+                                <div class="chips">
+                                    @foreach (string name in current.Names)
+                                    {
+                                        <span class="badge mono">@name</span>
+                                    }
+                                </div>
+                            }
+                        </dd>
+                        <dt>Issued by</dt>
+                        <dd class="mono">@current.Issuer</dd>
+                        <dt>Kind</dt>
+                        <dd>
+                            @if (current.IsSelfSigned)
+                            {
+                                <span>Self-signed. The connection is encrypted, but a browser shows a warning, and passkeys do not work, until the browser trusts this certificate.</span>
+                            }
+                            else
+                            {
+                                <span>Issued by a certificate authority. Browsers that trust that authority show no warning for the names above.</span>
+                            }
+                        </dd>
+                        @if (!current.IsSelfSigned)
+                        {
+                            <dt>Chain</dt>
+                            <dd>
+                                @if (current.Intermediates == 0)
+                                {
+                                    <span>The file had no intermediate certificate. Some clients refuse the connection then, because they can not find the path to the authority. Import a file that has the full chain.</span>
+                                }
+                                else
+                                {
+                                    <span>@current.Intermediates more @(current.Intermediates == 1 ? "certificate" : "certificates") of the issuer. The servers send @(current.Intermediates == 1 ? "it" : "them") with the certificate.</span>
+                                }
+                            </dd>
+                        }
+                        <dt>Valid from</dt>
+                        <dd>@Clock.Format(ToUtc(current.NotBefore), "yyyy-MM-dd HH:mm")</dd>
+                        <dt>Valid to</dt>
+                        <dd>
+                            @Clock.Format(ToUtc(current.NotAfter), "yyyy-MM-dd HH:mm")
+                            @if (current.IsExpired)
+                            {
+                                <span class="badge badge-blocked">Expired</span>
+                            }
+                            else
+                            {
+                                int days = (int)(ToUtc(current.NotAfter) - DateTimeOffset.UtcNow).TotalDays;
+                                <span class="badge @(days < 30 ? "badge-local" : "badge-muted")">@days @(days == 1 ? "day" : "days") left</span>
+                            }
+                        </dd>
+                        <dt>Thumbprint (SHA-1)</dt>
+                        <dd class="mono">@current.Thumbprint</dd>
+                    </dl>
+                </div>
+            }
+        </ChildContent>
+    </SettingsCard>
+
+    <SettingsCard Title="Import a certificate" Icon="upload" Sub="Use a certificate from a certificate authority, so that browsers trust this web interface.">
+        <SettingsRow Name="PKCS #12 file" Error="@importError">
+            <HelpContent>
+                A file of the type .pfx or .p12 that holds the certificate <strong>and its private key</strong>, up to @(MaxFileBytes / 1024) KB.
+                The names in the certificate must be the names that people type in the browser.
+            </HelpContent>
+            <ChildContent>
+                <div class="settings-file">
+                    <InputFile @key="fileKey" OnChange="OnFileAsync" accept=".pfx,.p12,application/x-pkcs12" aria-label="PKCS #12 file" />
+                    @if (file is not null)
+                    {
+                        <span class="field-hint">@fileName · @file.Length.ToString("N0", CultureInfo.InvariantCulture) bytes</span>
+                    }
+                </div>
+            </ChildContent>
+        </SettingsRow>
+        <SettingsRow Name="Password of the file" For="pfx-password" Help="Leave the field empty if the file has no password. The password is used for this import only; it is not stored.">
+            <input id="pfx-password" class="input" type="password" autocomplete="off" @bind="filePassword" />
+        </SettingsRow>
+        <div class="card-foot">
+            <span class="grow">The import replaces the stored certificate.</span>
+            <button type="button" class="btn btn-primary" disabled="@(file is null || Busy)" @onclick="() => confirm = Pending.Import"><Icon Name="upload" /> Import</button>
+        </div>
+    </SettingsCard>
+
+    <SettingsCard Title="Create a self-signed certificate" Icon="refresh" Sub="For a network without a certificate authority, or when the stored certificate expired.">
+        <SettingsRow Name="Host names and addresses" For="cert-names" Error="@createError">
+            <HelpContent>
+                The names and IP addresses that people type to reach this server, with commas or line breaks between them, for example <code>dns.home.lan, 192.168.1.2</code>.
+                The names <code>localhost</code> and <code>@SystemInfo.MachineName</code> and the loopback addresses are always added. The certificate is valid for 825 days.
+            </HelpContent>
+            <ChildContent>
+                <textarea id="cert-names" class="textarea mono" style="min-height:4.5rem" placeholder="dns.home.lan" spellcheck="false" @bind="hostNames" @bind:event="oninput"></textarea>
+            </ChildContent>
+        </SettingsRow>
+        <div class="card-foot">
+            <span class="grow">A browser does not trust a self-signed certificate until you add it to the trusted certificates of the device.</span>
+            <button type="button" class="btn" disabled="@Busy" @onclick="() => confirm = Pending.Create"><Icon Name="plus" /> Create</button>
+        </div>
+    </SettingsCard>
+</SettingsPage>
+
+<ConfirmDialog Open="@(confirm != Pending.None)" Title="Replace the certificate?" ConfirmText="@(confirm == Pending.Import ? "Import and replace" : "Create and replace")"
+               Danger="@(current is { IsSelfSigned: false, IsExpired: false })" Busy="Busy" OnConfirm="ConfirmAsync" OnCancel="() => confirm = Pending.None"
+               Message="@(current is { IsSelfSigned: false, IsExpired: false }
+                            ? "The stored certificate comes from a certificate authority and is still valid. It is deleted from the store; keep a copy of its file if you need it again."
+                            : "The stored certificate is replaced. The new one is used after the next start of the application.")">
+    @if (confirm == Pending.Create)
+    {
+        <p class="muted">Devices that trusted the old self-signed certificate show a warning again until they trust the new one.</p>
+    }
+</ConfirmDialog>
+
+@code {
+    private enum Pending { None, Import, Create }
+
+    private const int MaxFileBytes = 1024 * 1024;
+
+    private CertificateInfo? current;
+    private byte[]? file;
+    private string fileName = "", filePassword = "", hostNames = "";
+    private string? importError, createError;
+    private Pending confirm;
+    private bool loaded, changed;
+    private int fileKey;
+
+    protected override async Task OnInitializedAsync() => await LoadAsync();
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try
+        {
+            // The name in the address bar is a name that the certificate needs.
+            string host = new Uri(await JS.InvokeAsync<string>("teddDns.origin")).Host;
+            if (hostNames.Length == 0 && host is not ("localhost" or "127.0.0.1" or "[::1]"))
+            {
+                hostNames = host.Trim('[', ']');
+                StateHasChanged();
+            }
+        }
+        catch (Exception e) when (e is JSException or InvalidOperationException or OperationCanceledException or JSDisconnectedException or UriFormatException)
+        {
+            // Without the answer of the browser, the field starts empty.
+        }
+    }
+
+    private async Task LoadAsync()
+    {
+        try
+        {
+            current = await Certificates.GetAsync();
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The certificate could not be read: " + e.Message);
+        }
+        loaded = true;
+    }
+
+    // The certificate gives its times as local times of the server.
+    private static DateTimeOffset ToUtc(DateTime time) => new(time.ToUniversalTime());
+
+    private async Task OnFileAsync(InputFileChangeEventArgs e)
+    {
+        (file, fileName, importError) = (null, e.File.Name, null);
+        if (e.File.Size > MaxFileBytes)
+        {
+            importError = $"The file has {e.File.Size:N0} bytes. The limit is {MaxFileBytes / 1024} KB; a certificate file is much smaller.";
+            return;
+        }
+        try
+        {
+            using var buffer = new MemoryStream();
+            await using Stream stream = e.File.OpenReadStream(MaxFileBytes);
+            await stream.CopyToAsync(buffer);
+            file = buffer.ToArray();
+        }
+        catch (IOException error)
+        {
+            importError = "The file could not be read: " + error.Message;
+        }
+    }
+
+    private async Task ConfirmAsync()
+    {
+        Pending action = confirm;
+        confirm = Pending.None;
+        if (action == Pending.Import) await ImportAsync();
+        else if (action == Pending.Create) await CreateAsync();
+    }
+
+    private async Task ImportAsync()
+    {
+        if (file is not { } bytes) return;
+        importError = null;
+        await RunAsync(async () =>
+        {
+            try
+            {
+                current = await Certificates.ImportAsync(bytes, filePassword);
+            }
+            catch (InvalidOperationException e)
+            {
+                importError = e.Message;
+                return;
+            }
+            (file, filePassword, changed) = (null, "", true);
+            fileKey++;
+            Toasts.Show("The certificate is imported. Start the application again to use it.");
+        }, null, "The certificate was not imported");
+    }
+
+    private async Task CreateAsync()
+    {
+        createError = null;
+        string[] names = hostNames.Split([',', ';', ' ', '\n', '\r', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        await RunAsync(async () =>
+        {
+            try
+            {
+                current = await Certificates.CreateSelfSignedAsync(names);
+            }
+            catch (InvalidOperationException e)
+            {
+                createError = e.Message;
+                return;
+            }
+            changed = true;
+            Toasts.Show("A new self-signed certificate is stored. Start the application again to use it.");
+        }, null, "The certificate was not created");
+    }
+}

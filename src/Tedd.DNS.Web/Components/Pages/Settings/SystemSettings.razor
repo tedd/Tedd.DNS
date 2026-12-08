@@ -1,0 +1,433 @@
+@page "/settings"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@inherits SettingsPageBase
+
+@inject DnsServerHost Host
+@inject QueryLogIndex Log
+@inject SettingsSystemInfo SystemInfo
+@inject IJSRuntime JS
+
+<SettingsPage Title="System" Icon="server" Lead="What runs here, where the data is stored, which addresses the servers listen on, and how much work the DNS server did.">
+    <SettingsCard Title="This installation" Icon="info">
+        <div class="card-body">
+            <dl class="facts settings-facts">
+                <dt>Version</dt>
+                <dd>
+                    <strong>Tedd.DNS @SystemInfo.Version</strong>
+                    @if (SystemInfo.Revision is { } revision)
+                    {
+                        <span class="settings-source mono">Source revision @revision</span>
+                    }
+                </dd>
+                <dt>Runtime</dt>
+                <dd>@SystemInfo.Runtime</dd>
+                <dt>Operating system</dt>
+                <dd>@SystemInfo.OperatingSystem</dd>
+                <dt>Computer</dt>
+                <dd class="mono">@SystemInfo.MachineName</dd>
+                <dt>Running since</dt>
+                <dd>
+                    @Clock.Format(SystemInfo.ProcessStarted, "yyyy-MM-dd HH:mm")
+                    <span class="badge badge-muted">@BrowserClock.Duration(DateTimeOffset.UtcNow - SystemInfo.ProcessStarted)</span>
+                </dd>
+                <dt>Environment</dt>
+                <dd>@SystemInfo.EnvironmentName</dd>
+                <dt>Program directory</dt>
+                <dd class="mono">@SystemInfo.ContentRoot</dd>
+            </dl>
+        </div>
+    </SettingsCard>
+
+    <SettingsCard Title="Storage" Icon="database" Sub="Start-up settings. A change needs a new start of the program.">
+        <div class="settings-note">
+            <p>The store holds all data of the installation: the settings, the groups, clients, domains and lists, the local records, the scripts, the users, and the query log. DNS servers that use the same store work as one cluster.</p>
+        </div>
+        <SettingsRow Name="Storage module" Key="@($"{SettingsSystemInfo.ModuleVariable} (environment variable) or Storage:Module")" Help="The kind of store: sqlite, filesystem, sqlserver, or another installed module.">
+            <div><strong>@SystemInfo.ModuleName</strong></div>
+            <span class="settings-source">Configured as <span class="mono">@module.Value</span>, from: @module.Source</span>
+        </SettingsRow>
+        <SettingsRow Name="Storage configuration" Key="@($"{SettingsSystemInfo.ConfigVariable} (environment variable) or Storage:Config")" Help="The file, the directory, or the connection string of the store. Passwords and keys in it are not shown.">
+            @if (moduleConfiguration.Value.Length == 0)
+            {
+                <div class="muted">No configuration; the module uses its own default.</div>
+            }
+            else
+            {
+                <div class="mono settings-value">@moduleConfiguration.Value</div>
+            }
+            <span class="settings-source">From: @moduleConfiguration.Source</span>
+        </SettingsRow>
+    </SettingsCard>
+
+    <SettingsCard Title="DNS server" Icon="network" Sub="The DNS server inside this process.">
+        <Head>
+            @if (!Host.IsEnabled)
+            {
+                <span class="badge badge-muted">Off</span>
+            }
+            else if (server is null)
+            {
+                <span class="badge badge-local">Not started</span>
+            }
+            else if (server.ListenerError is not null)
+            {
+                <span class="badge badge-blocked">Does not listen</span>
+            }
+            else
+            {
+                <span class="badge badge-ok">Running</span>
+            }
+        </Head>
+        <ChildContent>
+            @if (!Host.IsEnabled)
+            {
+                <div class="settings-note">
+                    <p>This process answers no DNS requests (start-up setting <code>Dns:Enabled</code> is false). It only administers the store. Separate DNS server processes on the same store answer the requests; they read each change at their next look at the store.</p>
+                </div>
+            }
+            else if (server is null)
+            {
+                <EmptyState Icon="network" Title="The DNS server is not started" Text="The server starts with the program. If this text stays, read the log output of the program for the reason." />
+            }
+            else
+            {
+                @if (server.ListenerError is { } listenerError)
+                {
+                    <div class="settings-note">
+                        <div class="alert alert-danger" role="alert">
+                            <Icon Name="alert" />
+                            <div>
+                                <strong>The DNS listeners did not start, so this server answers no request.</strong>
+                                <div class="settings-value">@listenerError</div>
+                                <div class="muted">Usual reasons: another program uses port 53, or the program has no right to open the port. The server opens the listeners again when the listen addresses change, and at the next start of the program.</div>
+                            </div>
+                        </div>
+                    </div>
+                }
+                <SettingsRow Name="Node name" Key="Dns:NodeName (environment variable Dns__NodeName)" Help="The name of this server in a cluster. Without the start-up setting, it is the name of the computer.">
+                    <div class="mono">@server.NodeName</div>
+                </SettingsRow>
+                <SettingsRow Name="DNS listeners" Help="The addresses and ports that the server answers on, for UDP, TCP, and DNS over TLS.">
+                    @if (server.LocalEndPoints.Count == 0)
+                    {
+                        <div class="muted">No listener is open.</div>
+                    }
+                    else
+                    {
+                        <div class="chips">
+                            @foreach (string endPoint in server.LocalEndPoints.Select(e => e.ToString()).Distinct())
+                            {
+                                <span class="badge mono">@endPoint</span>
+                            }
+                        </div>
+                    }
+                    <span class="settings-source">@ListenSource("Dns:Listen", DnsConfigKeys.Listen, DnsConfigKeys.DefaultListen)</span>
+                </SettingsRow>
+                <SettingsRow Name="DNS over HTTPS" Help="The addresses for DNS over HTTPS. They use the stored certificate.">
+                    @if (server.DohUrls.Count == 0)
+                    {
+                        <div class="muted">Off.</div>
+                    }
+                    else
+                    {
+                        <div class="chips">
+                            @foreach (string url in server.DohUrls)
+                            {
+                                <span class="badge mono">@url</span>
+                            }
+                        </div>
+                    }
+                    <span class="settings-source">@ListenSource("Dns:DohListen", DnsConfigKeys.DohListen, "")</span>
+                </SettingsRow>
+                <div class="settings-note">
+                    <p class="muted">
+                        The listen addresses are the keys <code>@DnsConfigKeys.Listen</code> and <code>@DnsConfigKeys.DohListen</code> of the store. All DNS servers on the store use them, and a change starts the listeners again at once.
+                        A wrong value stops all DNS answers, so this page does not edit them; an administrator who knows the format changes them on the page <a href="settings/all">All settings</a>.
+                        The start-up settings <code>Dns:Listen</code> and <code>Dns:DohListen</code> replace them for one process.
+                    </p>
+                </div>
+            }
+        </ChildContent>
+    </SettingsCard>
+
+    <SettingsCard Title="Web interface" Icon="globe" Sub="Start-up settings. A change needs a new start of the program.">
+        <SettingsRow Name="Addresses" Key="@(SystemInfo.WebAddressesFromHostSettings ? "ASPNETCORE_URLS, ASPNETCORE_HTTP_PORTS, ASPNETCORE_HTTPS_PORTS, or Kestrel:Endpoints" : "Ui:HttpPort and Ui:HttpsPort")">
+            <HelpContent>
+                @if (SystemInfo.WebAddressesFromHostSettings)
+                {
+                    <span>The addresses come from the settings of the web server, so <code>Ui:HttpPort</code> and <code>Ui:HttpsPort</code> have no effect.</span>
+                }
+                else
+                {
+                    <span>The web interface listens on all addresses of the computer: HTTP on port @SystemInfo.Setting("Ui:HttpPort", "5380"), HTTPS on port @SystemInfo.Setting("Ui:HttpsPort", "5381") with the stored certificate. The port 0 turns one of them off.</span>
+                }
+            </HelpContent>
+            <ChildContent>
+                @if (SystemInfo.WebAddresses.Count == 0)
+                {
+                    <div class="muted">The web server did not report its addresses.</div>
+                }
+                else
+                {
+                    <div class="chips">
+                        @foreach (string address in SystemInfo.WebAddresses)
+                        {
+                            <span class="badge mono">@address</span>
+                        }
+                    </div>
+                }
+            </ChildContent>
+        </SettingsRow>
+        <SettingsRow Name="Send HTTP to HTTPS" Key="Ui:HttpsRedirect" Help="On: a request over HTTP gets a redirect to the HTTPS address.">
+            <div>@(IsOn(SystemInfo.Setting("Ui:HttpsRedirect", "false")) ? "On" : "Off")</div>
+        </SettingsRow>
+        <SettingsRow Name="Trusted proxies" Key="Ui:TrustedProxies" Help="The reverse proxies whose headers tell the web interface the address of the browser and the use of HTTPS. Without an entry, no such header is used.">
+            @if (SystemInfo.TrustedProxies.Count == 0)
+            {
+                <div class="muted">None.</div>
+            }
+            else
+            {
+                <div class="chips">
+                    @foreach (string proxy in SystemInfo.TrustedProxies)
+                    {
+                        <span class="badge mono">@proxy</span>
+                    }
+                </div>
+            }
+        </SettingsRow>
+        <SettingsRow Name="Look at the store every" Key="Ui:SyncSeconds" Help="How often the web interface looks for changes that another server or another program stored.">
+            <div>@SystemInfo.Setting("Ui:SyncSeconds", "5") seconds</div>
+        </SettingsRow>
+    </SettingsCard>
+
+    <SettingsCard Title="Statistics" Icon="activity" Sub="@(statistics is null ? "The counters of the DNS server inside this process." : $"Since the start of the DNS server, {BrowserClock.Duration(DateTimeOffset.UtcNow - statistics.StartedAt)} ago. The numbers start at zero with each start.")">
+        @if (statistics is null)
+        {
+            <EmptyState Icon="activity" Title="No statistics" Text="This process runs no DNS server, so it has no counters. The dashboard shows the numbers from the query log of all servers." />
+        }
+        else
+        {
+            <div class="settings-note">
+                <h3 class="settings-subhead">Requests</h3>
+                <div class="settings-counts">
+                    <div class="settings-count">
+                        <div class="settings-count-value">@Number(statistics.Requests)</div>
+                        <div class="settings-count-label">All requests</div>
+                    </div>
+                    @foreach ((DnsQueryStatus status, string label) in StatusLabels)
+                    {
+                        long count = (int)status < statistics.ByStatus.Count ? statistics[status] : 0;
+                        if (count == 0 && status is not (DnsQueryStatus.Forwarded or DnsQueryStatus.Cached or DnsQueryStatus.BlockedList)) continue;
+                        <div class="settings-count">
+                            <div class="settings-count-value">@Number(count)</div>
+                            <div class="settings-count-label">@label</div>
+                        </div>
+                    }
+                    <div class="settings-count">
+                        <div class="settings-count-value">@statistics.OpenTcpConnections</div>
+                        <div class="settings-count-label">Open TCP connections</div>
+                    </div>
+                </div>
+            </div>
+            <div class="settings-note">
+                <h3 class="settings-subhead">Cache</h3>
+                <div class="settings-counts">
+                    <div class="settings-count">
+                        <div class="settings-count-value">@Number(statistics.CacheEntries)</div>
+                        <div class="settings-count-label">Answers in the cache</div>
+                    </div>
+                    <div class="settings-count">
+                        <div class="settings-count-value">@Number(statistics.CacheHits)</div>
+                        <div class="settings-count-label">Answered from the cache</div>
+                    </div>
+                    <div class="settings-count">
+                        <div class="settings-count-value">@Number(statistics.CacheMisses)</div>
+                        <div class="settings-count-label">Asked upstream</div>
+                    </div>
+                    <div class="settings-count">
+                        <div class="settings-count-value">@Percent(statistics.CacheHits, statistics.CacheHits + statistics.CacheMisses)</div>
+                        <div class="settings-count-label">Cache hit rate</div>
+                    </div>
+                </div>
+            </div>
+            <div class="settings-note">
+                <h3 class="settings-subhead">Log, store and scripts</h3>
+                <div class="settings-counts">
+                    <div class="settings-count">
+                        <div class="settings-count-value">@Number(statistics.LogRecordsWritten)</div>
+                        <div class="settings-count-label">Log records stored</div>
+                    </div>
+                    <div class="settings-count">
+                        <div class="settings-count-value">@Number(statistics.LogRecordsDropped)</div>
+                        <div class="settings-count-label">Log records lost</div>
+                    </div>
+                    <div class="settings-count">
+                        <div class="settings-count-value">@Number(statistics.SyncPolls)</div>
+                        <div class="settings-count-label">Looks at the store</div>
+                    </div>
+                    <div class="settings-count">
+                        <div class="settings-count-value">@Number(statistics.ScriptReloads)</div>
+                        <div class="settings-count-label">Script loads</div>
+                    </div>
+                    <div class="settings-count">
+                        <div class="settings-count-value">@Number(statistics.ScriptErrors)</div>
+                        <div class="settings-count-label">Script errors</div>
+                    </div>
+                </div>
+                @if (statistics.ScriptErrors > 0)
+                {
+                    <p class="field-hint" style="margin-top:.6rem">A script failed during a request. The page <a href="scripts">Scripts</a> shows which script, and the last error.</p>
+                }
+                @if (statistics.LogRecordsDropped > 0)
+                {
+                    <p class="field-hint" style="margin-top:.6rem">Log records were lost: the store was too slow, or it refused the data. The DNS answers are not affected.</p>
+                }
+            </div>
+        }
+        <SettingsRow Name="Query log in memory" Help="The records that the dashboard and the query log page can show. The page Privacy and log explains the limit.">
+            <div><strong>@Number(Log.Count)</strong> of @Number(Log.Capacity) records</div>
+            <div class="settings-meter" role="img" aria-label="Used part of the limit"><span style="width:@((Log.Count * 100.0 / Math.Max(1, Log.Capacity)).ToString("0.#", CultureInfo.InvariantCulture))%"></span></div>
+        </SettingsRow>
+    </SettingsCard>
+
+    <SettingsCard Title="Actions" Icon="zap" Sub="None of these actions deletes data.">
+        <div class="settings-actions">
+            <div class="settings-action">
+                <div class="grow">
+                    <div class="setting-name">Read the store now</div>
+                    <div class="setting-help">The web interface and the DNS server of this process look at the store for changes at once, and do not wait for their interval. Use it after another program changed the store.</div>
+                </div>
+                <button type="button" class="btn" disabled="@Busy" @onclick="ReadStoreAsync"><Icon Name="refresh" /> Read the store</button>
+            </div>
+            <div class="settings-action">
+                <div class="grow">
+                    <div class="setting-name">Read the query log now</div>
+                    <div class="setting-help">The DNS server of this process stores the log records that it holds in memory, and the web interface reads the new records. The dashboard and the query log then show the newest requests.</div>
+                </div>
+                <button type="button" class="btn" disabled="@Busy" @onclick="ReadLogAsync"><Icon Name="list" /> Read the log</button>
+            </div>
+            <div class="settings-action">
+                <div class="grow">
+                    <div class="setting-name">Load the scripts again</div>
+                    <div class="setting-help">Each DNS server on this store compiles and starts all scripts again: the server of this process at once, other servers at their next look at the store. Use it when a script is in a wrong state.</div>
+                </div>
+                <button type="button" class="btn" disabled="@Busy" @onclick="() => confirmScripts = true"><Icon Name="code" /> Load the scripts</button>
+            </div>
+        </div>
+    </SettingsCard>
+
+    <SettingsCard Title="Appearance" Icon="sun">
+        <SettingsRow Name="Theme" Help="The colours of the web interface. The choice is kept in this browser only; each browser has its own. The button at the top of each page changes it too.">
+            <div class="chips" role="group" aria-label="Theme">
+                <button type="button" class="chip @(theme == "dark" ? "on" : "")" aria-pressed="@(theme == "dark" ? "true" : "false")" disabled="@(theme is null)" @onclick="@(() => SetThemeAsync("dark"))"><Icon Name="moon" /> Dark</button>
+                <button type="button" class="chip @(theme == "light" ? "on" : "")" aria-pressed="@(theme == "light" ? "true" : "false")" disabled="@(theme is null)" @onclick="@(() => SetThemeAsync("light"))"><Icon Name="sun" /> Light</button>
+            </div>
+        </SettingsRow>
+    </SettingsCard>
+</SettingsPage>
+
+<ConfirmDialog Open="confirmScripts" Title="Load the scripts again?" ConfirmText="Load the scripts" Busy="Busy" OnConfirm="ReloadScriptsAsync" OnCancel="() => confirmScripts = false"
+               Message="All scripts start again. The old scripts answer the requests until the new ones are ready, so no request is lost.">
+    <p class="muted">What a script holds in memory starts new, for example the request counters of the rate limit.</p>
+</ConfirmDialog>
+
+@code {
+    private static readonly (DnsQueryStatus Status, string Label)[] StatusLabels =
+    [
+        (DnsQueryStatus.Forwarded, "Forwarded"), (DnsQueryStatus.Cached, "From the cache"), (DnsQueryStatus.Local, "Local answers"), (DnsQueryStatus.Allowed, "Permitted by a rule"),
+        (DnsQueryStatus.BlockedList, "Blocked by a list"), (DnsQueryStatus.BlockedExact, "Blocked by a domain rule"), (DnsQueryStatus.BlockedRegex, "Blocked by a regex rule"),
+        (DnsQueryStatus.RateLimited, "Rate limited"), (DnsQueryStatus.Refused, "Refused"), (DnsQueryStatus.Error, "Errors"), (DnsQueryStatus.Dropped, "Not answered"),
+        (DnsQueryStatus.Custom1, "Custom 1"), (DnsQueryStatus.Custom2, "Custom 2"), (DnsQueryStatus.Custom3, "Custom 3"), (DnsQueryStatus.Custom4, "Custom 4"), (DnsQueryStatus.Unknown, "Unknown"),
+    ];
+
+    private SettingsStartupValue module = default!, moduleConfiguration = default!;
+    private ModularDnsServer? server;
+    private ModularServerStatistics? statistics;
+    private string? theme;
+    private bool confirmScripts;
+
+    protected override void OnInitialized()
+    {
+        base.OnInitialized();
+        (module, moduleConfiguration) = (SystemInfo.Module, SystemInfo.ModuleConfiguration);
+        ReadServer();
+        StartTimer(TimeSpan.FromSeconds(2));
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try
+        {
+            theme = await JS.InvokeAsync<string>("teddDns.theme");
+            StateHasChanged();
+        }
+        catch (Exception e) when (e is JSException or JSDisconnectedException or InvalidOperationException or OperationCanceledException)
+        {
+            // Without an answer of the browser, the theme buttons stay off.
+        }
+    }
+
+    protected override bool OnTick()
+    {
+        ReadServer();
+        return true;
+    }
+
+    private void ReadServer()
+    {
+        server = Host.Server;
+        statistics = server?.GetStatistics();
+    }
+
+    private static string Number(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
+
+    private static string Percent(long part, long total) => total == 0 ? "–" : (part * 100.0 / total).ToString("0.#", CultureInfo.InvariantCulture) + " %";
+
+    private static bool IsOn(string value) => bool.TryParse(value, out bool on) && on;
+
+    private string ListenSource(string startupKey, string storeKey, string defaultValue)
+    {
+        if (SystemInfo.Setting(startupKey, "") is { Length: > 0 } startup) return $"From the start-up setting {startupKey}: {startup}";
+        string stored = Settings.Get(storeKey);
+        if (stored.Length != 0) return $"From the store key {storeKey}: {stored}";
+        return defaultValue.Length == 0 ? $"The store key {storeKey} is not set." : $"The store key {storeKey} is not set; the default is {defaultValue}";
+    }
+
+    private Task ReadStoreAsync() => RunAsync(async () =>
+    {
+        await Host.NotifyChangedAsync();
+        ReadServer();
+    }, "The store was read.", "The store could not be read");
+
+    private Task ReadLogAsync() => RunAsync(() => Log.RefreshAsync(flush: true), "The query log was read.", "The query log could not be read");
+
+    private async Task ReloadScriptsAsync()
+    {
+        confirmScripts = false;
+        await RunAsync(async () =>
+        {
+            // A DNS server loads its scripts again when it finds a new version of this token.
+            await Host.Io.TouchSyncTokenAsync(DnsSyncTokens.Scripts);
+            await Host.NotifyChangedAsync();
+            ReadServer();
+        }, Host.Server is null ? "The DNS servers load the scripts again at their next look at the store." : "The scripts were loaded again.", "The scripts were not loaded again");
+    }
+
+    private async Task SetThemeAsync(string name)
+    {
+        if (theme is null) return;
+        try
+        {
+            // The button at the top of the page changes the theme too, so the browser is asked for the theme of this moment.
+            // The browser script has one function that changes the theme: it goes to the other of the two.
+            theme = await JS.InvokeAsync<string>("teddDns.theme");
+            if (theme != name) theme = await JS.InvokeAsync<string>("teddDns.toggleTheme");
+        }
+        catch (Exception e) when (e is JSException or JSDisconnectedException or OperationCanceledException)
+        {
+            Toasts.Error("The theme was not changed: " + e.Message);
+        }
+    }
+}

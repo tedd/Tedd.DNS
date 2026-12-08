@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Tedd.DNS.Client.Doh</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+    <PackageId>Tedd.DNS.Client.Doh</PackageId>
+    <Description>DNS over HTTPS (RFC 8484) client transport for Tedd.DNS.Client.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.DNS.Client\Tedd.DNS.Client.csproj" />
+  </ItemGroup>
+</Project>

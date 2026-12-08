@@ -1,0 +1,265 @@
+@page "/settings/backup"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@inherits SettingsPageBase
+
+@inject BackupService Backup
+@inject DnsData Data
+@inject ScriptService Scripts
+@inject IJSRuntime JS
+
+<SettingsPage Title="Backup" Icon="archive" Lead="Save the data that you made to a file, and bring it back on this or on another installation.">
+    <SettingsCard Title="Export" Icon="download" Sub="One JSON file that you can read with a text editor.">
+        <div class="settings-note">
+            <p><strong>The file contains:</strong></p>
+            <ul>
+                <li>the groups, the clients, the domain rules, and the local DNS records,</li>
+                <li>the subscribed lists: their addresses, names, and groups, but not their domains,</li>
+                <li>the scripts that you wrote, and which built-in scripts are turned off,</li>
+                <li>the DNS settings: upstream servers, conditional forwarding, rate limit, cache, blocking, list update interval, query log options, and the listen addresses.</li>
+            </ul>
+            <p class="muted">The file holds no password and no key. It does hold the names and addresses of your clients and your local records, so keep it in a safe place.</p>
+        </div>
+        <div class="card-foot">
+            <span class="grow">The export does not change the store.</span>
+            <button type="button" class="btn btn-primary" disabled="@Busy" @onclick="ExportAsync"><Icon Name="download" /> Download the backup</button>
+        </div>
+    </SettingsCard>
+
+    <SettingsCard Title="What a backup does not contain" Icon="alert" Sub="Keep these by other means, or set them again after an import.">
+        <div class="settings-note">
+            <ul>
+                <li><strong>The users</strong>: their names, passwords, roles, restrictions, passkeys, and two-factor settings.</li>
+                <li><strong>All sign-in settings</strong>: the Google and Microsoft Entra ID settings with their client IDs and client secrets, the rules for new accounts, and the switches for the password form and for passkeys (all keys that start with <code>sso.</code> and <code>ui.</code>).</li>
+                <li><strong>The TLS certificate</strong> with its private key (<code>@DnsConfigKeys.Certificate</code>).</li>
+                <li><strong>The domains of the subscribed lists.</strong> After an import the lists are empty and block nothing, until you update them.</li>
+                <li><strong>The query log</strong> and the statistics.</li>
+                <li><strong>The code of the built-in scripts.</strong> It is part of the program; the file holds only which of them are off.</li>
+                <li><strong>A timed pause of blocking</strong> (<code>@UiConfigKeys.BlockingDisabledUntil</code>), and each key of the store that is not one of the DNS settings above, for example a key that your own script uses.</li>
+                <li><strong>The start-up settings</strong>: the storage module and its configuration, the ports of the web interface, the trusted proxies, and the keys that protect the sign-in cookies.</li>
+            </ul>
+            <p class="muted">For a complete copy of an installation, copy the store itself (the database or the data directory) while the program is stopped.</p>
+        </div>
+    </SettingsCard>
+
+    <SettingsCard Title="Import" Icon="upload" Sub="Replace the data of this installation with the content of a backup file.">
+        <SettingsRow Name="Backup file" Error="@fileError">
+            <HelpContent>
+                A file that the export above made, up to @(MaxFileBytes / (1024 * 1024)) MB. The page shows the content first; nothing changes until you confirm.
+            </HelpContent>
+            <ChildContent>
+                <div class="settings-file">
+                    <InputFile @key="fileKey" OnChange="OnFileAsync" accept=".json,application/json" aria-label="Backup file" disabled="@Busy" />
+                    @if (reading)
+                    {
+                        <span class="field-hint"><span class="spinner"></span> The file is read.</span>
+                    }
+                </div>
+            </ChildContent>
+        </SettingsRow>
+        @if (file is not null)
+        {
+            <div class="settings-note">
+                <p>
+                    <strong>@fileName</strong>,
+                    @if (file.Created.Year < 2000)
+                    {
+                        <span>without a date,</span>
+                    }
+                    else
+                    {
+                        <span>made @Clock.Format(file.Created, "yyyy-MM-dd HH:mm") (@BrowserClock.Relative(file.Created)),</span>
+                    }
+                    file format @file.Version.
+                </p>
+                <div class="table-wrap">
+                    <table class="table settings-table">
+                        <thead>
+                            <tr><th>Data</th><th class="num">In the file</th><th class="num">Stored now</th></tr>
+                        </thead>
+                        <tbody>
+                            @foreach ((string label, int inFile, int? stored) in Preview(file))
+                            {
+                                <tr>
+                                    <td>@label</td>
+                                    <td class="num"><strong>@inFile</strong></td>
+                                    <td class="num">@(stored?.ToString(CultureInfo.InvariantCulture) ?? "–")</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+                @if (file.DisabledBuiltIns.Count != 0)
+                {
+                    <p class="field-hint" style="margin-top:.6rem">Built-in scripts that the import turns off: <span class="mono">@string.Join(", ", file.DisabledBuiltIns)</span>. All other built-in scripts are turned on.</p>
+                }
+            </div>
+            <div class="settings-note">
+                @if (IsEmpty(file))
+                {
+                    <div class="alert alert-danger" role="alert" style="margin-bottom:.7rem">
+                        <Icon Name="alert" />
+                        <div><strong>This file holds no data.</strong> An import of it deletes all groups, clients, domain rules, lists, local records and scripts of your own, and puts all DNS settings back to their defaults.</div>
+                    </div>
+                }
+                <div class="alert alert-warn" role="status">
+                    <Icon Name="alert" />
+                    <div>
+                        <strong>The import replaces, it does not add.</strong>
+                        Each group, client, domain rule, list, local record and script of your own that is not in the file is deleted, and the DNS settings get the values of the file; a DNS setting that the file does not have goes back to its default.
+                        The users, the sign-in settings and the certificate stay as they are.
+                    </div>
+                </div>
+            </div>
+            <div class="card-foot">
+                <button type="button" class="btn btn-ghost" disabled="@Busy" @onclick="ClearFile">Cancel</button>
+                <button type="button" class="btn btn-danger" disabled="@Busy" @onclick="() => confirm = true"><Icon Name="upload" /> Import this file</button>
+            </div>
+        }
+        @if (result is not null)
+        {
+            <div class="settings-note">
+                <div class="alert alert-success" role="status">
+                    <Icon Name="check" />
+                    <div>
+                        <strong>The import is complete.</strong>
+                        Stored: @result.Settings settings, @result.Groups groups, @result.Clients clients, @result.Domains domain rules, @result.Lists lists, @result.Records local records, @result.Scripts scripts.
+                        @if (result.Lists > 0)
+                        {
+                            <div style="margin-top:.4rem">The lists have no domains yet, so they block nothing. <a href="tools">Update the lists now</a>.</div>
+                        }
+                    </div>
+                </div>
+            </div>
+        }
+    </SettingsCard>
+</SettingsPage>
+
+<ConfirmDialog Open="confirm" Title="Replace the data with this backup?" ConfirmText="Import and replace" Danger="true" Busy="Busy" OnConfirm="ImportAsync" OnCancel="() => confirm = false"
+               Message="The data of this installation that is not in the file is deleted. You cannot undo this. If you can need the current state again, cancel and download a backup of it first.">
+    <p class="muted">The DNS servers use the new data at once. If the file has other listen addresses, the DNS listeners start again.</p>
+</ConfirmDialog>
+
+@code {
+    private const int MaxFileBytes = 32 * 1024 * 1024;
+
+    private BackupService.BackupFile? file;
+    private BackupService.ImportResult? result;
+    private int[]? stored;
+    private string fileName = "";
+    private string? fileError;
+    private bool reading, confirm;
+    private int fileKey;
+
+    private async Task ExportAsync()
+    {
+        await RunAsync(async () =>
+        {
+            string json = await Backup.ExportAsync();
+            string name = $"tedd-dns-backup-{Clock.Format(DateTimeOffset.UtcNow, "yyyyMMdd-HHmm")}.json";
+            await JS.InvokeVoidAsync("teddDns.download", name, json, "application/json");
+            Toasts.Show($"The backup is in the file {name}.");
+        }, null, "The backup was not made");
+    }
+
+    private async Task OnFileAsync(InputFileChangeEventArgs e)
+    {
+        (file, result, fileError, fileName) = (null, null, null, e.File.Name);
+        if (e.File.Size > MaxFileBytes)
+        {
+            fileError = $"The file has {e.File.Size:N0} bytes. The limit is {MaxFileBytes / (1024 * 1024)} MB.";
+            return;
+        }
+        reading = true;
+        try
+        {
+            string json;
+            await using (Stream stream = e.File.OpenReadStream(MaxFileBytes))
+            using (var reader = new StreamReader(stream))
+                json = await reader.ReadToEndAsync();
+            BackupService.BackupFile read = BackupService.Read(json);
+            if (Damage(read) is { } damage)
+            {
+                fileError = damage;
+                return;
+            }
+            stored =
+            [
+                (await Data.Groups.GetAllAsync()).Count, (await Data.Clients.GetAllAsync()).Count, (await Data.Domains.GetAllAsync()).Count,
+                (await Data.Lists.GetAllAsync()).Count, (await Data.Records.GetAllAsync()).Count, (await Scripts.GetAllAsync()).Count(script => !script.IsBuiltIn),
+            ];
+            file = read;
+        }
+        catch (InvalidOperationException error)
+        {
+            fileError = error.Message;
+        }
+        catch (Exception error)
+        {
+            fileError = "The file could not be read: " + error.Message;
+        }
+        finally
+        {
+            reading = false;
+        }
+    }
+
+    // A file that a person edited can have a part with the value null, which the reader of the backup service accepts.
+    private static string? Damage(BackupService.BackupFile read)
+    {
+        (string Name, bool Bad)[] parts =
+        [
+            ("Settings", read.Settings is null || read.Settings.Values.Any(value => value is null)),
+            ("Groups", read.Groups is null || read.Groups.Any(item => item is null)),
+            ("Clients", read.Clients is null || read.Clients.Any(item => item is null)),
+            ("Domains", read.Domains is null || read.Domains.Any(item => item is null)),
+            ("Lists", read.Lists is null || read.Lists.Any(item => item is null)),
+            ("Records", read.Records is null || read.Records.Any(item => item is null)),
+            ("Scripts", read.Scripts is null || read.Scripts.Any(item => item is null || item.Name is null || item.Code is null)),
+            ("DisabledBuiltIns", read.DisabledBuiltIns is null),
+        ];
+        return parts.FirstOrDefault(part => part.Bad).Name is { } name ? $"The file is damaged: its part \"{name}\" is empty or has an empty entry." : null;
+    }
+
+    private IEnumerable<(string Label, int InFile, int? Stored)> Preview(BackupService.BackupFile backup)
+    {
+        yield return ("Groups", backup.Groups.Count, stored?[0]);
+        yield return ("Clients", backup.Clients.Count, stored?[1]);
+        yield return ("Domain rules", backup.Domains.Count, stored?[2]);
+        yield return ("Subscribed lists", backup.Lists.Count, stored?[3]);
+        yield return ("Local DNS records", backup.Records.Count, stored?[4]);
+        yield return ("Scripts of your own", backup.Scripts.Count, stored?[5]);
+        yield return ("DNS settings", backup.Settings.Count, null);
+    }
+
+    private static bool IsEmpty(BackupService.BackupFile backup) =>
+        backup.Settings.Count + backup.Groups.Count + backup.Clients.Count + backup.Domains.Count + backup.Lists.Count + backup.Records.Count + backup.Scripts.Count == 0;
+
+    private void ClearFile()
+    {
+        (file, stored, fileError, confirm) = (null, null, null, false);
+        fileKey++;
+    }
+
+    private async Task ImportAsync()
+    {
+        confirm = false;
+        if (file is not { } backup) return;
+        await RunAsync(async () =>
+        {
+            try
+            {
+                result = await Backup.ImportAsync(backup);
+            }
+            catch (InvalidOperationException e)
+            {
+                // The service checks the names and keys of the file before it changes the store.
+                fileError = "The import stopped: " + e.Message + " A file that the check refuses changes nothing.";
+                file = null;
+                fileKey++;
+                return;
+            }
+            ClearFile();
+            Toasts.Show("The backup is imported.");
+        }, null, "The import stopped before its end; a part of the file can be stored");
+    }
+}

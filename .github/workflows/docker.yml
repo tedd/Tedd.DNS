@@ -1,0 +1,65 @@
+name: Docker image check
+
+# Builds the images of the Dockerfile and tests the default image: the web interface must answer and the DNS server
+# must resolve a name. The images are not pushed to a registry.
+
+on:
+  push:
+    branches: [main, deploy]
+    paths: ['src/**', 'Dockerfile', '.dockerignore', 'Directory.Build.*', 'global.json', '.github/workflows/docker.yml']
+  pull_request:
+    branches: [main, deploy]
+    paths: ['src/**', 'Dockerfile', '.dockerignore', 'Directory.Build.*', 'global.json', '.github/workflows/docker.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the three targets
+        run: |
+          docker build --target web -t tedd-dns:ci .
+          docker build --target server -t tedd-dns-server:ci .
+          docker build --target simple -t tedd-dns-simple:ci .
+      - name: Start the default image
+        run: |
+          docker run -d --name tedd-dns \
+            -p 5380:5380 -p 5381:5381 -p 127.0.0.1:5300:53/udp -p 127.0.0.1:5300:53/tcp \
+            -e TEDD_DNS_SETUP_KEY=ci-setup-key -v tedd-dns-data:/data tedd-dns:ci
+      - name: The web interface answers
+        run: |
+          for attempt in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5380/setup || true)
+            if [ "$code" = "200" ]; then break; fi
+            sleep 2
+          done
+          docker logs tedd-dns
+          test "$code" = "200"
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:5381/setup)" = "200"
+          curl -s http://127.0.0.1:5380/setup | grep -qi 'setup key'
+      - name: The DNS server resolves over UDP and TCP
+        run: |
+          command -v dig > /dev/null || (sudo apt-get update && sudo apt-get install -y dnsutils)
+          udp=$(dig +short +time=5 +tries=2 @127.0.0.1 -p 5300 example.com A)
+          tcp=$(dig +short +tcp +time=5 +tries=2 @127.0.0.1 -p 5300 example.com A)
+          echo "UDP: $udp"; echo "TCP: $tcp"
+          test -n "$udp" && test -n "$tcp"
+      - name: The process is not root and the store is on the volume
+        run: |
+          test "$(docker exec tedd-dns id -u)" != "0"
+          docker exec tedd-dns test -s /data/tedd-dns.db
+      - name: The other targets start
+        run: |
+          docker run --rm tedd-dns-server:ci --help | grep -q -- '--module'
+          docker run -d --name tedd-dns-simple -p 127.0.0.1:5301:53/udp tedd-dns-simple:ci
+          sleep 5
+          docker logs tedd-dns-simple
+          test -n "$(dig +short +time=5 +tries=2 @127.0.0.1 -p 5301 simple.test A)"

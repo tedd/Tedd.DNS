@@ -424,3 +424,11 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# Tedd.DNS: the default data directory of the web interface
+# (on Windows that name is also the source folder "Data", so the source files stay in)
+src/Tedd.DNS.Web/data/*
+!src/Tedd.DNS.Web/data/*.cs
+
+# Tedd.DNS: local tool configuration with machine paths and a test setup key
+.claude/

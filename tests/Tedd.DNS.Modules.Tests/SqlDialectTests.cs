@@ -1,0 +1,132 @@
+using Tedd.DNS.Modules.MySql;
+using Tedd.DNS.Modules.PostgreSql;
+using Tedd.DNS.Modules.Sql;
+using Tedd.DNS.Modules.Sqlite;
+using Tedd.DNS.Modules.SqlServer;
+
+namespace Tedd.DNS.Modules.Tests;
+
+/// <summary>
+/// The exact SQL text of each dialect: the statements that create the tables, the upserts, the multi-row inserts, and a
+/// limited select. The tests need no database, so they also protect the dialects whose database is not available.
+/// </summary>
+[TestClass]
+public sealed class SqlDialectTests
+{
+    /// <summary>The statements of a dialect.</summary>
+    private static List<string> Render(SqlDialect dialect)
+    {
+        List<string> statements = [];
+        foreach (SqlTable table in SqlIoModule.Schema) statements.AddRange(dialect.CreateTable(table));
+        statements.Add(dialect.Upsert("dns_config", [], ["k", "v"], ["k"], 1));
+        statements.Add(dialect.Upsert("dns_script", [], ["name", "code", "enabled", "sort_order", "read_only", "modified"], ["name"], 1));
+        statements.Add(dialect.Upsert("dns_kv", ["store"], ["k", "v"], ["store", "k"], 2));
+        statements.Add(dialect.InsertRows("dns_kv", ["store"], ["k", "v"], 2));
+        statements.Add(dialect.InsertRows("dns_list", ["store"], ["v"], 2));
+        statements.Add(dialect.Limit(dialect.Format("SELECT [id], [written_at] FROM [dns_querylog] WHERE [written_at] >= @after AND ([written_at] > @after OR [id] > @id) ORDER BY [written_at], [id]"), 64));
+        return statements;
+    }
+
+    /// <param name="expected">One statement for each line.</param>
+    private static void AssertStatements(string expected, SqlDialect dialect)
+    {
+        string[] expectedStatements = expected.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        List<string> statements = Render(dialect);
+        for (int i = 0; i < Math.Min(expectedStatements.Length, statements.Count); i++)
+            Assert.AreEqual(expectedStatements[i], statements[i], $"Statement {i + 1}.");
+        Assert.HasCount(expectedStatements.Length, statements);
+    }
+
+    [TestMethod]
+    public void Sqlite_Statements() => AssertStatements("""
+        CREATE TABLE IF NOT EXISTS "dns_config" ("k" TEXT NOT NULL, "v" TEXT NOT NULL, CONSTRAINT "pk_dns_config" PRIMARY KEY ("k"))
+        CREATE TABLE IF NOT EXISTS "dns_script" ("name" TEXT NOT NULL, "code" TEXT NOT NULL, "enabled" INTEGER NOT NULL, "sort_order" INTEGER NOT NULL, "read_only" INTEGER NOT NULL, "modified" INTEGER NOT NULL, CONSTRAINT "pk_dns_script" PRIMARY KEY ("name"))
+        CREATE TABLE IF NOT EXISTS "dns_kv" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "store" TEXT NOT NULL, "k" TEXT NOT NULL, "v" TEXT NOT NULL)
+        CREATE UNIQUE INDEX IF NOT EXISTS "ux_dns_kv" ON "dns_kv" ("store", "k")
+        CREATE TABLE IF NOT EXISTS "dns_list" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "store" TEXT NOT NULL, "v" TEXT NOT NULL)
+        CREATE INDEX IF NOT EXISTS "ix_dns_list" ON "dns_list" ("store", "id")
+        CREATE TABLE IF NOT EXISTS "dns_sync" ("name" TEXT NOT NULL, "version" INTEGER NOT NULL, CONSTRAINT "pk_dns_sync" PRIMARY KEY ("name"))
+        CREATE TABLE IF NOT EXISTS "dns_querylog" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "written_at" INTEGER NOT NULL, "records" INTEGER NOT NULL, "data" BLOB NOT NULL)
+        CREATE INDEX IF NOT EXISTS "ix_dns_querylog" ON "dns_querylog" ("written_at")
+        INSERT INTO "dns_config" ("k", "v") VALUES (@k0, @v0) ON CONFLICT ("k") DO UPDATE SET "v" = excluded."v"
+        INSERT INTO "dns_script" ("name", "code", "enabled", "sort_order", "read_only", "modified") VALUES (@name0, @code0, @enabled0, @sort_order0, @read_only0, @modified0) ON CONFLICT ("name") DO UPDATE SET "code" = excluded."code", "enabled" = excluded."enabled", "sort_order" = excluded."sort_order", "read_only" = excluded."read_only", "modified" = excluded."modified"
+        INSERT INTO "dns_kv" ("store", "k", "v") VALUES (@store, @k0, @v0), (@store, @k1, @v1) ON CONFLICT ("store", "k") DO UPDATE SET "v" = excluded."v"
+        INSERT INTO "dns_kv" ("store", "k", "v") VALUES (@store, @k0, @v0), (@store, @k1, @v1)
+        INSERT INTO "dns_list" ("store", "v") VALUES (@store, @v0), (@store, @v1)
+        SELECT "id", "written_at" FROM "dns_querylog" WHERE "written_at" >= @after AND ("written_at" > @after OR "id" > @id) ORDER BY "written_at", "id" LIMIT 64
+        """, SqliteDialect.Instance);
+
+    [TestMethod]
+    public void SqlServer_Statements() => AssertStatements("""
+        IF OBJECT_ID(N'[dns_config]', N'U') IS NULL CREATE TABLE [dns_config] ([k] NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, [v] NVARCHAR(MAX) NOT NULL, CONSTRAINT [pk_dns_config] PRIMARY KEY ([k]))
+        IF OBJECT_ID(N'[dns_script]', N'U') IS NULL CREATE TABLE [dns_script] ([name] NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL, [code] NVARCHAR(MAX) NOT NULL, [enabled] BIT NOT NULL, [sort_order] INT NOT NULL, [read_only] BIT NOT NULL, [modified] BIGINT NOT NULL, CONSTRAINT [pk_dns_script] PRIMARY KEY ([name]))
+        IF OBJECT_ID(N'[dns_kv]', N'U') IS NULL CREATE TABLE [dns_kv] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, [store] NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL, [k] NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, [v] NVARCHAR(MAX) NOT NULL, CONSTRAINT [ux_dns_kv] UNIQUE NONCLUSTERED ([store], [k]))
+        IF OBJECT_ID(N'[dns_list]', N'U') IS NULL CREATE TABLE [dns_list] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, [store] NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL, [v] NVARCHAR(MAX) COLLATE Latin1_General_100_BIN2 NOT NULL, INDEX [ix_dns_list] NONCLUSTERED ([store], [id]))
+        IF OBJECT_ID(N'[dns_sync]', N'U') IS NULL CREATE TABLE [dns_sync] ([name] NVARCHAR(140) COLLATE Latin1_General_100_BIN2 NOT NULL, [version] BIGINT NOT NULL, CONSTRAINT [pk_dns_sync] PRIMARY KEY ([name]))
+        IF OBJECT_ID(N'[dns_querylog]', N'U') IS NULL CREATE TABLE [dns_querylog] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, [written_at] BIGINT NOT NULL, [records] INT NOT NULL, [data] VARBINARY(MAX) NOT NULL, INDEX [ix_dns_querylog] NONCLUSTERED ([written_at]))
+        MERGE [dns_config] WITH (HOLDLOCK) AS t USING (VALUES (@k0, @v0)) AS s ([k], [v]) ON t.[k] = s.[k] COLLATE Latin1_General_100_BIN2 WHEN MATCHED THEN UPDATE SET t.[v] = s.[v] WHEN NOT MATCHED THEN INSERT ([k], [v]) VALUES (s.[k], s.[v]);
+        MERGE [dns_script] WITH (HOLDLOCK) AS t USING (VALUES (@name0, @code0, @enabled0, @sort_order0, @read_only0, @modified0)) AS s ([name], [code], [enabled], [sort_order], [read_only], [modified]) ON t.[name] = s.[name] COLLATE Latin1_General_100_BIN2 WHEN MATCHED THEN UPDATE SET t.[code] = s.[code], t.[enabled] = s.[enabled], t.[sort_order] = s.[sort_order], t.[read_only] = s.[read_only], t.[modified] = s.[modified] WHEN NOT MATCHED THEN INSERT ([name], [code], [enabled], [sort_order], [read_only], [modified]) VALUES (s.[name], s.[code], s.[enabled], s.[sort_order], s.[read_only], s.[modified]);
+        MERGE [dns_kv] WITH (HOLDLOCK) AS t USING (VALUES (@store, @k0, @v0), (@store, @k1, @v1)) AS s ([store], [k], [v]) ON t.[store] = s.[store] COLLATE Latin1_General_100_BIN2 AND t.[k] = s.[k] COLLATE Latin1_General_100_BIN2 WHEN MATCHED THEN UPDATE SET t.[v] = s.[v] WHEN NOT MATCHED THEN INSERT ([store], [k], [v]) VALUES (s.[store], s.[k], s.[v]);
+        INSERT INTO [dns_kv] ([store], [k], [v]) SELECT s.[store], s.[k], s.[v] FROM (VALUES (0, @store, @k0, @v0), (1, @store, @k1, @v1)) AS s ([n], [store], [k], [v]) ORDER BY s.[n]
+        INSERT INTO [dns_list] ([store], [v]) SELECT s.[store], s.[v] FROM (VALUES (0, @store, @v0), (1, @store, @v1)) AS s ([n], [store], [v]) ORDER BY s.[n]
+        SELECT TOP (64) [id], [written_at] FROM [dns_querylog] WHERE [written_at] >= @after AND ([written_at] > @after OR [id] > @id) ORDER BY [written_at], [id]
+        """, SqlServerDialect.Instance);
+
+    [TestMethod]
+    public void MySql_Statements() => AssertStatements("""
+        CREATE TABLE IF NOT EXISTS `dns_config` (`k` VARCHAR(400) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `v` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, CONSTRAINT `pk_dns_config` PRIMARY KEY (`k`)) ENGINE=InnoDB
+        CREATE TABLE IF NOT EXISTS `dns_script` (`name` VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `code` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `enabled` TINYINT(1) NOT NULL, `sort_order` INT NOT NULL, `read_only` TINYINT(1) NOT NULL, `modified` BIGINT NOT NULL, CONSTRAINT `pk_dns_script` PRIMARY KEY (`name`)) ENGINE=InnoDB
+        CREATE TABLE IF NOT EXISTS `dns_kv` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `store` VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `k` VARCHAR(400) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `v` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, UNIQUE KEY `ux_dns_kv` (`store`, `k`)) ENGINE=InnoDB
+        CREATE TABLE IF NOT EXISTS `dns_list` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `store` VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `v` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, KEY `ix_dns_list` (`store`, `id`)) ENGINE=InnoDB
+        CREATE TABLE IF NOT EXISTS `dns_sync` (`name` VARCHAR(140) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `version` BIGINT NOT NULL, CONSTRAINT `pk_dns_sync` PRIMARY KEY (`name`)) ENGINE=InnoDB
+        CREATE TABLE IF NOT EXISTS `dns_querylog` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `written_at` BIGINT NOT NULL, `records` INT NOT NULL, `data` LONGBLOB NOT NULL, KEY `ix_dns_querylog` (`written_at`)) ENGINE=InnoDB
+        INSERT INTO `dns_config` (`k`, `v`) VALUES (@k0, @v0) ON DUPLICATE KEY UPDATE `v` = VALUES(`v`)
+        INSERT INTO `dns_script` (`name`, `code`, `enabled`, `sort_order`, `read_only`, `modified`) VALUES (@name0, @code0, @enabled0, @sort_order0, @read_only0, @modified0) ON DUPLICATE KEY UPDATE `code` = VALUES(`code`), `enabled` = VALUES(`enabled`), `sort_order` = VALUES(`sort_order`), `read_only` = VALUES(`read_only`), `modified` = VALUES(`modified`)
+        INSERT INTO `dns_kv` (`store`, `k`, `v`) VALUES (@store, @k0, @v0), (@store, @k1, @v1) ON DUPLICATE KEY UPDATE `v` = VALUES(`v`)
+        INSERT INTO `dns_kv` (`store`, `k`, `v`) VALUES (@store, @k0, @v0), (@store, @k1, @v1)
+        INSERT INTO `dns_list` (`store`, `v`) VALUES (@store, @v0), (@store, @v1)
+        SELECT `id`, `written_at` FROM `dns_querylog` WHERE `written_at` >= @after AND (`written_at` > @after OR `id` > @id) ORDER BY `written_at`, `id` LIMIT 64
+        """, MySqlDialect.Instance);
+
+    [TestMethod]
+    public void PostgreSql_Statements() => AssertStatements("""
+        CREATE TABLE IF NOT EXISTS "dns_config" ("k" VARCHAR(400) COLLATE "C" NOT NULL, "v" TEXT NOT NULL, CONSTRAINT "pk_dns_config" PRIMARY KEY ("k"))
+        CREATE TABLE IF NOT EXISTS "dns_script" ("name" VARCHAR(128) COLLATE "C" NOT NULL, "code" TEXT NOT NULL, "enabled" BOOLEAN NOT NULL, "sort_order" INTEGER NOT NULL, "read_only" BOOLEAN NOT NULL, "modified" BIGINT NOT NULL, CONSTRAINT "pk_dns_script" PRIMARY KEY ("name"))
+        CREATE TABLE IF NOT EXISTS "dns_kv" ("id" BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "store" VARCHAR(128) COLLATE "C" NOT NULL, "k" VARCHAR(400) COLLATE "C" NOT NULL, "v" TEXT NOT NULL)
+        CREATE UNIQUE INDEX IF NOT EXISTS "ux_dns_kv" ON "dns_kv" ("store", "k")
+        CREATE TABLE IF NOT EXISTS "dns_list" ("id" BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "store" VARCHAR(128) COLLATE "C" NOT NULL, "v" TEXT COLLATE "C" NOT NULL)
+        CREATE INDEX IF NOT EXISTS "ix_dns_list" ON "dns_list" ("store", "id")
+        CREATE TABLE IF NOT EXISTS "dns_sync" ("name" VARCHAR(140) COLLATE "C" NOT NULL, "version" BIGINT NOT NULL, CONSTRAINT "pk_dns_sync" PRIMARY KEY ("name"))
+        CREATE TABLE IF NOT EXISTS "dns_querylog" ("id" BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "written_at" BIGINT NOT NULL, "records" INTEGER NOT NULL, "data" BYTEA NOT NULL)
+        CREATE INDEX IF NOT EXISTS "ix_dns_querylog" ON "dns_querylog" ("written_at")
+        INSERT INTO "dns_config" ("k", "v") VALUES (@k0, @v0) ON CONFLICT ("k") DO UPDATE SET "v" = excluded."v"
+        INSERT INTO "dns_script" ("name", "code", "enabled", "sort_order", "read_only", "modified") VALUES (@name0, @code0, @enabled0, @sort_order0, @read_only0, @modified0) ON CONFLICT ("name") DO UPDATE SET "code" = excluded."code", "enabled" = excluded."enabled", "sort_order" = excluded."sort_order", "read_only" = excluded."read_only", "modified" = excluded."modified"
+        INSERT INTO "dns_kv" ("store", "k", "v") VALUES (@store, @k0, @v0), (@store, @k1, @v1) ON CONFLICT ("store", "k") DO UPDATE SET "v" = excluded."v"
+        INSERT INTO "dns_kv" ("store", "k", "v") VALUES (@store, @k0, @v0), (@store, @k1, @v1)
+        INSERT INTO "dns_list" ("store", "v") VALUES (@store, @v0), (@store, @v1)
+        SELECT "id", "written_at" FROM "dns_querylog" WHERE "written_at" >= @after AND ("written_at" > @after OR "id" > @id) ORDER BY "written_at", "id" LIMIT 64
+        """, PostgreSqlDialect.Instance);
+
+    [TestMethod]
+    public void Format_ReplacesIdentifiersAndParameters()
+    {
+        Assert.AreEqual("SELECT `v` FROM `dns_kv` WHERE `store` = @store AND `k` = @k", MySqlDialect.Instance.Format("SELECT [v] FROM [dns_kv] WHERE [store] = @store AND [k] = @k"));
+        Assert.AreEqual("k17", SqlDialect.RowParameter("k", 17));
+    }
+
+    [TestMethod]
+    public void Limits_FitTheDatabases()
+    {
+        // SQL Server permits 2100 parameters, SQLite 999 before version 3.32, and the PostgreSQL and MySQL protocols 65535.
+        Assert.IsLessThanOrEqualTo(2100, SqlServerDialect.Instance.MaxParameters);
+        Assert.IsLessThanOrEqualTo(999, SqliteDialect.Instance.MaxParameters);
+        Assert.IsLessThanOrEqualTo(65535, PostgreSqlDialect.Instance.MaxParameters);
+        Assert.IsLessThanOrEqualTo(65535, MySqlDialect.Instance.MaxParameters);
+
+        Assert.IsTrue(SqlServerDialect.Instance.IgnoresTrailingSpaces);
+        Assert.IsTrue(MySqlDialect.Instance.IgnoresTrailingSpaces);
+        Assert.IsFalse(PostgreSqlDialect.Instance.IgnoresTrailingSpaces);
+        Assert.IsFalse(SqliteDialect.Instance.IgnoresTrailingSpaces);
+        Assert.IsFalse(PostgreSqlDialect.Instance.AcceptsNulCharacter);
+    }
+}

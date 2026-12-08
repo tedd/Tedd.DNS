@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Description>Base of the SQL storage modules of the Tedd.DNS modular server: one implementation over System.Data.Common with a dialect abstraction.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.DNS.ModularServer.Abstractions\Tedd.DNS.ModularServer.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

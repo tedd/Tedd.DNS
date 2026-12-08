@@ -1,0 +1,59 @@
+@page "/Account/Manage"
+
+@using Microsoft.AspNetCore.Identity
+@using Tedd.DNS.Web.Data
+@using Tedd.DNS.Web.Services
+
+@inject UserManager<ApplicationUser> UserManager
+@inject IdentityRedirectManager RedirectManager
+
+<PageTitle>Profile · Tedd.DNS</PageTitle>
+
+<h2>Profile</h2>
+<StatusMessage />
+
+@if (user is not null)
+{
+    <dl class="facts">
+        <dt>User name</dt>
+        <dd>@user.UserName</dd>
+        <dt>E-mail address</dt>
+        <dd>@(string.IsNullOrEmpty(user.Email) ? "—" : user.Email)</dd>
+        <dt>Role</dt>
+        <dd><span class="badge @(user.Role == AppRoles.Admin ? "badge-accent" : "badge-muted")">@user.Role</span></dd>
+        <dt>Visible data</dt>
+        <dd>
+            @if (scope.IsRestricted)
+            {
+                <span>Only the queries from your own addresses:</span>
+                <span class="mono">@(scope.Describe().Any() ? string.Join(", ", scope.Describe()) : "none")</span>
+            }
+            else
+            {
+                <span>The queries of all clients.</span>
+            }
+        </dd>
+        <dt>Created</dt>
+        <dd>@user.CreatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</dd>
+    </dl>
+    <p class="field-hint">An administrator changes the user name, the e-mail address, the role, and the visible data on the page Settings → Users.</p>
+}
+
+@code {
+    private ApplicationUser? user;
+    private UserScope scope = UserScope.None;
+
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    protected override async Task OnInitializedAsync()
+    {
+        user = await UserManager.GetUserAsync(HttpContext.User);
+        if (user is null)
+        {
+            RedirectManager.RedirectToInvalidUser(UserManager, HttpContext);
+            return;
+        }
+        scope = UserScope.For(user, ClientAddress.Of(HttpContext));
+    }
+}

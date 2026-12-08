@@ -1,0 +1,26 @@
+@using Tedd.DNS.Web.Services
+
+@{
+    List<DnsGroup> shown = [.. Groups.Where(g => Ids.Contains(g.Id))];
+}
+@if (shown.Count == 0)
+{
+    <span class="badge badge-local" title="@EmptyTitle">No group</span>
+}
+else
+{
+    <span class="chips">
+        @foreach (DnsGroup group in shown)
+        {
+            <span class="badge @(group.Enabled ? "" : "badge-muted")" title="@(group.Enabled ? group.Description : "This group is turned off.")">@group.Name</span>
+        }
+    </span>
+}
+
+@code {
+    [Parameter, EditorRequired] public IReadOnlyList<DnsGroup> Groups { get; set; } = [];
+    /// <summary>The identifiers to show. Identifiers of groups that do not exist are not shown.</summary>
+    [Parameter, EditorRequired] public IReadOnlyCollection<string> Ids { get; set; } = [];
+    /// <summary>The tooltip of the "No group" badge: what no group means for this kind of object.</summary>
+    [Parameter] public string EmptyTitle { get; set; } = "";
+}

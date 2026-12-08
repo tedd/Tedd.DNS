@@ -1,0 +1,118 @@
+﻿@page "/Account/ExternalLogin"
+
+@using System.Security.Claims
+@using Microsoft.AspNetCore.Authentication
+@using Microsoft.AspNetCore.Identity
+@using Tedd.DNS.Web.Data
+@using Tedd.DNS.Web.Services
+
+@inject SignInManager<ApplicationUser> SignInManager
+@inject UserManager<ApplicationUser> UserManager
+@inject ExternalSignIn External
+@inject IdentityRedirectManager RedirectManager
+@inject ILogger<ExternalLogin> Logger
+
+<PageTitle>Sign in · Tedd.DNS</PageTitle>
+
+<h1 class="auth-title">Sign in</h1>
+<p class="auth-lead">The sign-in continues…</p>
+
+@code {
+    public const string LoginCallbackAction = "LoginCallback";
+
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    [SupplyParameterFromQuery]
+    private string? RemoteError { get; set; }
+
+    [SupplyParameterFromQuery]
+    private string? ReturnUrl { get; set; }
+
+    [SupplyParameterFromQuery]
+    private string? Action { get; set; }
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (RemoteError is not null)
+        {
+            Fail($"Error: The external service reported: {RemoteError}");
+            return;
+        }
+        ExternalLoginInfo? info = await SignInManager.GetExternalLoginInfoAsync();
+        if (info is null || Action != LoginCallbackAction || !HttpMethods.IsGet(HttpContext.Request.Method) || !External.IsEnabled(info.LoginProvider))
+        {
+            // The page is only the return address of the external service.
+            Fail("Error: The external sign-in did not complete. Try again.");
+            return;
+        }
+
+        // A login that is already linked to a user identifies that user.
+        SignInResult result = await SignInManager.ExternalLoginSignInAsync(info.LoginProvider, info.ProviderKey, isPersistent: false, bypassTwoFactor: true);
+        if (result.IsLockedOut)
+        {
+            RedirectManager.RedirectTo("Account/Lockout");
+            return;
+        }
+        ApplicationUser? user = null;
+        if (!result.Succeeded)
+        {
+            // The first sign-in: the address that the service confirms selects the user that an administrator created.
+            IReadOnlyList<string> addresses = ExternalSignIn.GetVerifiedAddresses(info.LoginProvider, info.Principal);
+            if (addresses.Count == 0)
+            {
+                Fail($"Error: {info.ProviderDisplayName} did not give a confirmed e-mail address for this account.");
+                return;
+            }
+            foreach (string address in addresses)
+            {
+                user = await UserManager.FindByEmailAsync(address);
+                if (user is not null) break;
+            }
+            if (user is null)
+            {
+                if (!External.MayAutoCreate(info.LoginProvider, addresses[0]))
+                {
+                    Fail($"Error: No user has the e-mail address {addresses[0]}. Ask an administrator to create your user.");
+                    return;
+                }
+                // A user that creates itself gets the lowest permission: the role User, and only the own queries.
+                user = new ApplicationUser { UserName = addresses[0], Email = addresses[0], EmailConfirmed = true, Role = AppRoles.User, RestrictToOwnData = true };
+                IdentityResult created = await UserManager.CreateAsync(user);
+                if (!created.Succeeded)
+                {
+                    Fail($"Error: {string.Join(" ", created.Errors.Select(e => e.Description))}");
+                    return;
+                }
+                Logger.LogInformation("Created the user {User} from a {Provider} sign-in.", user.UserName, info.LoginProvider);
+            }
+            IdentityResult linked = await UserManager.AddLoginAsync(user, info);
+            if (!linked.Succeeded)
+            {
+                Fail($"Error: {string.Join(" ", linked.Errors.Select(e => e.Description))}");
+                return;
+            }
+            if (await UserManager.IsLockedOutAsync(user))
+            {
+                RedirectManager.RedirectTo("Account/Lockout");
+                return;
+            }
+            await SignInManager.SignInAsync(user, isPersistent: false, info.LoginProvider);
+        }
+        else
+        {
+            user = await UserManager.FindByLoginAsync(info.LoginProvider, info.ProviderKey);
+        }
+
+        await HttpContext.SignOutAsync(IdentityConstants.ExternalScheme);
+        if (user is not null && await UserManager.FindByIdAsync(user.Id) is { } current)
+        {
+            current.LastSignIn = DateTimeOffset.UtcNow;
+            await UserManager.UpdateAsync(current);
+        }
+        Logger.LogInformation("User {User} signed in with {Provider}.", user?.UserName, info.LoginProvider);
+        RedirectManager.RedirectTo(ReturnUrl);
+    }
+
+    private void Fail(string message) => RedirectManager.RedirectToWithStatus("Account/Login", message, HttpContext);
+}

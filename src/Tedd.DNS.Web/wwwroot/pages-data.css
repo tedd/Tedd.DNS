@@ -1,0 +1,71 @@
+/* Styles of the data pages: query log, groups, clients, domains, lists, tools. The tokens and the common classes are in app.css. */
+
+/* ---------- Filters ---------- */
+.filter-bar { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .75rem 1rem; align-items: end; }
+.filter-bar .field { margin-bottom: 0; }
+.filter-bar .filter-wide { grid-column: span 2; }
+.filter-actions { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+.toolbar { display: flex; align-items: center; gap: .6rem 1rem; flex-wrap: wrap; }
+.toolbar .search { flex: 1 1 220px; min-width: 0; }
+.toolbar .select { width: auto; }
+.count-line { color: var(--muted); font-size: .88rem; }
+.count-line strong { color: var(--text-2); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* ---------- Tables ---------- */
+/* A wide table keeps its columns and scrolls sideways inside .table-wrap on a narrow screen. */
+.table-md { min-width: 620px; }
+.table-lg { min-width: 860px; }
+.table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.table th.num { text-align: right; }
+.table .cell-switch { width: 1%; white-space: nowrap; }
+.cell-address { font-family: var(--mono); font-size: .88rem; word-break: break-all; min-width: 14rem; }
+.cell-note { color: var(--muted); font-size: .82rem; margin-top: .1rem; word-break: break-word; }
+.cell-error { color: var(--blocked); font-size: .82rem; margin-top: .1rem; word-break: break-word; }
+.link-btn { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; border-radius: 4px; word-break: inherit; }
+.link-btn:hover { color: var(--accent); text-decoration: underline; }
+.row-warn { box-shadow: inset 3px 0 0 var(--local); }
+
+/* ---------- Forms ---------- */
+.field-errors { margin: 0; padding-left: 1.1rem; font-size: .83rem; color: var(--blocked); }
+.field-errors li { word-break: break-word; }
+.form-actions { display: flex; align-items: center; gap: .6rem 1rem; flex-wrap: wrap; }
+.note-list { margin: 0; padding-left: 1.15rem; }
+.note-list li { margin: .15rem 0; }
+.suggest-list { display: flex; flex-direction: column; }
+.suggest-row { display: flex; align-items: center; gap: .5rem 1rem; flex-wrap: wrap; padding: .55rem 1.1rem; border-bottom: 1px solid var(--border); }
+.suggest-row:last-child { border-bottom: 0; }
+.suggest-row .mono { flex: 1 1 12rem; min-width: 0; word-break: break-all; }
+
+/* ---------- List update progress ---------- */
+.progress-list { list-style: none; margin: 0; padding: 0; max-height: 18rem; overflow-y: auto; }
+.progress-list li { display: flex; align-items: center; gap: .6rem; padding: .5rem 1.1rem; border-bottom: 1px solid var(--border); font-size: .9rem; }
+.progress-list li:last-child { border-bottom: 0; }
+.progress-list .icon { color: var(--ok); }
+.progress-list .is-error .icon { color: var(--blocked); }
+.progress-address { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: .84rem; }
+.progress-message { flex: 0 1 auto; color: var(--text-2); text-align: right; word-break: break-word; }
+.progress-list .is-error .progress-message { color: var(--blocked); }
+
+/* ---------- Tools ---------- */
+.tool-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1.1rem; }
+.tool-card { display: flex; gap: .8rem; align-items: flex-start; padding: 1rem 1.1rem; border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface); color: var(--text); box-shadow: var(--shadow); transition: border-color .15s, transform .2s var(--ease); }
+.tool-card:hover { text-decoration: none; border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); transform: translateY(-2px); }
+.tool-card .icon { width: 1.5rem; height: 1.5rem; color: var(--accent); margin-top: .1rem; }
+.tool-card strong { display: block; }
+.tool-card span { color: var(--muted); font-size: .86rem; }
+.facts.facts-tight { gap: .45rem 1.5rem; margin: 0; }
+.facts dd { word-break: break-word; }
+.flag-list { display: flex; flex-wrap: wrap; gap: .35rem; }
+.record-data { font-family: var(--mono); font-size: .86rem; word-break: break-all; }
+.verdict-row { display: flex; align-items: center; gap: .6rem 1rem; flex-wrap: wrap; padding: .6rem 1.1rem; border-bottom: 1px solid var(--border); }
+.verdict-row:last-child { border-bottom: 0; }
+.verdict-row .verdict-group { font-weight: 600; flex: 0 0 11rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.verdict-row .verdict-reason { flex: 1 1 14rem; min-width: 0; color: var(--text-2); font-size: .9rem; word-break: break-word; }
+.trace-table td { vertical-align: top; }
+.trace-message { font-family: var(--mono); font-size: .84rem; white-space: pre-wrap; word-break: break-word; }
+.trace-error .trace-message { color: var(--blocked); }
+
+@media (max-width: 860px) {
+    .filter-bar .filter-wide { grid-column: auto; }
+    .verdict-row .verdict-group { flex-basis: 100%; }
+}

@@ -1,0 +1,16 @@
+<div class="pager">
+    <span class="muted nowrap">@First–@Last of @Total.ToString("N0")</span>
+    <button type="button" class="btn btn-sm btn-icon" disabled="@(Page <= 0)" @onclick="() => PageChanged.InvokeAsync(Page - 1)" aria-label="Previous page"><Icon Name="chevron-left" /></button>
+    <button type="button" class="btn btn-sm btn-icon" disabled="@(Last >= Total)" @onclick="() => PageChanged.InvokeAsync(Page + 1)" aria-label="Next page"><Icon Name="chevron-right" /></button>
+</div>
+
+@code {
+    /// <summary>The page number; the first page is 0.</summary>
+    [Parameter] public int Page { get; set; }
+    [Parameter] public int PageSize { get; set; } = 50;
+    [Parameter] public int Total { get; set; }
+    [Parameter] public EventCallback<int> PageChanged { get; set; }
+
+    private string First => Total == 0 ? "0" : (Page * PageSize + 1).ToString("N0");
+    private int Last => Math.Min(Total, (Page + 1) * PageSize);
+}

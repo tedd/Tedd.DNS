@@ -1,0 +1,136 @@
+@using Tedd.DNS.Web.Services
+@implements IDisposable
+@inject GravityService Gravity
+@inject ToastService Toasts
+
+@if (running || rows.Count > 0)
+{
+    <section class="card" aria-live="polite">
+        <div class="card-head">
+            <h2>List update</h2>
+            @if (running)
+            {
+                <span class="spinner" aria-hidden="true"></span>
+                <span class="card-sub">The server downloads the lists. You can leave this page; the update goes on.</span>
+            }
+            else
+            {
+                <span class="card-sub">@summary</span>
+            }
+            <span class="spacer"></span>
+            @if (!running)
+            {
+                <button type="button" class="btn btn-ghost btn-sm" @onclick="Clear">Close</button>
+            }
+        </div>
+        @if (rows.Count > 0)
+        {
+            <ul class="progress-list">
+                @foreach (Row row in rows)
+                {
+                    <li class="@(row.IsError ? "is-error" : row.IsDone ? "is-done" : "")" @key="row.ListId">
+                        @if (!row.IsDone)
+                        {
+                            <span class="spinner" aria-hidden="true"></span>
+                        }
+                        else
+                        {
+                            <Icon Name="@(row.IsError ? "alert" : "check")" />
+                        }
+                        <span class="progress-address" title="@row.Address">@row.Address</span>
+                        <span class="progress-message">@row.Message</span>
+                    </li>
+                }
+            </ul>
+        }
+    </section>
+}
+
+@code {
+    private sealed class Row
+    {
+        public required string ListId { get; init; }
+        public required string Address { get; init; }
+        public string Message { get; set; } = "";
+        public bool IsError { get; set; }
+        public bool IsDone { get; set; }
+    }
+
+    /// <summary>Passes the messages of the update, which come from other threads, to the component.</summary>
+    private sealed class Relay(DataListUpdater owner) : IProgress<GravityProgress>
+    {
+        public void Report(GravityProgress value) => _ = owner.InvokeAsync(() => owner.Apply(value));
+    }
+
+    private readonly List<Row> rows = [];
+    private bool running, disposed;
+    private string summary = "";
+
+    /// <summary>Called when an update that this component started has ended, so that the page can read the lists again.</summary>
+    [Parameter] public EventCallback OnCompleted { get; set; }
+
+    /// <summary>True while an update that this component started runs.</summary>
+    public bool IsRunning => running;
+
+    /// <summary>Updates one list, or all enabled lists, and shows the progress.</summary>
+    /// <param name="listId">Null: all enabled lists.</param>
+    public async Task StartAsync(string? listId)
+    {
+        if (running) return;
+        running = true;
+        rows.Clear();
+        summary = "";
+        StateHasChanged();
+        try
+        {
+            if (await Gravity.UpdateAsync(listId, new Relay(this)))
+            {
+                int failed = rows.Count(r => r.IsError);
+                summary = rows.Count == 0 ? "No list is turned on, so there was nothing to download."
+                    : failed == 0 ? $"{Plural(rows.Count)} updated."
+                    : $"{Plural(rows.Count - failed)} updated, {failed} failed. A failed list keeps its last good content.";
+                if (failed == 0) Toasts.Show(summary);
+                else Toasts.Error(summary);
+            }
+            else
+            {
+                summary = "Another update runs at this time. Try again when it has ended.";
+                Toasts.Error(summary);
+            }
+        }
+        catch (Exception e)
+        {
+            summary = "The update stopped: " + e.Message;
+            Toasts.Error(summary);
+        }
+        finally
+        {
+            running = false;
+        }
+        if (disposed) return;
+        await OnCompleted.InvokeAsync();
+        StateHasChanged();
+    }
+
+    private void Apply(GravityProgress progress)
+    {
+        if (disposed) return;
+        Row? row = rows.FirstOrDefault(r => r.ListId == progress.ListId);
+        if (row is null) rows.Add(row = new Row { ListId = progress.ListId, Address = progress.Address });
+        row.Message = progress.Message;
+        row.IsError = progress.IsError;
+        row.IsDone = progress.IsDone;
+        StateHasChanged();
+    }
+
+    private void Clear()
+    {
+        rows.Clear();
+        summary = "";
+    }
+
+    private static string Plural(int count) => count == 1 ? "1 list" : $"{count} lists";
+
+    // The update is not stopped: the server completes it, and the result is in the list table at the next visit.
+    public void Dispose() => disposed = true;
+}

@@ -1,0 +1,26 @@
+<div class="modal-backdrop" @onclick="OnBackdrop" @onkeydown="OnKey" tabindex="-1">
+    <div class="modal @(Wide ? "wide" : "")" role="dialog" aria-modal="true" aria-label="@Title" @onclick:stopPropagation="true">
+        <div class="modal-head">
+            <h2>@Title</h2>
+            <button type="button" class="btn btn-ghost btn-icon" @onclick="OnClose" aria-label="Close"><Icon Name="x" /></button>
+        </div>
+        <div class="modal-body">@ChildContent</div>
+        @if (Footer is not null)
+        {
+            <div class="modal-foot">@Footer</div>
+        }
+    </div>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public string Title { get; set; } = "";
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+    [Parameter] public RenderFragment? Footer { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+    [Parameter] public bool Wide { get; set; }
+    /// <summary>False: a click outside the dialog does not close it. Use this for a dialog with a long form.</summary>
+    [Parameter] public bool CloseOnBackdrop { get; set; } = true;
+
+    private Task OnBackdrop() => CloseOnBackdrop ? OnClose.InvokeAsync() : Task.CompletedTask;
+    private Task OnKey(KeyboardEventArgs e) => e.Key == "Escape" ? OnClose.InvokeAsync() : Task.CompletedTask;
+}

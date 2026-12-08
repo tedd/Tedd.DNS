@@ -1,0 +1,6 @@
+# Files that Linux tools read must keep LF line endings on every platform.
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+*.yml text eol=lf
+*.sh text eol=lf
+*.yaml text eol=lf

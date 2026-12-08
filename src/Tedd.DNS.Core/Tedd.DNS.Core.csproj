@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Tedd.DNS</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+    <PackageId>Tedd.DNS.Core</PackageId>
+    <Description>DNS wire protocol primitives: zero-allocation message reader and writer, all record types, EDNS(0), and DNSSEC primitives.</Description>
+  </PropertyGroup>
+</Project>

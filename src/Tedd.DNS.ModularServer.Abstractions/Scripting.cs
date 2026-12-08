@@ -1,0 +1,596 @@
+using System.Collections.Concurrent;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Net;
+using System.Runtime.CompilerServices;
+using Tedd.DNS.Client;
+
+namespace Tedd.DNS.Modular;
+
+/// <summary>
+/// A server plugin. The server compiles each stored C# script and creates one instance of each public class that
+/// implements this interface. The instance lives until the scripts are loaded again, so instance fields and static
+/// fields are shared by all requests. All methods can run on many threads at the same time.
+/// </summary>
+/// <remarks>
+/// The request path follows the model of Varnish VCL: <see cref="OnRequestAsync"/> runs for each script in order until one
+/// script marks the response as handled, then <see cref="OnResponseAsync"/> runs for each script.
+/// Most scripts derive from <see cref="DnsScript"/> and override only the methods they need.
+/// </remarks>
+public interface IDnsScript
+{
+    /// <summary>
+    /// Runs one time after the script is loaded and before it receives requests. Keep the host, get the stores and lists
+    /// the script needs, and register timers here.
+    /// </summary>
+    ValueTask StartupAsync(IDnsScriptHost host, CancellationToken cancellationToken) => default;
+
+    /// <summary>
+    /// Runs for each DNS request. To answer, fill the response and set <see cref="DnsScriptResponse.Handled"/> (the helper
+    /// methods of the response do this). To pass the request to the next script, return without a change.
+    /// </summary>
+    ValueTask OnRequestAsync(DnsScriptRequest request, DnsScriptResponse response, CancellationToken cancellationToken) => default;
+
+    /// <summary>Runs for each request after the response is known. Use it to write the query log or to change the response.</summary>
+    ValueTask OnResponseAsync(DnsScriptRequest request, DnsScriptResponse response, CancellationToken cancellationToken) => default;
+
+    /// <summary>
+    /// Runs one time for each changed synchronization token, and one time for each token at startup with
+    /// <see cref="DnsSyncEvent.IsStartup"/> set.
+    /// </summary>
+    ValueTask OnSyncAsync(DnsSyncEvent syncEvent, CancellationToken cancellationToken) => default;
+
+    /// <summary>Runs when a timer of this script elapses. The server does not start a timer again before this call has ended.</summary>
+    ValueTask OnTimerAsync(IDnsScriptTimer timer, CancellationToken cancellationToken) => default;
+
+    /// <summary>Runs before the script is unloaded.</summary>
+    ValueTask ShutdownAsync(CancellationToken cancellationToken) => default;
+}
+
+/// <summary>The convenient base class for scripts: it keeps the host and gives each event an empty default.</summary>
+public abstract class DnsScript : IDnsScript
+{
+    /// <summary>The services of the server. Available from <see cref="StartupAsync"/> on.</summary>
+    protected IDnsScriptHost Host { get; private set; } = null!;
+
+    ValueTask IDnsScript.StartupAsync(IDnsScriptHost host, CancellationToken cancellationToken)
+    {
+        Host = host;
+        return StartupAsync(cancellationToken);
+    }
+
+    /// <inheritdoc cref="IDnsScript.StartupAsync"/>
+    public virtual ValueTask StartupAsync(CancellationToken cancellationToken) => default;
+    /// <inheritdoc/>
+    public virtual ValueTask OnRequestAsync(DnsScriptRequest request, DnsScriptResponse response, CancellationToken cancellationToken) => default;
+    /// <inheritdoc/>
+    public virtual ValueTask OnResponseAsync(DnsScriptRequest request, DnsScriptResponse response, CancellationToken cancellationToken) => default;
+    /// <inheritdoc/>
+    public virtual ValueTask OnSyncAsync(DnsSyncEvent syncEvent, CancellationToken cancellationToken) => default;
+    /// <inheritdoc/>
+    public virtual ValueTask OnTimerAsync(IDnsScriptTimer timer, CancellationToken cancellationToken) => default;
+    /// <inheritdoc/>
+    public virtual ValueTask ShutdownAsync(CancellationToken cancellationToken) => default;
+}
+
+/// <summary>A change of a synchronization token.</summary>
+/// <param name="Token">The token name: <c>config</c>, <c>scripts</c>, <c>kv:&lt;store&gt;</c>, <c>list:&lt;store&gt;</c>, or a custom name.</param>
+/// <param name="Version">The new version of the token.</param>
+/// <param name="IsStartup">True for the calls at startup, where each existing token is reported one time.</param>
+public readonly record struct DnsSyncEvent(string Token, long Version, bool IsStartup)
+{
+    /// <summary>True if the token belongs to the key-value store <paramref name="store"/>.</summary>
+    public bool IsKeyValueStore(string store) => Token.Length == DnsSyncTokens.KeyValuePrefix.Length + store.Length
+        && Token.StartsWith(DnsSyncTokens.KeyValuePrefix, StringComparison.Ordinal) && Token.EndsWith(store, StringComparison.Ordinal);
+
+    /// <summary>True if the token belongs to the value list <paramref name="store"/>.</summary>
+    public bool IsList(string store) => Token.Length == DnsSyncTokens.ListPrefix.Length + store.Length
+        && Token.StartsWith(DnsSyncTokens.ListPrefix, StringComparison.Ordinal) && Token.EndsWith(store, StringComparison.Ordinal);
+
+    /// <summary>The store name if the token belongs to a key-value store, else null.</summary>
+    public string? KeyValueStore => Token.StartsWith(DnsSyncTokens.KeyValuePrefix, StringComparison.Ordinal) ? Token[DnsSyncTokens.KeyValuePrefix.Length..] : null;
+
+    /// <summary>The store name if the token belongs to a value list, else null.</summary>
+    public string? List => Token.StartsWith(DnsSyncTokens.ListPrefix, StringComparison.Ordinal) ? Token[DnsSyncTokens.ListPrefix.Length..] : null;
+}
+
+/// <summary>
+/// A DNS request as a script sees it. The server reuses the object for later requests: do not keep it, and do not keep
+/// its spans, after the event method has returned.
+/// </summary>
+public sealed class DnsScriptRequest
+{
+    private readonly byte[] _nameWire = new byte[DnsName.MaxWireLength];
+    private readonly char[] _nameChars = new char[DnsName.MaxWireLength * 4];
+    private int _nameWireLength;
+    private int _nameCharsLength;
+    private string? _nameString;
+    private DnsMessage? _message;
+    private Dictionary<string, object?>? _items;
+    private Memory<byte> _data;
+
+    /// <summary>The address of the requester. IPv4-mapped IPv6 addresses are given as IPv4.</summary>
+    public NetAddress RemoteAddress { get; private set; }
+    public int RemotePort { get; private set; }
+    /// <summary>The server address that received the request.</summary>
+    public NetAddress LocalAddress { get; private set; }
+    public int LocalPort { get; private set; }
+    public DnsTransportProtocol Protocol { get; private set; }
+
+    /// <summary>The request in wire format.</summary>
+    public ReadOnlyMemory<byte> Data => _data;
+
+    /// <summary>The request buffer. <c>ForwardAsync</c> changes the identifier in it during the call and restores it.</summary>
+    public Memory<byte> Buffer => _data;
+
+    public DnsHeader Header { get; private set; }
+
+    /// <summary>False if the request has no readable question. The question properties are empty in that case.</summary>
+    public bool HasQuestion { get; private set; }
+    public DnsRecordType QuestionType { get; private set; }
+    public DnsClass QuestionClass { get; private set; }
+
+    /// <summary>The question name in lower-case, uncompressed wire format.</summary>
+    public ReadOnlySpan<byte> QuestionNameWire => _nameWire.AsSpan(0, _nameWireLength);
+
+    /// <summary>The question name in lower case without the last period ("example.com"). Empty for the root. No allocation.</summary>
+    public ReadOnlySpan<char> QuestionName => _nameChars.AsSpan(0, _nameCharsLength);
+
+    /// <summary>The question name as a string. The first use for each request allocates the string.</summary>
+    public string QuestionNameString => _nameString ??= new string(QuestionName);
+
+    /// <summary>The request as an object model. The first use for each request parses the message and allocates.</summary>
+    /// <exception cref="DnsFormatException">The request is malformed.</exception>
+    public DnsMessage Message => _message ??= DnsMessage.Parse(_data.Span);
+
+    /// <summary>Values that scripts attach to this request, for example for a later script in the chain.</summary>
+    public IDictionary<string, object?> Items => _items ??= [];
+
+    /// <summary>The time of arrival from <see cref="Stopwatch.GetTimestamp"/>.</summary>
+    public long Timestamp { get; private set; }
+
+    /// <summary>The time since arrival.</summary>
+    public TimeSpan Elapsed => Stopwatch.GetElapsedTime(Timestamp);
+
+    /// <summary>True if the requester is in the network <paramref name="network"/>/<paramref name="prefixLength"/>.</summary>
+    public bool IsFrom(NetAddress network, int prefixLength) => RemoteAddress.IsInSubnet(network, prefixLength);
+
+    /// <summary>Loads a request into the object. For the server and for tests of scripts.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public void Initialize(NetEndPoint remote, NetEndPoint local, DnsTransportProtocol protocol, Memory<byte> data)
+    {
+        RemoteAddress = remote.Address.Unmap();
+        RemotePort = remote.Port;
+        LocalAddress = local.Address.Unmap();
+        LocalPort = local.Port;
+        Protocol = protocol;
+        _data = data;
+        Timestamp = Stopwatch.GetTimestamp();
+        _nameString = null;
+        _message = null;
+        _items?.Clear();
+        _nameWireLength = 0;
+        _nameCharsLength = 0;
+        QuestionType = 0;
+        QuestionClass = 0;
+        HasQuestion = false;
+
+        ReadOnlySpan<byte> span = data.Span;
+        DnsHeader.TryRead(span, out DnsHeader header);
+        Header = header;
+        if (!DnsMessageInfo.TryGetQuestion(span, out DnsQuestionView question) || !question.TryGetName(_nameWire, out int length)) return;
+        DnsNameWire.ToLower(_nameWire.AsSpan(0, length), _nameWire);
+        _nameWireLength = length;
+        // The root name formats as "." or as nothing; scripts always see it as empty text.
+        if (length > 1 && DnsNameWire.TryFormat(_nameWire.AsSpan(0, length), _nameChars, out int chars)) _nameCharsLength = chars;
+        QuestionType = question.Type;
+        QuestionClass = question.Class;
+        HasQuestion = true;
+    }
+
+    /// <summary>Releases the references to the request memory.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public void Reset()
+    {
+        _data = default;
+        _message = null;
+        _nameString = null;
+        _items?.Clear();
+    }
+}
+
+/// <summary>
+/// The response to a request. Scripts fill it with the helper methods, or write wire data into <see cref="Buffer"/> and
+/// set <see cref="Length"/>. The server reuses the object: do not keep it after the event method has returned.
+/// </summary>
+public sealed class DnsScriptResponse
+{
+    private DnsScriptRequest _request = null!;
+
+    /// <summary>The memory for the response in wire format.</summary>
+    public Memory<byte> Buffer { get; private set; }
+
+    /// <summary>The length of the response in <see cref="Buffer"/>. 0 with <see cref="Handled"/> set sends no response.</summary>
+    public int Length { get; set; }
+
+    /// <summary>True: the request is answered, and the scripts later in the chain do not receive <c>OnRequestAsync</c>.</summary>
+    public bool Handled { get; set; }
+
+    /// <summary>What happened to the query. The query log stores it.</summary>
+    public DnsQueryStatus Status { get; set; }
+
+    /// <summary>A value that the script chooses. The query log stores it.</summary>
+    public byte Tag { get; set; }
+
+    /// <summary>The response in wire format.</summary>
+    public ReadOnlyMemory<byte> Data => Buffer[..Length];
+
+    /// <summary>The response code, or null if there is no response.</summary>
+    public DnsResponseCode? ResponseCode => Length >= DnsHeader.Size ? DnsMessageInfo.GetResponseCode(Buffer.Span[..Length]) : null;
+
+    /// <summary>Answers without records: NODATA for <see cref="DnsResponseCode.NoError"/>, or an error.</summary>
+    public void SetEmpty(DnsResponseCode responseCode, DnsQueryStatus status = DnsQueryStatus.Local)
+    {
+        Length = DnsResponses.WriteEmpty(_request.Data.Span, Buffer.Span, responseCode);
+        Status = status;
+        Handled = true;
+    }
+
+    /// <summary>Answers "the name does not exist".</summary>
+    public void SetNxDomain(DnsQueryStatus status = DnsQueryStatus.Local) => SetEmpty(DnsResponseCode.NameError, status);
+
+    /// <summary>Answers "refused".</summary>
+    public void SetRefused() => SetEmpty(DnsResponseCode.Refused, DnsQueryStatus.Refused);
+
+    /// <summary>Answers "server failure".</summary>
+    public void SetServerFailure() => SetEmpty(DnsResponseCode.ServerFailure, DnsQueryStatus.Error);
+
+    /// <summary>
+    /// Answers with one address. An address that does not fit the question type (IPv4 for AAAA, IPv6 for A, or any other
+    /// type) gives a response without records.
+    /// </summary>
+    public void SetAddress(NetAddress address, uint ttl = 60, DnsQueryStatus status = DnsQueryStatus.Local)
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        int length = address.WriteBytes(bytes);
+        bool fits = (length == 4 && _request.QuestionType == DnsRecordType.A) || (length == 16 && _request.QuestionType == DnsRecordType.AAAA);
+        Length = fits
+            ? DnsResponses.WriteAddresses(_request.Data.Span, Buffer.Span, bytes[..length], length, ttl)
+            : DnsResponses.WriteEmpty(_request.Data.Span, Buffer.Span, DnsResponseCode.NoError);
+        Status = status;
+        Handled = true;
+    }
+
+    /// <summary>Answers with the addresses that fit the question type (A or AAAA).</summary>
+    public void SetAddresses(ReadOnlySpan<NetAddress> addresses, uint ttl = 60, DnsQueryStatus status = DnsQueryStatus.Local)
+    {
+        int addressLength = _request.QuestionType == DnsRecordType.AAAA ? 16 : _request.QuestionType == DnsRecordType.A ? 4 : 0;
+        Span<byte> bytes = stackalloc byte[Math.Min(addresses.Length, 32) * 16];
+        int used = 0;
+        if (addressLength != 0)
+            foreach (NetAddress address in addresses)
+            {
+                if (address.Length != addressLength) continue;
+                if (used + addressLength > bytes.Length) break;
+                used += address.WriteBytes(bytes[used..]);
+            }
+        Length = used > 0
+            ? DnsResponses.WriteAddresses(_request.Data.Span, Buffer.Span, bytes[..used], addressLength, ttl)
+            : DnsResponses.WriteEmpty(_request.Data.Span, Buffer.Span, DnsResponseCode.NoError);
+        Status = status;
+        Handled = true;
+    }
+
+    /// <inheritdoc cref="SetAddress(NetAddress, uint, DnsQueryStatus)"/>
+    public void SetAddress(IPAddress address, uint ttl = 60, DnsQueryStatus status = DnsQueryStatus.Local) => SetAddress(new NetAddress(address), ttl, status);
+
+    /// <summary>Answers with a message from the object model. The identifier of the request is used.</summary>
+    public void SetMessage(DnsMessage message, DnsQueryStatus status = DnsQueryStatus.Local)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        message.Id = _request.Header.Id;
+        Length = message.Write(Buffer.Span);
+        Status = status;
+        Handled = true;
+    }
+
+    /// <summary>Answers with wire data. The identifier of the request is written into it.</summary>
+    public void SetData(ReadOnlySpan<byte> response, DnsQueryStatus status = DnsQueryStatus.Local)
+    {
+        if (response.Length < DnsHeader.Size || response.Length > Buffer.Length) throw new ArgumentException("The response is shorter than a DNS header or longer than the buffer.", nameof(response));
+        response.CopyTo(Buffer.Span);
+        DnsHeader.WriteId(Buffer.Span, _request.Header.Id);
+        Length = response.Length;
+        Status = status;
+        Handled = true;
+    }
+
+    /// <summary>Sends no response.</summary>
+    public void Drop(DnsQueryStatus status = DnsQueryStatus.Dropped)
+    {
+        Length = 0;
+        Status = status;
+        Handled = true;
+    }
+
+    /// <summary>
+    /// Sends the request to the servers of <paramref name="client"/> and uses their response. If no server answers, the
+    /// response is "server failure".
+    /// </summary>
+    /// <param name="forwardedStatus">The status for an answer from upstream. An answer from the cache of a <see cref="CachingDnsClient"/> gets <see cref="DnsQueryStatus.Cached"/>.</param>
+    /// <returns>True if a server (or the cache) gave the response.</returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<bool> ForwardAsync(IDnsClient client, DnsQueryStatus forwardedStatus = DnsQueryStatus.Forwarded, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        Handled = true;
+        if (client is CachingDnsClient cache)
+        {
+            int cached = cache.TryGetCached(_request.Data.Span, Buffer.Span);
+            if (cached > 0)
+            {
+                Length = cached;
+                Status = forwardedStatus == DnsQueryStatus.Forwarded ? DnsQueryStatus.Cached : forwardedStatus;
+                return true;
+            }
+        }
+        try
+        {
+            Length = await client.ForwardAsync(_request.Buffer, Buffer, cancellationToken).ConfigureAwait(false);
+            Status = forwardedStatus;
+            return true;
+        }
+        catch (DnsClientException)
+        {
+            SetServerFailure();
+            return false;
+        }
+    }
+
+    /// <summary>Removes the response, so that the next script in the chain can answer.</summary>
+    public void Clear()
+    {
+        Length = 0;
+        Handled = false;
+        Status = DnsQueryStatus.Unknown;
+        Tag = 0;
+    }
+
+    /// <summary>Prepares the object for a request. For the server and for tests of scripts.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public void Initialize(DnsScriptRequest request, Memory<byte> buffer)
+    {
+        _request = request;
+        Buffer = buffer;
+        Clear();
+    }
+
+    /// <summary>Releases the references to the request and to the response memory.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public void Reset()
+    {
+        Buffer = default;
+        Length = 0;
+    }
+}
+
+/// <summary>The services that the server gives to one script.</summary>
+public interface IDnsScriptHost
+{
+    /// <summary>The name of the script that owns this host object.</summary>
+    string ScriptName { get; }
+
+    /// <summary>The name of this server in a cluster.</summary>
+    string NodeName { get; }
+
+    /// <summary>The DNS client for the configured upstream servers, with the response cache if it is on.</summary>
+    IDnsClient Client { get; }
+
+    /// <summary>
+    /// A DNS client for other servers, for example <c>"10.0.0.1, tls://9.9.9.9#dns.quad9.net"</c>. The server keeps one
+    /// client for each server text and disposes it; scripts must not dispose it.
+    /// </summary>
+    IDnsClient GetClient(string servers);
+
+    /// <summary>The configuration values.</summary>
+    IDnsScriptConfig Config { get; }
+
+    /// <summary>The query log.</summary>
+    IDnsQueryLog Log { get; }
+
+    /// <summary>The timers of this script.</summary>
+    IDnsScriptTimers Timers { get; }
+
+    /// <summary>Objects that all scripts share. The content survives until the scripts are loaded again.</summary>
+    ConcurrentDictionary<string, object> Shared { get; }
+
+    /// <summary>
+    /// Gets a key-value store with a local copy of its data. The first call for a store loads it. The server loads the
+    /// data again when the token <c>kv:&lt;store&gt;</c> changes, so a script can keep the object.
+    /// </summary>
+    ValueTask<IKeyValueStore> GetStoreAsync(string store, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Gets a value list with a local copy of its data. The first call for a list loads it. The server loads the data
+    /// again when the token <c>list:&lt;store&gt;</c> changes, so a script can keep the object.
+    /// </summary>
+    ValueTask<IValueList> GetListAsync(string store, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Changes a synchronization token. Each server of the cluster, this one included, then calls
+    /// <see cref="IDnsScript.OnSyncAsync"/> of each script one time at its next poll.
+    /// </summary>
+    ValueTask<long> TouchSyncTokenAsync(string name, CancellationToken cancellationToken = default);
+
+    /// <summary>Writes a diagnostic message to the server output.</summary>
+    void Trace(string message);
+}
+
+/// <summary>Read access to the configuration values, with a local copy that the server keeps current.</summary>
+public interface IDnsScriptConfig
+{
+    /// <summary>The value of the key, or null.</summary>
+    string? this[string key] { get; }
+
+    string Get(string key, string defaultValue);
+    int GetInt32(string key, int defaultValue);
+    long GetInt64(string key, long defaultValue);
+    bool GetBoolean(string key, bool defaultValue);
+
+    /// <summary>A copy of all values.</summary>
+    IReadOnlyDictionary<string, string> GetAll();
+
+    /// <summary>Stores a value for the full cluster. Null removes the key.</summary>
+    ValueTask SetAsync(string key, string? value, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// A key-value store ("id, store, key, value") with a local copy. Reads use the copy and do not touch the storage module.
+/// Writes go to the storage module, change the copy, and change the synchronization token of the store.
+/// </summary>
+public interface IKeyValueStore
+{
+    string Name { get; }
+    int Count { get; }
+
+    /// <summary>The value of the key, or null.</summary>
+    string? this[string key] { get; }
+
+    bool TryGetValue(string key, out string value);
+
+    /// <summary>A lookup without a string allocation.</summary>
+    bool TryGetValue(ReadOnlySpan<char> key, out string value);
+
+    bool ContainsKey(ReadOnlySpan<char> key);
+
+    /// <summary>A snapshot of all pairs.</summary>
+    IReadOnlyCollection<KeyValuePair<string, string>> GetAll();
+
+    ValueTask SetAsync(string key, string value, CancellationToken cancellationToken = default);
+    ValueTask<bool> RemoveAsync(string key, CancellationToken cancellationToken = default);
+
+    /// <summary>Loads the data again from the storage module.</summary>
+    ValueTask ReloadAsync(CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// A value list ("id, store, value") with a local copy. The copy gives three views of the values, each built at first use
+/// and kept until the list changes: the values in order, a case-insensitive set, and compiled regular expressions.
+/// </summary>
+public interface IValueList
+{
+    string Name { get; }
+    int Count { get; }
+
+    /// <summary>A snapshot of the values in storage order.</summary>
+    IReadOnlyList<string> Values { get; }
+
+    /// <summary>True if the list has the value (ASCII case is ignored). No allocation.</summary>
+    bool Contains(ReadOnlySpan<char> value);
+
+    /// <summary>
+    /// True if the list has the domain name or one of its parent domains: for "a.b.example.com" the list is searched for
+    /// "a.b.example.com", "b.example.com", "example.com", and "com". No allocation.
+    /// </summary>
+    bool ContainsDomain(ReadOnlySpan<char> name);
+
+    /// <summary>
+    /// True if one of the values, used as a regular expression (case is ignored), matches the input. The expressions are
+    /// compiled one time. Values that are not valid expressions are ignored; see <see cref="InvalidPatterns"/>. No allocation.
+    /// </summary>
+    bool IsRegexMatch(ReadOnlySpan<char> input);
+
+    /// <summary>The values that are not valid regular expressions. Empty until the first use of <see cref="IsRegexMatch"/>.</summary>
+    IReadOnlyList<string> InvalidPatterns { get; }
+
+    ValueTask AddAsync(string value, CancellationToken cancellationToken = default);
+    ValueTask AddRangeAsync(IEnumerable<string> values, CancellationToken cancellationToken = default);
+    ValueTask<int> RemoveAsync(string value, CancellationToken cancellationToken = default);
+    ValueTask ReplaceAsync(IEnumerable<string> values, CancellationToken cancellationToken = default);
+
+    /// <summary>Loads the data again from the storage module.</summary>
+    ValueTask ReloadAsync(CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// The compact query log. A call writes one record into a memory buffer; the server stores the buffer through the storage
+/// module at regular intervals, when it is full, and at shutdown. A script decides which requests are logged.
+/// </summary>
+public interface IDnsQueryLog
+{
+    /// <summary>False if the log is off in the configuration. <see cref="Write"/> then does nothing.</summary>
+    bool Enabled { get; }
+
+    /// <summary>Writes a record for the request with the current content of the response. No allocation.</summary>
+    void Write(DnsScriptRequest request, DnsScriptResponse response);
+
+    /// <summary>Stores all buffered records now.</summary>
+    ValueTask FlushAsync(CancellationToken cancellationToken = default);
+}
+
+/// <summary>The timers of one script. The server calls <see cref="IDnsScript.OnTimerAsync"/> when a timer elapses.</summary>
+public interface IDnsScriptTimers
+{
+    /// <summary>Adds a timer, or replaces the timer with the same name.</summary>
+    /// <param name="interval">The time between calls. The minimum is 10 ms.</param>
+    /// <param name="start">False: the timer waits for <see cref="IDnsScriptTimer.Start"/>.</param>
+    IDnsScriptTimer Add(string name, TimeSpan interval, bool start = true);
+
+    IDnsScriptTimer? Get(string name);
+
+    /// <summary>Stops and removes a timer.</summary>
+    bool Remove(string name);
+
+    IReadOnlyCollection<IDnsScriptTimer> All { get; }
+}
+
+/// <summary>A timer of a script.</summary>
+public interface IDnsScriptTimer
+{
+    string Name { get; }
+
+    /// <summary>The time between calls. A change applies from the next call.</summary>
+    TimeSpan Interval { get; set; }
+
+    bool IsRunning { get; }
+
+    /// <summary>The number of completed calls.</summary>
+    long Count { get; }
+
+    void Start();
+    void Stop();
+}
+
+/// <summary>The configuration keys that the server reads. Scripts and user interfaces can use other keys.</summary>
+public static class DnsConfigKeys
+{
+    /// <summary>The listen endpoints, separated by commas, spaces, or line breaks. Default <see cref="DefaultListen"/>.</summary>
+    public const string Listen = "server.listen";
+    /// <summary>The DNS-over-HTTPS endpoints (address:port), separated like <see cref="Listen"/>. Default: none.</summary>
+    public const string DohListen = "server.doh";
+    /// <summary>The upstream servers for <see cref="IDnsScriptHost.Client"/>. Default <see cref="DefaultUpstreams"/>.</summary>
+    public const string Upstreams = "server.upstreams";
+    /// <summary>The interval of the synchronization token poll in seconds. Default 60.</summary>
+    public const string SyncSeconds = "server.syncSeconds";
+    /// <summary>What a request gets that no script handled: "refused" (default), "servfail", or "drop".</summary>
+    public const string Unhandled = "server.unhandled";
+    /// <summary>The TLS certificate (PKCS #12, base64) for DNS over TLS and HTTPS. The server creates a self-signed one if the key is absent.</summary>
+    public const string Certificate = "server.certificate";
+    /// <summary>"true" (default) or "false": the response cache of <see cref="IDnsScriptHost.Client"/>.</summary>
+    public const string CacheEnabled = "cache.enabled";
+    /// <summary>The maximum number of cached responses. Default 100000.</summary>
+    public const string CacheMaxEntries = "cache.maxEntries";
+    /// <summary>"true" (default) or "false": the query log.</summary>
+    public const string LogEnabled = "log.enabled";
+    /// <summary>The interval of the query log flush in seconds. Default 5.</summary>
+    public const string LogFlushSeconds = "log.flushSeconds";
+    /// <summary>The size of one query log buffer in octets. Default 262144.</summary>
+    public const string LogBufferBytes = "log.bufferBytes";
+    /// <summary>The largest response that the log stores in full; of a longer response only the header is stored. Default 512. 0 stores only headers.</summary>
+    public const string LogResponseBytes = "log.responseBytes";
+    /// <summary>The age in days at which the server deletes query log data. Default 30. 0 keeps the data.</summary>
+    public const string LogRetentionDays = "log.retentionDays";
+
+    public const string DefaultListen = "*";
+    public const string DefaultUpstreams = "1.1.1.1, 1.0.0.1, 8.8.8.8";
+}

@@ -1,0 +1,35 @@
+@using Tedd.DNS.Web.Components.Account.Shared
+@using Tedd.DNS.Web.Services
+
+@inject UserContext UserContext
+
+<Router AppAssembly="typeof(Program).Assembly" NotFoundPage="typeof(Pages.NotFound)">
+    <Found Context="routeData">
+        <AuthorizeRouteView RouteData="routeData" DefaultLayout="typeof(Layout.MainLayout)">
+            <NotAuthorized>
+                @if (context.User.Identity?.IsAuthenticated == true)
+                {
+                    <div class="empty-state">
+                        <h1>Access denied</h1>
+                        <p>Your user does not have the permission for this page. An administrator can change your role.</p>
+                        <a class="btn btn-secondary" href="">Back to the dashboard</a>
+                    </div>
+                }
+                else
+                {
+                    <RedirectToLogin />
+                }
+            </NotAuthorized>
+        </AuthorizeRouteView>
+        <FocusOnNavigate RouteData="routeData" Selector="h1" />
+    </Found>
+</Router>
+
+@code {
+    /// <summary>The address of the browser. App.razor reads it from the HTTP request, which an interactive component cannot reach.</summary>
+    [Parameter]
+    public string? RemoteAddress { get; set; }
+
+    // Synchronous, so that the value is there before a page asks for the scope of the user.
+    protected override void OnInitialized() => UserContext.RemoteAddress = RemoteAddress;
+}

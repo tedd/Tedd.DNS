@@ -1,0 +1,16 @@
+@* A section of a settings card that is closed until the user opens it. *@
+<details class="settings-advanced" open="@Open">
+    <summary>
+        <Icon Name="chevron-right" />
+        <span>@Title</span>
+        <span class="badge badge-muted">Advanced</span>
+    </summary>
+    <div class="settings-advanced-body">@ChildContent</div>
+</details>
+
+@code {
+    [Parameter] public string Title { get; set; } = "More options";
+    /// <summary>True opens the section, for example when a value in it has an error.</summary>
+    [Parameter] public bool Open { get; set; }
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+}

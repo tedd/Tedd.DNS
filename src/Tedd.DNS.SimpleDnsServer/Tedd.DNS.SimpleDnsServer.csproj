@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Tedd.DNS.SimpleDnsServer</RootNamespace>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <TieredCompilation>true</TieredCompilation>
+    <Description>A sample forwarding DNS server with a cache and local records, built on Tedd.DNS.Server and Tedd.DNS.Client.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.DNS.Client\Tedd.DNS.Client.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Client.Doh\Tedd.DNS.Client.Doh.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Server\Tedd.DNS.Server.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Server.Doh\Tedd.DNS.Server.Doh.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Update="appsettings.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

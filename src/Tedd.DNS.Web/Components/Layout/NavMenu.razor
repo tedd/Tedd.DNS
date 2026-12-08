@@ -1,0 +1,52 @@
+@using Tedd.DNS.Web.Services
+@using Tedd.DNS.Web.Data
+
+<nav class="nav" aria-label="Main">
+    <NavLink class="nav-link" href="" Match="NavLinkMatch.All"><Icon Name="dashboard" /> Dashboard</NavLink>
+    <NavLink class="nav-link" href="queries"><Icon Name="list" /> Query log</NavLink>
+
+    <AuthorizeView Policy="@AppRoles.Admin">
+        <div class="nav-section">Blocking</div>
+        <NavLink class="nav-link" href="groups"><Icon Name="groups" /> Groups</NavLink>
+        <NavLink class="nav-link" href="clients"><Icon Name="clients" /> Clients</NavLink>
+        <NavLink class="nav-link" href="domains"><Icon Name="globe" /> Domains</NavLink>
+        <NavLink class="nav-link" href="lists"><Icon Name="file" /> Lists</NavLink>
+
+        <div class="nav-section">Server</div>
+        <NavLink class="nav-link" href="records"><Icon Name="home" /> Local DNS</NavLink>
+        <NavLink class="nav-link" href="scripts"><Icon Name="code" /> Scripts</NavLink>
+        <NavLink class="nav-link" href="settings"><Icon Name="settings" /> Settings</NavLink>
+        @if (IsUnder("settings"))
+        {
+            <div class="nav-sub">
+                <NavLink class="nav-link" href="settings" Match="NavLinkMatch.All">System</NavLink>
+                <NavLink class="nav-link" href="settings/dns">DNS</NavLink>
+                <NavLink class="nav-link" href="settings/blocking">Blocking</NavLink>
+                <NavLink class="nav-link" href="settings/privacy">Privacy and log</NavLink>
+                <NavLink class="nav-link" href="settings/signin">Sign-in</NavLink>
+                <NavLink class="nav-link" href="settings/users">Users</NavLink>
+                <NavLink class="nav-link" href="settings/certificate">Certificate</NavLink>
+                <NavLink class="nav-link" href="settings/backup">Backup</NavLink>
+                <NavLink class="nav-link" href="settings/all">All settings</NavLink>
+            </div>
+        }
+        <NavLink class="nav-link" href="tools"><Icon Name="tools" /> Tools</NavLink>
+        @if (IsUnder("tools"))
+        {
+            <div class="nav-sub">
+                <NavLink class="nav-link" href="tools" Match="NavLinkMatch.All">Diagnosis</NavLink>
+                <NavLink class="nav-link" href="tools/search">Search lists</NavLink>
+                <NavLink class="nav-link" href="tools/lookup">DNS lookup</NavLink>
+                <NavLink class="nav-link" href="tools/network">Network</NavLink>
+                <NavLink class="nav-link" href="tools/trace">Script trace</NavLink>
+            </div>
+        }
+    </AuthorizeView>
+</nav>
+
+@code {
+    /// <summary>The address of the page, relative to the base address.</summary>
+    [Parameter] public string Path { get; set; } = "";
+
+    private bool IsUnder(string section) => Path.Equals(section, StringComparison.OrdinalIgnoreCase) || Path.StartsWith(section + "/", StringComparison.OrdinalIgnoreCase);
+}

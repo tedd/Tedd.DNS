@@ -1,0 +1,25 @@
+@if (Open)
+{
+    <Modal Title="@Title" OnClose="OnCancel">
+        <ChildContent>
+            <p>@Message</p>
+            @ChildContent
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="OnCancel">Cancel</button>
+            <button type="button" class="btn @(Danger ? "btn-danger" : "btn-primary")" @onclick="OnConfirm" disabled="@Busy">@ConfirmText</button>
+        </Footer>
+    </Modal>
+}
+
+@code {
+    [Parameter] public bool Open { get; set; }
+    [Parameter] public string Title { get; set; } = "Confirm";
+    [Parameter] public string? Message { get; set; }
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+    [Parameter] public string ConfirmText { get; set; } = "Confirm";
+    [Parameter] public bool Danger { get; set; }
+    [Parameter] public bool Busy { get; set; }
+    [Parameter] public EventCallback OnConfirm { get; set; }
+    [Parameter] public EventCallback OnCancel { get; set; }
+}

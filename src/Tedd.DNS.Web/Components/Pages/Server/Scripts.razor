@@ -1,0 +1,1069 @@
+@page "/scripts"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@implements IAsyncDisposable
+
+@using System.Text
+@using BlazorMonaco.Editor
+
+@inject ScriptService ScriptStore
+@inject DnsServerHost Host
+@inject StoreWatcher Watcher
+@inject ToastService Toasts
+@inject NavigationManager Navigation
+@inject IJSRuntime JS
+
+<PageTitle>Scripts · Tedd.DNS</PageTitle>
+
+<NavigationLock ConfirmExternalNavigation="@IsDirty" OnBeforeInternalNavigation="OnBeforeNavigation" />
+
+<header class="page-header">
+    <div>
+        <h1>Scripts</h1>
+        <p class="page-lead">
+            The scripts are the logic of the DNS server. For each request they run in order, the lowest number first, until one script gives the answer.
+            The built-in scripts give this interface its functions. You can read them, turn them off, and copy them, and you can add your own.
+        </p>
+    </div>
+    <div class="page-actions">
+        <button type="button" class="btn btn-primary" disabled="@(scripts is null || busy)" @onclick="() => Guard(NewScriptAsync)"><Icon Name="plus" /> New script</button>
+    </div>
+</header>
+
+<div class="alert alert-warn" role="note">
+    <Icon Name="alert" />
+    <span>
+        <strong>A script runs inside the server process with full rights.</strong>
+        It can read and change all that the server can: the store, the files, the network. Only administrators can see and change scripts.
+        Do not save code that you do not understand.
+    </span>
+</div>
+
+@if (loadError is not null)
+{
+    <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>The scripts could not be read: @loadError</span></div>
+}
+
+<div class="editor-shell">
+    <aside class="card script-list" aria-label="Scripts in run order">
+        <div class="card-head">
+            <h2>Run order</h2>
+            <span class="spacer"></span>
+            @if (scripts is not null)
+            {
+                <span class="card-sub">@scripts.Count @(scripts.Count == 1 ? "script" : "scripts")</span>
+            }
+        </div>
+        @if (scripts is null)
+        {
+            <div class="card-body"><div class="skeleton" style="height:14rem"></div></div>
+        }
+        else
+        {
+            @if (doc is { StoredName: null } draft)
+            {
+                <div class="script-item active">
+                    <span class="script-open">
+                        <span class="script-order" title="Run order">@draft.Order</span>
+                        <span class="script-text">
+                            <span class="script-name">@(draft.Name.Length == 0 ? "(no name)" : draft.Name)</span>
+                            <span class="script-meta"><span class="badge badge-violet">New, not saved</span></span>
+                        </span>
+                    </span>
+                </div>
+            }
+            @foreach (ScriptInfo script in scripts)
+            {
+                StatusView status = StatusOf(script);
+                <div class="script-item @(IsOpen(script) ? "active" : "")" @key="(script.Source.Name, listVersion)">
+                    <button type="button" class="script-open" aria-current="@(IsOpen(script) ? "true" : null)" @onclick="() => Guard(() => OpenAsync(script.Source.Name))">
+                        <span class="script-order" title="Run order: lower numbers run first">@script.Source.Order</span>
+                        <span class="script-text">
+                            <span class="script-name" title="@script.Source.Name">@script.Source.Name</span>
+                            <span class="script-meta">
+                                <span class="badge @(script.IsBuiltIn ? "badge-cached" : "badge-accent")">@(script.IsBuiltIn ? "Built-in" : "Custom")</span>
+                                <span class="badge @status.Class" title="@status.Title">@status.Text</span>
+                            </span>
+                        </span>
+                    </button>
+                    <Toggle Value="script.Source.Enabled" ValueChanged="value => RequestToggleAsync(script.Source.Name, script.IsBuiltIn, value)" Disabled="busy"
+                            Label="@($"Run the script {script.Source.Name}")" Title="@(script.Source.Enabled ? "On: the server runs this script" : "Off: the server does not run this script")" />
+                </div>
+            }
+        }
+    </aside>
+
+    <section class="editor-frame" aria-label="Script editor">
+        @if (doc is not null)
+        {
+            <div class="editor-toolbar">
+                @if (doc.IsBuiltIn)
+                {
+                    <span class="script-title mono" title="@doc.Name"><Icon Name="lock" /> @doc.Name</span>
+                    <span class="badge badge-cached">Built-in</span>
+                    <span class="toolbar-fact">Order <strong>@doc.Order</strong></span>
+                }
+                else
+                {
+                    <label class="toolbar-field grow">
+                        <span class="sr-only">Script name</span>
+                        <input class="input input-sm mono @(nameError is null ? "" : "invalid")" value="@doc.Name" @oninput="OnNameInput" maxlength="128" spellcheck="false" autocomplete="off" placeholder="Script name" aria-label="Script name" aria-invalid="@(nameError is null ? null : "true")" />
+                    </label>
+                    <label class="toolbar-field" title="Run order: lower numbers run first. The built-in scripts use 5 to 99.">
+                        <span>Order</span>
+                        <input class="input input-sm toolbar-order" type="number" min="0" max="100000" step="1" value="@doc.Order" @oninput="OnOrderInput" aria-label="Run order" />
+                    </label>
+                }
+                <span @key="(doc.StoredName, listVersion)">
+                    <Toggle Value="doc.Enabled" ValueChanged="value => RequestToggleAsync(doc.StoredName, doc.IsBuiltIn, value)" Disabled="busy" Title="On: the server runs this script">@(doc.Enabled ? "On" : "Off")</Toggle>
+                </span>
+                <span class="grow"></span>
+                @if (IsDirty)
+                {
+                    <span class="badge badge-local" role="status">Not saved</span>
+                }
+                <button type="button" class="btn btn-sm" disabled="@(!editorReady || busy)" title="Compile the code and show the problems. Nothing is saved." @onclick="CheckNowAsync"><Icon Name="play" /> Check</button>
+                @if (!doc.IsBuiltIn)
+                {
+                    <button type="button" class="btn btn-sm btn-primary" disabled="@(!editorReady || busy || nameError is not null || !IsDirty)" title="Save (Ctrl+S)" @onclick="() => SaveAsync(false)"><Icon Name="check" /> Save</button>
+                    <button type="button" class="btn btn-sm" disabled="@(!editorReady || busy || !IsDirty)" title="Go back to the stored version" @onclick="() => pendingAction = RevertAsync"><Icon Name="refresh" /> Revert</button>
+                }
+                <button type="button" class="btn btn-sm" disabled="@(busy || doc.StoredName is null || IsDirty)" title="@(IsDirty ? "Save or revert the changes first" : "Make a copy with a new name")" @onclick="OpenClone"><Icon Name="copy" /> Clone</button>
+                @if (!doc.IsBuiltIn)
+                {
+                    <button type="button" class="btn btn-sm btn-danger" disabled="@busy" @onclick="() => deleteOpen = true"><Icon Name="trash" /> @(doc.StoredName is null ? "Discard" : "Delete")</button>
+                }
+            </div>
+            @if (nameError is not null)
+            {
+                <div class="editor-banner danger" role="alert"><Icon Name="alert" /><span>@nameError</span></div>
+            }
+            @if (doc.IsBuiltIn)
+            {
+                <div class="editor-banner">
+                    <Icon Name="lock" />
+                    <span>
+                        <strong>Built-in script: you can read it, but not change it.</strong>
+                        @BuiltInOf(doc.Name).Purpose
+                        To change the logic, make a copy with <strong>Clone</strong>, change the copy, then turn this script off and the copy on.
+                    </span>
+                </div>
+            }
+            @if (changedElsewhere)
+            {
+                <div class="editor-banner warn" role="status">
+                    <Icon Name="alert" />
+                    <span>The stored version of this script changed after you opened it.</span>
+                    <button type="button" class="btn btn-sm" disabled="@busy" @onclick="@(() => Guard(() => OpenAsync(doc.StoredName!)))">Load the stored version</button>
+                </div>
+            }
+        }
+
+        @if (editorError is not null)
+        {
+            <div class="editor-host editor-wait">
+                <div class="alert alert-danger" role="alert">
+                    <Icon Name="alert" />
+                    <span>The editor did not start: @editorError</span>
+                    <button type="button" class="btn btn-sm" @onclick="ReloadPage">Load the page again</button>
+                </div>
+            </div>
+        }
+        else if (!monacoReady || doc is null)
+        {
+            <div class="editor-host editor-wait" role="status"><span class="spinner"></span><span>The editor loads…</span></div>
+        }
+        else
+        {
+            <StandaloneCodeEditor @ref="editor" Id="@EditorId" CssClass="editor-host" ConstructionOptions="CreateOptions" OnDidInit="OnEditorInitAsync" />
+        }
+
+        <div class="editor-problems" aria-label="Problems" aria-live="polite">
+            <div class="problems-head">
+                <strong>Problems</strong>
+                @if (checksRunning > 0)
+                {
+                    <span class="muted"><span class="spinner"></span> The compiler checks the code…</span>
+                }
+                else if (checkedOnce)
+                {
+                    <span class="muted">@Summary(diagnostics)</span>
+                }
+            </div>
+            @foreach (ScriptDiagnostic problem in diagnostics)
+            {
+                bool isError = problem.Severity == ScriptDiagnosticSeverity.Error;
+                <button type="button" class="problem @(isError ? "error" : "warning")" title="Go to line @problem.Line" @onclick="() => GoToAsync(problem)">
+                    <Icon Name="@(isError ? "alert" : "info")" />
+                    <span class="problem-place">@(isError ? "Error" : "Warning") · line @problem.Line, column @problem.Column</span>
+                    <span class="problem-text">@problem.Id: @problem.Message</span>
+                </button>
+            }
+            @if (!IsDirty && ServerNotes() is { Count: > 0 } notes)
+            {
+                @foreach (string note in notes)
+                {
+                    <div class="problem warning static">
+                        <Icon Name="alert" />
+                        <span class="problem-place">Server</span>
+                        <span class="problem-text">@note <a href="tools/trace">Open the script trace</a></span>
+                    </div>
+                }
+            }
+        </div>
+    </section>
+</div>
+
+<ScriptApiHelp />
+
+@if (pendingAction is not null && doc is not null)
+{
+    <ConfirmDialog Open="true" Title="Discard the changes?" ConfirmText="Discard the changes" Danger="true"
+                   Message="@($"The script '{doc.Name}' has changes that are not saved. If you continue, the changes are lost.")"
+                   OnConfirm="RunPendingAsync" OnCancel="() => pendingAction = null" />
+}
+
+@if (disableTarget is not null)
+{
+    BuiltInInfo info = BuiltInOf(disableTarget);
+    <ConfirmDialog Open="true" Title="@($"Turn off {disableTarget}?")" ConfirmText="Turn the script off" Danger="true" Busy="busy"
+                   Message="This is a built-in script. With this script off, these functions of the interface stop:"
+                   OnConfirm="ConfirmDisableAsync" OnCancel="CancelDisable">
+        <ul class="note-lines">
+            @foreach (string line in info.WhenOff)
+            {
+                <li>@line</li>
+            }
+        </ul>
+        <p><strong>The interface can not help you then.</strong> The pages still accept your input and show no error, but the server does not use it.</p>
+        <p class="muted">You can turn the script on again at any time. Do this only if a script of your own does this work.</p>
+    </ConfirmDialog>
+}
+
+@if (saveOffErrors > 0 && doc is not null)
+{
+    <Modal Title="The script has errors" OnClose="() => saveOffErrors = 0">
+        <ChildContent>
+            <p>
+                The compiler found @saveOffErrors @(saveOffErrors == 1 ? "error" : "errors") in '@doc.Name'. The server can not load a script with errors,
+                so the script can not be saved turned on. The list of problems is below the editor.
+            </p>
+            <p>
+                You can save it <strong>turned off</strong> and correct it later.
+                @if (doc.StoredName is not null)
+                {
+                    <span>The version that the server runs now stops then.</span>
+                }
+            </p>
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="() => saveOffErrors = 0">Cancel</button>
+            <button type="button" class="btn btn-primary" disabled="@busy" @onclick="() => SaveAsync(true)">Save turned off</button>
+        </Footer>
+    </Modal>
+}
+
+@if (cloneSource is not null)
+{
+    <Modal Title="@($"Clone {cloneSource}")" OnClose="() => cloneSource = null" CloseOnBackdrop="false">
+        <ChildContent>
+            <form id="clone-form" @onsubmit="CloneAsync">
+                <div class="field">
+                    <label for="clone-name">Name of the copy</label>
+                    <input id="clone-name" class="input mono @(cloneError is null ? "" : "invalid")" value="@cloneName" @oninput="OnCloneNameInput" maxlength="128" spellcheck="false" autocomplete="off" />
+                    @if (cloneError is not null)
+                    {
+                        <span class="field-error" role="alert">@cloneError</span>
+                    }
+                    <p class="field-hint">Letters, digits, '.', '_' and '-'.</p>
+                </div>
+            </form>
+            <p>The copy is a custom script that you can change. It is <strong>off</strong> at first.</p>
+            @if (BuiltInScripts.IsBuiltIn(cloneSource))
+            {
+                <p class="muted">To use the copy in place of @cloneSource, turn the copy on and turn @cloneSource off. If both are on, both run.</p>
+            }
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="() => cloneSource = null">Cancel</button>
+            <button type="submit" form="clone-form" class="btn btn-primary" disabled="@(busy || cloneError is not null)">Clone</button>
+        </Footer>
+    </Modal>
+}
+
+@if (deleteOpen && doc is not null)
+{
+    <ConfirmDialog Open="true" Danger="true" Busy="busy"
+                   Title="@(doc.StoredName is null ? "Discard the new script?" : $"Delete {doc.StoredName}?")"
+                   ConfirmText="@(doc.StoredName is null ? "Discard" : "Delete the script")"
+                   Message="@(doc.StoredName is null ? "The new script is not saved. Its text is lost." : "The script is removed from the store and the server stops it. This can not be undone.")"
+                   OnConfirm="DeleteAsync" OnCancel="() => deleteOpen = false" />
+}
+
+@code {
+    private const string EditorId = "script-editor";
+    private const string MarkerOwner = "tedd-dns";
+    private const int CheckDelayMilliseconds = 800;
+    private const long MaxScriptBytes = 4 * 1024 * 1024;
+
+    private sealed record StatusView(string Text, string Class, string? Title);
+
+    private sealed record BuiltInInfo(string Purpose, string[] WhenOff);
+
+    /// <summary>The script in the editor. <see cref="Code"/>, <see cref="StoredName"/> and <see cref="StoredOrder"/> are the stored state.</summary>
+    private sealed class Document
+    {
+        /// <summary>Null for a new script that is not stored yet.</summary>
+        public string? StoredName;
+        public string Name = "";
+        public int Order;
+        public int StoredOrder;
+        public bool Enabled;
+        public bool IsBuiltIn;
+        /// <summary>The stored text with "\n" line ends.</summary>
+        public string Code = "";
+    }
+
+    private static readonly Dictionary<string, BuiltInInfo> BuiltIns = new(StringComparer.Ordinal)
+    {
+        ["builtin.ratelimit"] = new("It refuses the requests of a client that sends more requests than the rate limit of the settings permits.",
+            ["The rate limit of the settings (ratelimit.count, ratelimit.seconds) has no effect: no client is limited."]),
+        ["builtin.local"] = new("It answers the records of the page Local DNS.",
+            ["The page Local DNS has no effect: the server does not answer your local records.",
+             "Names of your own devices, such as nas.home.lan, do not resolve any more (unless an upstream server knows them)."]),
+        ["builtin.blocking"] = new("It blocks domains by the rules of the pages Groups, Clients, Domains and Lists.",
+            ["The pages Groups, Clients, Domains and Lists have no effect: no domain is blocked for any device.",
+             "The blocking switch at the top of the page has no effect.",
+             "The blocking settings (answer for blocked names, addresses, TTL) have no effect."]),
+        ["builtin.forward"] = new("It sends each request that no earlier script answered to the upstream DNS servers.",
+            ["No request goes to the upstream DNS servers. Each name that is not a local record gets the answer \"refused\": the internet stops for all devices that use this server.",
+             "The settings for the upstream servers and conditional forwarding have no effect, and the cache is not used."]),
+        ["builtin.log"] = new("It writes each request and its answer to the query log.",
+            ["No request is written to the query log.",
+             "The dashboard and the page Query log show no new data. They become empty when the old data is deleted."]),
+    };
+
+    private static readonly BuiltInInfo UnknownBuiltIn = new("It is part of the web interface.", ["A function of the web interface that reads its data from this script stops."]);
+
+    private List<ScriptInfo>? scripts;
+    private Document? doc;
+    private string? loadError, editorError, nameError;
+    private bool monacoReady, editorReady, attached, busy, codeDirty, changedElsewhere, checkedOnce, leaving, deleteOpen, disposed;
+    private int listVersion, checksRunning, saveOffErrors;
+    private IReadOnlyList<ScriptDiagnostic> diagnostics = [];
+    private StandaloneCodeEditor? editor;
+    private TextModel? model;
+    private DotNetObjectReference<Scripts>? self;
+    private CancellationTokenSource? checkCancel;
+    private Timer? statusTimer;
+    private Func<Task>? pendingAction;
+    private string? disableTarget, cloneSource, cloneError;
+    private string cloneName = "";
+
+    /// <summary>The script to open first, for links from other pages: "scripts?script=builtin.blocking".</summary>
+    [SupplyParameterFromQuery(Name = "script")]
+    private string? InitialScript { get; set; }
+
+    private bool IsDirty => doc is { IsBuiltIn: false } d && (d.StoredName is null || codeDirty || d.Name != d.StoredName || d.Order != d.StoredOrder);
+
+    private bool DialogOpen => pendingAction is not null || disableTarget is not null || saveOffErrors > 0 || cloneSource is not null || deleteOpen;
+
+    protected override async Task OnInitializedAsync()
+    {
+        Watcher.Changed += OnStoreChanged;
+        try
+        {
+            scripts = await ScriptStore.GetAllAsync();
+            ScriptInfo? first = scripts.FirstOrDefault(s => s.Source.Name == InitialScript) ?? scripts.FirstOrDefault();
+            if (first is not null) doc = ToDocument(first);
+            else doc = NewDocument();
+        }
+        catch (Exception e)
+        {
+            loadError = e.Message;
+        }
+        // The state of a script in the server changes without a change of the store, for example when it fails at run time.
+        statusTimer = new Timer(_ => _ = InvokeAsync(RefreshStatus), null, 4000, 4000);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try
+        {
+            await JS.InvokeAsync<string>("teddScripts.ready");
+            monacoReady = true;
+        }
+        catch (Exception e) when (IsInteropFailure(e))
+        {
+            editorError = e.Message;
+        }
+        StateHasChanged();
+    }
+
+    // ----- The editor -----
+
+    private StandaloneEditorConstructionOptions CreateOptions(StandaloneCodeEditor _) => new()
+    {
+        Language = "csharp",
+        Value = doc?.Code ?? "",
+        ReadOnly = doc?.IsBuiltIn ?? true,
+        ReadOnlyMessage = ReadOnlyMessage,
+        AutomaticLayout = true,
+        FontSize = 13,
+        TabSize = 4,
+        InsertSpaces = true,
+        DetectIndentation = false,
+        ScrollBeyondLastLine = false,
+        FixedOverflowWidgets = true,
+        // The default shows the marks of problems only in an editor that can be changed; the built-in scripts need them too.
+        RenderValidationDecorations = "on",
+        Minimap = new EditorMinimapOptions { Enabled = false },
+        Padding = new EditorPaddingOptions { Top = 10, Bottom = 10 },
+        // At the end of the text the mouse wheel moves the page, not nothing.
+        Scrollbar = new EditorScrollbarOptions { AlwaysConsumeMouseWheel = false },
+    };
+
+    private static BlazorMonaco.MarkdownString ReadOnlyMessage => new() { Value = "A built-in script can not be changed. Use Clone to make a copy that you can change." };
+
+    private async Task OnEditorInitAsync()
+    {
+        if (editor is null) return;
+        try
+        {
+            self ??= DotNetObjectReference.Create(this);
+            attached = true;
+            if (await JS.InvokeAsync<bool>("teddScripts.attach", EditorId, self))
+            {
+                model = await editor.GetModel();
+                editorReady = true;
+                // The user can have opened another script while the editor loaded.
+                await ShowDocumentAsync();
+            }
+            else
+            {
+                // Without the connection the page would not see edits and Ctrl+S.
+                editorError = "The page did not find the editor that it made.";
+            }
+        }
+        catch (Exception e) when (IsInteropFailure(e))
+        {
+            editorError = e.Message;
+        }
+        StateHasChanged();
+    }
+
+    /// <summary>Puts the stored text of the open script into the editor and checks it.</summary>
+    private async Task ShowDocumentAsync()
+    {
+        if (doc is not { } d) return;
+        codeDirty = false;
+        changedElsewhere = false;
+        checkedOnce = false;
+        diagnostics = [];
+        nameError = null;
+        if (!editorReady || editor is null) return;
+        try
+        {
+            await editor.SetValue(d.Code);
+            await editor.UpdateOptions(new EditorUpdateOptions { ReadOnly = d.IsBuiltIn, ReadOnlyMessage = ReadOnlyMessage });
+            await editor.SetScrollTop(0, ScrollType.Immediate);
+            await editor.SetPosition(new BlazorMonaco.Position { LineNumber = 1, Column = 1 }, MarkerOwner);
+            await SetMarkersAsync();
+        }
+        catch (Exception e) when (IsInteropFailure(e))
+        {
+            Toasts.Error("The editor could not show the script: " + e.Message);
+        }
+        ScheduleCheck(0, d.Code);
+    }
+
+    private async Task<string> ReadCodeAsync(CancellationToken cancellationToken = default)
+    {
+        IJSStreamReference reference = await JS.InvokeAsync<IJSStreamReference>("teddScripts.read", cancellationToken, EditorId);
+        await using (reference)
+        {
+            await using Stream stream = await reference.OpenReadStreamAsync(MaxScriptBytes, cancellationToken);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            return await reader.ReadToEndAsync(cancellationToken);
+        }
+    }
+
+    /// <summary>The editor calls this after an edit of the user, at most four times each second. The text is not part of the call.</summary>
+    [JSInvokable]
+    public void OnEditorChanged()
+    {
+        if (doc is not { IsBuiltIn: false }) return;
+        ScheduleCheck(CheckDelayMilliseconds, null);
+        if (codeDirty) return;
+        codeDirty = true;
+        StateHasChanged();
+    }
+
+    /// <summary>Ctrl+S (or Command+S) anywhere on the page.</summary>
+    [JSInvokable]
+    public async Task OnSaveShortcut()
+    {
+        if (doc is null || busy || DialogOpen) return;
+        if (doc.IsBuiltIn) Toasts.Show("A built-in script can not be changed. Use Clone to make a copy that you can change.");
+        else if (nameError is not null) Toasts.Error(nameError);
+        else if (IsDirty) await SaveAsync(false);
+        StateHasChanged();
+    }
+
+    // ----- The compiler check -----
+
+    /// <summary>Starts a check after a delay and cancels the check that waits. <paramref name="knownCode"/> null: read the text from the editor.</summary>
+    private void ScheduleCheck(int delayMilliseconds, string? knownCode)
+    {
+        CancelCheck();
+        checkCancel = new CancellationTokenSource();
+        _ = CheckLaterAsync(delayMilliseconds, knownCode, checkCancel.Token);
+    }
+
+    private void CancelCheck()
+    {
+        checkCancel?.Cancel();
+        checkCancel?.Dispose();
+        checkCancel = null;
+    }
+
+    private async Task CheckLaterAsync(int delayMilliseconds, string? knownCode, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (delayMilliseconds > 0) await Task.Delay(delayMilliseconds, cancellationToken);
+            string code = knownCode ?? await ReadCodeAsync(cancellationToken);
+            await CheckAsync(code, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // A newer check replaced this one.
+        }
+        catch (Exception e) when (IsInteropFailure(e) || e is IOException)
+        {
+            // The browser is gone or the page closes. The next edit starts a new check.
+        }
+    }
+
+    /// <summary>Compiles the code on a pool thread and shows the result. Returns null if the result is out of date.</summary>
+    private async Task<IReadOnlyList<ScriptDiagnostic>?> CheckAsync(string code, CancellationToken cancellationToken)
+    {
+        if (doc is not { } d) return null;
+        string name = ScriptService.ValidateName(d.Name) is null || d.IsBuiltIn ? d.Name : "script";
+        checksRunning++;
+        StateHasChanged();
+        try
+        {
+            IReadOnlyList<ScriptDiagnostic> found = await Task.Run(() => Compile(name, code), CancellationToken.None);
+            if (cancellationToken.IsCancellationRequested || disposed || !ReferenceEquals(d, doc)) return null;
+            diagnostics = found;
+            checkedOnce = true;
+            if (!d.IsBuiltIn) codeDirty = code != d.Code;
+            await SetMarkersAsync();
+            return found;
+        }
+        finally
+        {
+            checksRunning--;
+            if (!disposed) StateHasChanged();
+        }
+    }
+
+    /// <summary>A failure of the compiler itself becomes a problem in the list, so that it can not break the page.</summary>
+    private static IReadOnlyList<ScriptDiagnostic> Compile(string name, string code)
+    {
+        try
+        {
+            return ScriptService.Check(name, code);
+        }
+        catch (Exception e)
+        {
+            return [new ScriptDiagnostic(ScriptDiagnosticSeverity.Error, "TDNS002", $"The compiler failed: {e.Message}", 1, 1, 1, 1)];
+        }
+    }
+
+    private async Task SetMarkersAsync()
+    {
+        if (model is null || !editorReady) return;
+        List<MarkerData> markers = [.. diagnostics.Select(d => new MarkerData
+        {
+            Severity = d.Severity == ScriptDiagnosticSeverity.Error ? BlazorMonaco.MarkerSeverity.Error : BlazorMonaco.MarkerSeverity.Warning,
+            Message = d.Message,
+            Source = d.Id,
+            StartLineNumber = d.Line,
+            StartColumn = d.Column,
+            EndLineNumber = Math.Max(d.Line, d.EndLine),
+            EndColumn = d.EndLine > d.Line || d.EndColumn > d.Column ? d.EndColumn : d.Column + 1,
+        })];
+        try
+        {
+            await Global.SetModelMarkers(JS, model, MarkerOwner, markers);
+        }
+        catch (Exception e) when (IsInteropFailure(e))
+        {
+            // The list of problems below the editor shows the same data.
+        }
+    }
+
+    private async Task CheckNowAsync()
+    {
+        if (doc is not { } d || !editorReady) return;
+        CancelCheck();
+        try
+        {
+            string code = d.IsBuiltIn ? d.Code : await ReadCodeAsync();
+            if (await CheckAsync(code, CancellationToken.None) is { } found) Toasts.Show(found.Count == 0 ? "The compiler found no problems." : "The compiler found: " + Summary(found));
+        }
+        catch (Exception e) when (IsInteropFailure(e) || e is IOException)
+        {
+            Toasts.Error("The code could not be read from the editor: " + e.Message);
+        }
+    }
+
+    private async Task GoToAsync(ScriptDiagnostic problem)
+    {
+        if (editor is null || !editorReady) return;
+        try
+        {
+            await editor.SetPosition(new BlazorMonaco.Position { LineNumber = problem.Line, Column = problem.Column }, MarkerOwner);
+            await editor.RevealLineInCenterIfOutsideViewport(problem.Line, ScrollType.Smooth);
+            await editor.Focus();
+        }
+        catch (Exception e) when (IsInteropFailure(e))
+        {
+            // The position is a convenience only.
+        }
+    }
+
+    private static string Summary(IReadOnlyList<ScriptDiagnostic> list)
+    {
+        int errors = list.Count(d => d.Severity == ScriptDiagnosticSeverity.Error), warnings = list.Count - errors;
+        if (list.Count == 0) return "no problems";
+        string text = errors == 0 ? "" : errors == 1 ? "1 error" : $"{errors} errors";
+        if (warnings > 0) text += (text.Length == 0 ? "" : ", ") + (warnings == 1 ? "1 warning" : $"{warnings} warnings");
+        return text;
+    }
+
+    // ----- The list -----
+
+    private bool IsOpen(ScriptInfo script) => doc?.StoredName == script.Source.Name;
+
+    private static Document ToDocument(ScriptInfo script) => new()
+    {
+        StoredName = script.Source.Name,
+        Name = script.Source.Name,
+        Order = script.Source.Order,
+        StoredOrder = script.Source.Order,
+        Enabled = script.Source.Enabled,
+        IsBuiltIn = script.IsBuiltIn,
+        Code = script.Source.Code.ReplaceLineEndings("\n"),
+    };
+
+    private Document NewDocument() => new()
+    {
+        Name = FreeName("my-script"),
+        Order = 50,
+        StoredOrder = 50,
+        Enabled = true,
+        Code = ScriptService.Template.ReplaceLineEndings("\n"),
+    };
+
+    /// <summary>The name, or the name with the first number that makes it a name that no script has.</summary>
+    private string FreeName(string name)
+    {
+        if (name.Length > 120) name = name[..120];
+        string candidate = name;
+        for (int i = 2; scripts is not null && scripts.Any(s => s.Source.Name == candidate); i++) candidate = $"{name}-{i}";
+        return candidate;
+    }
+
+    private BuiltInInfo BuiltInOf(string name) => BuiltIns.GetValueOrDefault(name, UnknownBuiltIn);
+
+    private StatusView StatusOf(ScriptInfo script)
+    {
+        if (!script.Source.Enabled) return new("Off", "badge-muted", "The server does not run this script.");
+        if (script.Status is not { } status || !status.Enabled)
+        {
+            return Host.IsEnabled
+                ? new("Not loaded yet", "badge-local", "The DNS server has not loaded this version of the script yet.")
+                : new("Stored", "badge-violet", "This process runs no DNS server. The DNS servers load the script at their next poll of the store.");
+        }
+        int errors = status.Diagnostics.Count(d => d.Severity == ScriptDiagnosticSeverity.Error);
+        if (errors > 0) return new(errors == 1 ? "1 error" : $"{errors} errors", "badge-blocked", "The script has errors. The server does not run it. Open it to see the problems.");
+        if (!status.Loaded) return new("No script class", "badge-local", "The code compiles, but it has no public class that derives from DnsScript. The server does not call it.");
+        if (status.Errors > 0) return new($"Running · {status.Errors:N0} failed", "badge-local", "The script runs, but it threw exceptions. Last: " + status.LastError);
+        return new("Running", "badge-ok", "Compiled and loaded: " + string.Join(", ", status.Types));
+    }
+
+    /// <summary>What the running server says about the stored version of the open script: failures at startup and at run time.</summary>
+    private List<string> ServerNotes()
+    {
+        var notes = new List<string>();
+        if (doc?.StoredName is not { } name || scripts?.FirstOrDefault(s => s.Source.Name == name) is not { Source.Enabled: true, Status: { } status }) return notes;
+        foreach (ScriptDiagnostic problem in status.Diagnostics)
+            if (problem.Id is "TDNS002" or "TDNS003" or "TDNS004") notes.Add(problem.Message);
+        if (status.Errors > 0) notes.Add($"The script threw {status.Errors:N0} {(status.Errors == 1 ? "exception" : "exceptions")} since the server loaded it. Last: {status.LastError}");
+        return notes;
+    }
+
+    private void OnStoreChanged(string token)
+    {
+        if (token == DnsSyncTokens.Scripts) _ = InvokeAsync(OnScriptsChangedAsync);
+    }
+
+    private async Task OnScriptsChangedAsync()
+    {
+        // A change that this page makes arrives here too. The action that made it reads the list when it is complete.
+        if (busy || disposed) return;
+        await RefreshListAsync();
+        StateHasChanged();
+    }
+
+    /// <summary>Reads the list again. The text in the editor stays as it is; a change of the stored version gives a notice.</summary>
+    private async Task RefreshListAsync()
+    {
+        try
+        {
+            scripts = await ScriptStore.GetAllAsync();
+            loadError = null;
+        }
+        catch (Exception e)
+        {
+            loadError = e.Message;
+            return;
+        }
+        if (busy || doc is not { StoredName: { } name } d) return;
+        ScriptInfo? stored = scripts.FirstOrDefault(s => s.Source.Name == name);
+        if (stored is null)
+        {
+            // Another administrator deleted the script. The text stays in the editor as a new script.
+            if (!d.IsBuiltIn) d.StoredName = null;
+            changedElsewhere = false;
+            return;
+        }
+        d.Enabled = stored.Source.Enabled;
+        changedElsewhere = stored.Source.Code.ReplaceLineEndings("\n") != d.Code || (!IsDirty && stored.Source.Order != d.StoredOrder);
+    }
+
+    private void RefreshStatus()
+    {
+        if (disposed || scripts is null || Host.Server is not { } server) return;
+        IReadOnlyList<ScriptStatus> current = server.GetScriptStatus();
+        bool changed = false;
+        for (int i = 0; i < scripts.Count; i++)
+        {
+            ScriptStatus? status = current.FirstOrDefault(s => s.Name == scripts[i].Source.Name);
+            if (Equals(status, scripts[i].Status)) continue;
+            scripts[i] = scripts[i] with { Status = status };
+            changed = true;
+        }
+        if (changed) StateHasChanged();
+    }
+
+    // ----- Actions -----
+
+    /// <summary>Runs the action now, or after the user agreed to lose the changes that are not saved.</summary>
+    private Task Guard(Func<Task> action)
+    {
+        if (!IsDirty) return action();
+        pendingAction = action;
+        return Task.CompletedTask;
+    }
+
+    private async Task RunPendingAsync()
+    {
+        Func<Task>? action = pendingAction;
+        pendingAction = null;
+        if (action is not null) await action();
+    }
+
+    private void OnBeforeNavigation(LocationChangingContext context)
+    {
+        if (!IsDirty || leaving) return;
+        context.PreventNavigation();
+        string target = context.TargetLocation;
+        pendingAction = () =>
+        {
+            leaving = true;
+            Navigation.NavigateTo(target);
+            return Task.CompletedTask;
+        };
+    }
+
+    private void ReloadPage() => Navigation.NavigateTo(Navigation.Uri, forceLoad: true);
+
+    private async Task OpenAsync(string name)
+    {
+        CancelCheck();
+        try
+        {
+            ScriptInfo? script = await ScriptStore.GetAsync(name);
+            if (script is null)
+            {
+                Toasts.Error($"The script '{name}' is not in the store any more.");
+                await RefreshListAsync();
+                return;
+            }
+            doc = ToDocument(script);
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The script could not be read: " + e.Message);
+            return;
+        }
+        await ShowDocumentAsync();
+    }
+
+    private Task NewScriptAsync()
+    {
+        CancelCheck();
+        doc = NewDocument();
+        return ShowDocumentAsync();
+    }
+
+    private async Task RevertAsync()
+    {
+        if (doc is not { IsBuiltIn: false } d) return;
+        CancelCheck();
+        if (d.StoredName is not null) d.Name = d.StoredName;
+        d.Order = d.StoredOrder;
+        await ShowDocumentAsync();
+    }
+
+    private void OnNameInput(ChangeEventArgs e)
+    {
+        if (doc is not { IsBuiltIn: false } d) return;
+        d.Name = (e.Value?.ToString() ?? "").Trim();
+        nameError = NameError(d.Name, d.StoredName);
+    }
+
+    private void OnOrderInput(ChangeEventArgs e)
+    {
+        if (doc is { IsBuiltIn: false } d && int.TryParse(e.Value?.ToString(), out int order)) d.Order = Math.Clamp(order, 0, 100_000);
+    }
+
+    /// <summary>The reason why a script can not get the name, or null. <paramref name="own"/> is the stored name of the script itself.</summary>
+    private string? NameError(string name, string? own)
+    {
+        if (name.Length == 0) return "Enter a name for the script.";
+        if (ScriptService.ValidateName(name) is { } error) return error;
+        return name != own && scripts is not null && scripts.Any(s => s.Source.Name == name) ? $"A script with the name '{name}' exists. Use another name." : null;
+    }
+
+    private async Task SaveAsync(bool turnedOff)
+    {
+        if (doc is not { IsBuiltIn: false } d || busy || !editorReady) return;
+        saveOffErrors = 0;
+        nameError = NameError(d.Name, d.StoredName);
+        if (nameError is not null) return;
+        CancelCheck();
+        busy = true;
+        try
+        {
+            string code = await ReadCodeAsync();
+            IReadOnlyList<ScriptDiagnostic>? found = await CheckAsync(code, CancellationToken.None);
+            if (found is null) return;
+            int errors = found.Count(p => p.Severity == ScriptDiagnosticSeverity.Error);
+            bool enabled = d.Enabled && !turnedOff;
+            if (errors > 0 && enabled)
+            {
+                // The dialog offers to save the script turned off.
+                saveOffErrors = errors;
+                return;
+            }
+            string? oldName = d.StoredName;
+            await ScriptStore.SaveAsync(d.Name, code, enabled, d.Order);
+            d.StoredName = d.Name;
+            d.StoredOrder = d.Order;
+            d.Enabled = enabled;
+            d.Code = code;
+            codeDirty = false;
+            if (oldName is not null && oldName != d.Name) await ScriptStore.DeleteAsync(oldName);
+            busy = false;
+            await RefreshListAsync();
+            ReportSaved(d, errors);
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The script was not saved: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    /// <summary>Tells the user what the server made of the saved script.</summary>
+    private void ReportSaved(Document saved, int errors)
+    {
+        ScriptInfo? stored = scripts?.FirstOrDefault(s => s.Source.Name == saved.StoredName);
+        if (!saved.Enabled)
+        {
+            Toasts.Show(errors > 0 ? $"Saved '{saved.Name}' turned off. Correct the {(errors == 1 ? "error" : $"{errors} errors")}, then turn it on." : $"Saved '{saved.Name}'. It is off: turn it on to run it.");
+        }
+        else if (stored?.Status is not { } status)
+        {
+            Toasts.Show(Host.IsEnabled ? $"Saved '{saved.Name}'. The DNS server loads it now." : $"Saved '{saved.Name}'. The DNS servers load it at their next poll of the store.");
+        }
+        else if (status.Diagnostics.Any(p => p.Severity == ScriptDiagnosticSeverity.Error))
+        {
+            Toasts.Error($"Saved '{saved.Name}', but the server did not load it: {status.Diagnostics.First(p => p.Severity == ScriptDiagnosticSeverity.Error).Message}");
+        }
+        else if (!status.Loaded)
+        {
+            Toasts.Error($"Saved '{saved.Name}', but it has no public class that derives from DnsScript, so the server does not call it.");
+        }
+        else
+        {
+            Toasts.Show($"Saved '{saved.Name}'. The server runs it: {string.Join(", ", status.Types)}.");
+        }
+    }
+
+    /// <summary>The switch of a script. Turning a built-in script off needs a confirmation; all other changes apply at once.</summary>
+    private async Task RequestToggleAsync(string? name, bool builtIn, bool value)
+    {
+        if (name is null)
+        {
+            // A new script is not stored yet: the switch sets the state that Save stores.
+            if (doc is { StoredName: null } draft) draft.Enabled = value;
+            return;
+        }
+        if (builtIn && !value)
+        {
+            disableTarget = name;
+            return;
+        }
+        await SetEnabledAsync(name, value);
+    }
+
+    private Task ConfirmDisableAsync()
+    {
+        string? name = disableTarget;
+        return name is null ? Task.CompletedTask : SetEnabledAsync(name, false);
+    }
+
+    private void CancelDisable()
+    {
+        disableTarget = null;
+        // The browser changed the check box already. A new key makes Blazor draw it again in the stored state.
+        listVersion++;
+    }
+
+    private async Task SetEnabledAsync(string name, bool value)
+    {
+        if (busy) return;
+        busy = true;
+        try
+        {
+            await ScriptStore.SetEnabledAsync(name, value);
+            if (doc is { } d && d.StoredName == name) d.Enabled = value;
+            busy = false;
+            await RefreshListAsync();
+            ScriptInfo? stored = scripts?.FirstOrDefault(s => s.Source.Name == name);
+            int errors = stored?.Status?.Diagnostics.Count(p => p.Severity == ScriptDiagnosticSeverity.Error) ?? 0;
+            if (value && errors > 0) Toasts.Error($"'{name}' is on, but it has {(errors == 1 ? "1 error" : $"{errors} errors")}. The server does not run it.");
+            else Toasts.Show(value ? $"'{name}' is on." : $"'{name}' is off. The server does not run it.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error($"The state of '{name}' did not change: {e.Message}");
+        }
+        finally
+        {
+            busy = false;
+            disableTarget = null;
+            listVersion++;
+        }
+    }
+
+    private void OpenClone()
+    {
+        if (doc?.StoredName is not { } name) return;
+        string stem = BuiltInScripts.IsBuiltIn(name) ? name[BuiltInScripts.Prefix.Length..] : name;
+        cloneSource = name;
+        cloneName = FreeName(stem + "-copy");
+        cloneError = NameError(cloneName, null);
+    }
+
+    private void OnCloneNameInput(ChangeEventArgs e)
+    {
+        cloneName = (e.Value?.ToString() ?? "").Trim();
+        cloneError = NameError(cloneName, null);
+    }
+
+    private async Task CloneAsync()
+    {
+        if (cloneSource is not { } source || busy) return;
+        cloneError = NameError(cloneName, null);
+        if (cloneError is not null) return;
+        busy = true;
+        try
+        {
+            await ScriptStore.CloneAsync(source, cloneName);
+            cloneSource = null;
+            busy = false;
+            await RefreshListAsync();
+            await OpenAsync(cloneName);
+            Toasts.Show($"'{cloneName}' is a copy of '{source}'. It is off until you turn it on.");
+        }
+        catch (Exception e)
+        {
+            cloneError = e.Message;
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private async Task DeleteAsync()
+    {
+        if (doc is not { IsBuiltIn: false } d || busy) return;
+        deleteOpen = false;
+        CancelCheck();
+        busy = true;
+        try
+        {
+            if (d.StoredName is { } name)
+            {
+                await ScriptStore.DeleteAsync(name);
+                Toasts.Show($"Deleted '{name}'.");
+            }
+            busy = false;
+            await RefreshListAsync();
+            if (scripts is { Count: > 0 }) await OpenAsync(scripts[0].Source.Name);
+            else await NewScriptAsync();
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The script was not deleted: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    /// <summary>True for the failures of a call to the browser that the page must survive: a script error, a lost connection, a page that closes.</summary>
+    private static bool IsInteropFailure(Exception e) => e is JSException or JSDisconnectedException or OperationCanceledException or InvalidOperationException or ObjectDisposedException;
+
+    public async ValueTask DisposeAsync()
+    {
+        disposed = true;
+        Watcher.Changed -= OnStoreChanged;
+        if (statusTimer is not null) await statusTimer.DisposeAsync();
+        CancelCheck();
+        if (attached)
+        {
+            try
+            {
+                await JS.InvokeVoidAsync("teddScripts.detach", EditorId);
+            }
+            catch (Exception e) when (IsInteropFailure(e))
+            {
+                // The browser is gone, and the editor with it.
+            }
+        }
+        self?.Dispose();
+    }
+}

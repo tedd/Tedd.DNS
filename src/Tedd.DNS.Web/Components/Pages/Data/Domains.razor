@@ -1,0 +1,564 @@
+@page "/domains"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@implements IDisposable
+
+@inject DnsData Data
+@inject StoreWatcher Watcher
+@inject BrowserClock Clock
+@inject ToastService Toasts
+
+<PageTitle>Domains · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Domains</h1>
+        <p class="page-lead">Your own rules for single domains. A deny rule blocks a domain. An allow rule permits a domain, also when a deny rule or a block list has it.</p>
+    </div>
+</header>
+
+@if (loadError is not null)
+{
+    <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>The rules could not be read: @loadError</span></div>
+}
+
+<div class="stack">
+    <section class="card">
+        <div class="card-head"><h2>Add rules</h2></div>
+        <form class="card-body" @onsubmit="AddAsync">
+            <div class="field">
+                <label for="rule-domains">@(addForm == DataRuleForm.Regex ? "Regular expressions" : "Domains")</label>
+                <textarea id="rule-domains" class="textarea mono @(addErrors.Count == 0 ? "" : "invalid")" rows="3" spellcheck="false" autocomplete="off" @ref="addInput" @bind="addText" @bind:event="oninput"
+                          placeholder="@(addForm == DataRuleForm.Regex ? RegexExample : "ads.example.com")" aria-describedby="rule-domains-hint"></textarea>
+                @if (addErrors.Count > 0)
+                {
+                    <ul class="field-errors" role="alert">
+                        @foreach (string error in addErrors.Take(MaxShownErrors))
+                        {
+                            <li>@error</li>
+                        }
+                        @if (addErrors.Count > MaxShownErrors)
+                        {
+                            <li>and @((addErrors.Count - MaxShownErrors).ToString("N0")) more lines with an error.</li>
+                        }
+                    </ul>
+                }
+                <p class="field-hint" id="rule-domains-hint">One for each line. @FormHelp(addForm)</p>
+            </div>
+            <div class="field-row">
+                <div class="field">
+                    <span class="label" id="rule-kind-label">Kind</span>
+                    <div class="btn-group" role="group" aria-labelledby="rule-kind-label">
+                        <button type="button" class="btn @(addKind == DomainKind.Deny ? "active" : "")" aria-pressed="@(addKind == DomainKind.Deny ? "true" : "false")" @onclick="() => addKind = DomainKind.Deny"><Icon Name="ban" /> Deny</button>
+                        <button type="button" class="btn @(addKind == DomainKind.Allow ? "active" : "")" aria-pressed="@(addKind == DomainKind.Allow ? "true" : "false")" @onclick="() => addKind = DomainKind.Allow"><Icon Name="check" /> Allow</button>
+                    </div>
+                </div>
+                <div class="field">
+                    <label for="rule-form">Match</label>
+                    <select id="rule-form" class="select" @bind="addForm">
+                        <option value="@DataRuleForm.Exact">Exactly this domain</option>
+                        <option value="@DataRuleForm.Subdomains">The domain and all its subdomains</option>
+                        <option value="@DataRuleForm.Regex">Regular expression</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label for="rule-comment">Comment <span class="optional">optional</span></label>
+                    <input id="rule-comment" class="input" maxlength="200" autocomplete="off" @bind="addComment" />
+                </div>
+            </div>
+            <div class="field">
+                <span class="label">Groups</span>
+                <DataGroupPicker Groups="groups" @bind-Selected="addGroups" Label="Groups of the new rules" />
+                @if (addGroups.Count == 0)
+                {
+                    <span class="field-error">Select a group. A rule without a group has no effect.</span>
+                }
+            </div>
+            <div class="form-actions">
+                <button type="submit" class="btn btn-primary" disabled="@(busy || rules is null)"><Icon Name="plus" /> Add</button>
+                <span class="muted">Allow wins over deny. A rule applies to the clients of its groups.</span>
+            </div>
+        </form>
+    </section>
+
+    <section class="card">
+        <div class="card-head">
+            <h2>Rules</h2>
+            @if (rules is not null)
+            {
+                <span class="card-sub count-line"><strong>@rules.Count.ToString("N0")</strong> in total · <strong>@rules.Count(r => r.Rule.Kind == DomainKind.Deny).ToString("N0")</strong> deny · <strong>@rules.Count(r => r.Rule.Kind == DomainKind.Allow).ToString("N0")</strong> allow · <strong>@rules.Count(r => !r.Rule.Enabled).ToString("N0")</strong> off</span>
+            }
+        </div>
+        @if (rules is null)
+        {
+            <div class="card-body"><div class="skeleton" style="height:10rem"></div></div>
+        }
+        else if (rules.Count == 0)
+        {
+            <EmptyState Icon="globe" Title="No rule yet" Text="The subscribed lists do most of the blocking. Add a rule here when a list blocks too much or too little.">
+                <button type="button" class="btn btn-primary" @onclick="FocusAdd"><Icon Name="plus" /> Add the first rule</button>
+            </EmptyState>
+        }
+        else
+        {
+            <div class="card-body toolbar" style="border-bottom:1px solid var(--border)">
+                <div class="btn-group" role="group" aria-label="Kind of rule">
+                    <button type="button" class="btn btn-sm @(kindFilter is null ? "active" : "")" @onclick="() => SetKindFilter(null)">All</button>
+                    <button type="button" class="btn btn-sm @(kindFilter == DomainKind.Deny ? "active" : "")" @onclick="() => SetKindFilter(DomainKind.Deny)">Deny</button>
+                    <button type="button" class="btn btn-sm @(kindFilter == DomainKind.Allow ? "active" : "")" @onclick="() => SetKindFilter(DomainKind.Allow)">Allow</button>
+                </div>
+                <select class="select input-sm" aria-label="Match" value="@formFilter" @onchange="SetFormFilter">
+                    <option value="">All matches</option>
+                    <option value="@DataRuleForm.Exact">Exact</option>
+                    <option value="@DataRuleForm.Subdomains">With subdomains</option>
+                    <option value="@DataRuleForm.Regex">Regular expression</option>
+                </select>
+                <div class="search">
+                    <Icon Name="search" />
+                    <input class="input input-sm" type="search" placeholder="Search in domains and comments" aria-label="Search in domains and comments" @bind="search" @bind:event="oninput" @bind:after="FirstPage" />
+                </div>
+            </div>
+            List<Item> shown = Filtered();
+            if (shown.Count == 0)
+            {
+                <EmptyState Icon="filter" Title="No rule matches the filter">
+                    <button type="button" class="btn" @onclick="ClearFilter">Show all rules</button>
+                </EmptyState>
+            }
+            else
+            {
+                <div class="table-wrap">
+                    <table class="table table-lg">
+                        <thead>
+                            <tr>
+                                <th class="cell-switch">On</th>
+                                <th>Domain</th>
+                                <th>Kind</th>
+                                <th>Groups</th>
+                                <th>Comment</th>
+                                <th>Added</th>
+                                <th><span class="sr-only">Actions</span></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (Item item in shown.Skip(page * PageSize).Take(PageSize))
+                            {
+                                DomainRule rule = item.Rule;
+                                <tr class="@(rule.Enabled ? "" : "row-disabled")" @key="(rule.Id, version)">
+                                    <td class="cell-switch"><Toggle Value="rule.Enabled" ValueChanged="value => SetEnabledAsync(rule, value)" Disabled="busy" Label="@($"The rule for {item.Text} is on")" /></td>
+                                    <td>
+                                        <span class="cell-domain">@item.Text</span>
+                                        @if (item.Form == DataRuleForm.Subdomains)
+                                        {
+                                            <span class="badge badge-cached" title="The rule matches this domain and all its subdomains.">+ subdomains</span>
+                                        }
+                                        else if (item.Form == DataRuleForm.Regex)
+                                        {
+                                            <span class="badge badge-violet" title="The rule is a regular expression.">expression</span>
+                                        }
+                                    </td>
+                                    <td><span class="badge @(rule.Kind == DomainKind.Deny ? "badge-blocked" : "badge-ok")">@(rule.Kind == DomainKind.Deny ? "Deny" : "Allow")</span></td>
+                                    <td><DataGroupBadges Groups="groups" Ids="rule.GroupIds" EmptyTitle="A rule without a group has no effect." /></td>
+                                    <td class="muted">@rule.Comment</td>
+                                    <td class="nowrap muted" title="@Clock.Format(rule.CreatedAt)">@Clock.Format(rule.CreatedAt, "yyyy-MM-dd")</td>
+                                    <td class="actions">
+                                        <button type="button" class="btn btn-ghost btn-sm btn-icon" title="Edit" aria-label="@($"Edit the rule for {item.Text}")" @onclick="() => OpenEdit(item)"><Icon Name="edit" /></button>
+                                        <button type="button" class="btn btn-ghost btn-sm btn-icon" title="Delete" aria-label="@($"Delete the rule for {item.Text}")" @onclick="() => deleting = item"><Icon Name="trash" /></button>
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+            <div class="card-foot">
+                <span>An exact rule does not match subdomains. Use "with subdomains" for a domain and all names below it.</span>
+                <Pager Page="page" PageSize="PageSize" Total="shown.Count" PageChanged="value => page = value" />
+            </div>
+        }
+    </section>
+</div>
+
+@if (editing is not null)
+{
+    <Modal Title="Edit rule" OnClose="CloseEdit" CloseOnBackdrop="false">
+        <ChildContent>
+            <form id="rule-edit-form" @onsubmit="SaveEditAsync">
+                <div class="field">
+                    <label for="edit-domain">@(editForm == DataRuleForm.Regex ? "Regular expression" : "Domain")</label>
+                    <input id="edit-domain" class="input mono @(editError is null ? "" : "invalid")" autocomplete="off" spellcheck="false" @ref="editInput" @bind="editText" @bind:event="oninput" aria-describedby="edit-domain-hint" />
+                    @if (editError is not null)
+                    {
+                        <span class="field-error" role="alert">@editError</span>
+                    }
+                    <p class="field-hint" id="edit-domain-hint">@FormHelp(editForm)</p>
+                </div>
+                <div class="field-row">
+                    <div class="field">
+                        <span class="label" id="edit-kind-label">Kind</span>
+                        <div class="btn-group" role="group" aria-labelledby="edit-kind-label">
+                            <button type="button" class="btn @(editKind == DomainKind.Deny ? "active" : "")" aria-pressed="@(editKind == DomainKind.Deny ? "true" : "false")" @onclick="() => editKind = DomainKind.Deny"><Icon Name="ban" /> Deny</button>
+                            <button type="button" class="btn @(editKind == DomainKind.Allow ? "active" : "")" aria-pressed="@(editKind == DomainKind.Allow ? "true" : "false")" @onclick="() => editKind = DomainKind.Allow"><Icon Name="check" /> Allow</button>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label for="edit-form">Match</label>
+                        <select id="edit-form" class="select" @bind="editForm">
+                            <option value="@DataRuleForm.Exact">Exactly this domain</option>
+                            <option value="@DataRuleForm.Subdomains">The domain and all its subdomains</option>
+                            <option value="@DataRuleForm.Regex">Regular expression</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="field">
+                    <label for="edit-comment">Comment <span class="optional">optional</span></label>
+                    <input id="edit-comment" class="input" maxlength="200" autocomplete="off" @bind="editComment" />
+                </div>
+                <div class="field">
+                    <span class="label">Groups</span>
+                    <DataGroupPicker Groups="groups" @bind-Selected="editGroups" Label="Groups of the rule" />
+                    @if (editGroups.Count == 0)
+                    {
+                        <span class="field-error">Select a group. A rule without a group has no effect.</span>
+                    }
+                </div>
+                <Toggle @bind-Value="editEnabled">The rule is on</Toggle>
+            </form>
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="CloseEdit">Cancel</button>
+            <button type="submit" form="rule-edit-form" class="btn btn-primary" disabled="@busy">Save</button>
+        </Footer>
+    </Modal>
+}
+
+<ConfirmDialog Open="deleting is not null" Title="Delete rule" ConfirmText="Delete" Danger="true" Busy="busy" OnConfirm="DeleteAsync" OnCancel="() => deleting = null"
+               Message="@(deleting is null ? null : $"Delete the {(deleting.Rule.Kind == DomainKind.Deny ? "deny" : "allow")} rule for {DataBlocking.DescribeRule(deleting.Rule)}?")" />
+
+@code {
+    private const int PageSize = 50;
+    private const int MaxShownErrors = 8;
+    private const string RegexExample = @"^ads?[0-9]*\.";
+
+    /// <summary>A rule with the form and the text that the page shows for it.</summary>
+    private sealed record Item(DomainRule Rule, DataRuleForm Form, string Text);
+
+    private static readonly string[] Tokens = [DnsSyncTokens.ForKeyValue("ui.groups"), DnsSyncTokens.ForKeyValue("ui.domains")];
+
+    private List<Item>? rules;
+    private IReadOnlyList<DnsGroup> groups = [];
+    private string? loadError;
+    private bool busy, focusAddPending, focusEditPending;
+    private int page, version;
+
+    private DomainKind? kindFilter;
+    private DataRuleForm? formFilter;
+    private string search = "";
+
+    private string addText = "", addComment = "";
+    private DomainKind addKind = DomainKind.Deny;
+    private DataRuleForm addForm = DataRuleForm.Exact;
+    private List<string> addGroups = [DnsGroup.DefaultId];
+    private List<string> addErrors = [];
+    private ElementReference addInput, editInput;
+
+    private Item? editing, deleting;
+    private string editText = "", editComment = "";
+    private DomainKind editKind;
+    private DataRuleForm editForm;
+    private List<string> editGroups = [];
+    private bool editEnabled;
+    private string? editError;
+
+    private (string? Domain, string? Kind) appliedQuery;
+
+    /// <summary>A domain for the form "Add rules", from a link on another page.</summary>
+    [SupplyParameterFromQuery(Name = "domain")]
+    public string? QueryDomain { get; set; }
+
+    /// <summary>"allow" or "deny": the kind for the form "Add rules".</summary>
+    [SupplyParameterFromQuery(Name = "kind")]
+    public string? QueryKind { get; set; }
+
+    protected override async Task OnInitializedAsync()
+    {
+        Watcher.Changed += OnStoreChanged;
+        Clock.Changed += OnClockChanged;
+        await LoadAsync();
+    }
+
+    protected override void OnParametersSet()
+    {
+        if (appliedQuery == (QueryDomain, QueryKind)) return;
+        appliedQuery = (QueryDomain, QueryKind);
+        if (string.Equals(QueryKind, "allow", StringComparison.OrdinalIgnoreCase)) addKind = DomainKind.Allow;
+        else if (string.Equals(QueryKind, "deny", StringComparison.OrdinalIgnoreCase)) addKind = DomainKind.Deny;
+        if (string.IsNullOrWhiteSpace(QueryDomain)) return;
+        addText = QueryDomain.Trim();
+        addForm = DataRuleForm.Exact;
+        addErrors = [];
+        focusAddPending = true;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!focusAddPending && !focusEditPending) return;
+        ElementReference target = focusEditPending ? editInput : addInput;
+        focusAddPending = focusEditPending = false;
+        try
+        {
+            await target.FocusAsync();
+        }
+        catch (Exception e) when (e is JSException or JSDisconnectedException or InvalidOperationException or OperationCanceledException)
+        {
+            // The forms work without the focus.
+        }
+    }
+
+    private async Task LoadAsync()
+    {
+        try
+        {
+            groups = await Data.GetGroupsAsync();
+            rules = [.. (await Data.Domains.GetAllAsync()).Select(ToItem).OrderBy(i => i.Text, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.Rule.Kind)];
+            loadError = null;
+        }
+        catch (Exception e)
+        {
+            loadError = e.Message;
+        }
+    }
+
+    private static Item ToItem(DomainRule rule) => new(rule, DataBlocking.FormOf(rule, out string text), text);
+
+    private void OnStoreChanged(string token)
+    {
+        if (Array.IndexOf(Tokens, token) < 0) return;
+        _ = InvokeAsync(async () =>
+        {
+            await LoadAsync();
+            StateHasChanged();
+        });
+    }
+
+    private void OnClockChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private static string FormHelp(DataRuleForm form) => form switch
+    {
+        DataRuleForm.Exact => "The rule matches this name only, not its subdomains: \"example.com\" does not match \"www.example.com\".",
+        DataRuleForm.Subdomains => "The rule matches the name and every name below it: \"example.com\" also matches \"www.example.com\".",
+        _ => "A .NET regular expression that is tested on the full name in lower case, without a dot at the end. Upper and lower case are the same.",
+    };
+
+    // ----- Filter -----
+
+    private List<Item> Filtered()
+    {
+        string text = search.Trim();
+        List<Item> result = [.. rules!.Where(i => (kindFilter is null || i.Rule.Kind == kindFilter) && (formFilter is null || i.Form == formFilter)
+            && (text.Length == 0 || i.Text.Contains(text, StringComparison.OrdinalIgnoreCase) || i.Rule.Comment.Contains(text, StringComparison.OrdinalIgnoreCase)))];
+        // A delete or a filter can leave the page number behind the last page.
+        if (page > 0 && page * PageSize >= result.Count) page = Math.Max(0, (result.Count - 1) / PageSize);
+        return result;
+    }
+
+    private void SetKindFilter(DomainKind? kind)
+    {
+        kindFilter = kind;
+        page = 0;
+    }
+
+    private void SetFormFilter(ChangeEventArgs e)
+    {
+        formFilter = Enum.TryParse(e.Value?.ToString(), out DataRuleForm form) ? form : null;
+        page = 0;
+    }
+
+    private void FirstPage() => page = 0;
+
+    private void ClearFilter()
+    {
+        kindFilter = null;
+        formFilter = null;
+        search = "";
+        page = 0;
+    }
+
+    private void FocusAdd() => focusAddPending = true;
+
+    // ----- Add -----
+
+    private static (string Domain, DomainMatch Match)? Parse(string text, DataRuleForm form, out string? error)
+    {
+        // Many lists write a domain with its subdomains as "*.example.com".
+        if (form == DataRuleForm.Subdomains && text.StartsWith("*.", StringComparison.Ordinal)) text = text[2..];
+        return DataBlocking.ToStored(text, form, out error);
+    }
+
+    private async Task AddAsync()
+    {
+        if (busy || rules is null) return;
+        addErrors = [];
+        string[] lines = addText.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (lines.Length == 0)
+        {
+            addErrors.Add(addForm == DataRuleForm.Regex ? "Enter a regular expression." : "Enter a domain.");
+            return;
+        }
+        var parsed = new List<(string Domain, DomainMatch Match)>();
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (Parse(lines[i], addForm, out string? error) is { } stored) parsed.Add(stored);
+            else addErrors.Add(lines.Length == 1 ? error! : $"Line {i + 1} ({Shorten(lines[i])}): {error}");
+        }
+        if (addErrors.Count > 0 || addGroups.Count == 0) return;
+
+        busy = true;
+        int added = 0;
+        try
+        {
+            var existing = rules.Select(i => (i.Rule.Kind, i.Rule.Match, i.Rule.Domain)).ToHashSet();
+            foreach ((string domain, DomainMatch match) in parsed)
+            {
+                if (!existing.Add((addKind, match, domain))) continue;
+                await Data.Domains.SaveAsync(new DomainRule { Domain = domain, Kind = addKind, Match = match, Comment = addComment.Trim(), GroupIds = [.. addGroups] });
+                added++;
+            }
+            if (added > 0) await Data.RebuildRuntimeAsync();
+            int skipped = parsed.Count - added;
+            string kind = addKind == DomainKind.Deny ? "deny" : "allow";
+            if (added == 0) Toasts.Show(parsed.Count == 1 ? "This rule is in the list already." : "All these rules are in the list already.");
+            else Toasts.Show($"{added:N0} {kind} {(added == 1 ? "rule" : "rules")} added.{(skipped > 0 ? $" {skipped:N0} already in the list." : "")}");
+            addText = addComment = "";
+        }
+        catch (Exception e)
+        {
+            // The rules that were stored before the error take effect too.
+            Toasts.Error($"Not all rules were added ({added:N0} of {parsed.Count:N0}): {e.Message}");
+            if (added > 0) await RebuildAfterErrorAsync();
+        }
+        finally
+        {
+            busy = false;
+        }
+        await LoadAsync();
+    }
+
+    private async Task RebuildAfterErrorAsync()
+    {
+        try
+        {
+            await Data.RebuildRuntimeAsync();
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The DNS server did not get the new rules: " + e.Message);
+        }
+    }
+
+    private static string Shorten(string text) => text.Length <= 40 ? text : text[..40] + "…";
+
+    // ----- Edit, switch, delete -----
+
+    private void OpenEdit(Item item)
+    {
+        editing = item;
+        editText = item.Text;
+        editKind = item.Rule.Kind;
+        editForm = item.Form;
+        editComment = item.Rule.Comment;
+        editGroups = [.. groups.Select(g => g.Id).Where(item.Rule.GroupIds.Contains)];
+        editEnabled = item.Rule.Enabled;
+        editError = null;
+        focusEditPending = true;
+    }
+
+    private void CloseEdit() => editing = null;
+
+    private async Task SaveEditAsync()
+    {
+        if (editing is null || busy || rules is null) return;
+        if (Parse(editText, editForm, out editError) is not { } stored || editGroups.Count == 0) return;
+        if (rules.Any(i => i.Rule.Id != editing.Rule.Id && i.Rule.Kind == editKind && i.Rule.Match == stored.Match && i.Rule.Domain == stored.Domain))
+        {
+            editError = "A rule of this kind for this domain exists already.";
+            return;
+        }
+
+        busy = true;
+        try
+        {
+            DomainRule rule = await Data.Domains.GetAsync(editing.Rule.Id) ?? editing.Rule;
+            rule.Domain = stored.Domain;
+            rule.Match = stored.Match;
+            rule.Kind = editKind;
+            rule.Comment = editComment.Trim();
+            rule.GroupIds = [.. editGroups];
+            rule.Enabled = editEnabled;
+            await Data.Domains.SaveAsync(rule);
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show("The rule was saved.");
+            editing = null;
+            await LoadAsync();
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The rule was not saved: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private async Task SetEnabledAsync(DomainRule shown, bool enabled)
+    {
+        if (busy) return;
+        busy = true;
+        try
+        {
+            DomainRule rule = await Data.Domains.GetAsync(shown.Id) ?? shown;
+            rule.Enabled = enabled;
+            await Data.Domains.SaveAsync(rule);
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show(enabled ? "The rule is on." : "The rule is off.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The rule did not change: " + e.Message);
+            version++;
+        }
+        finally
+        {
+            busy = false;
+        }
+        await LoadAsync();
+    }
+
+    private async Task DeleteAsync()
+    {
+        if (deleting is null || busy) return;
+        busy = true;
+        try
+        {
+            await Data.Domains.DeleteAsync(deleting.Rule.Id);
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show("The rule was deleted.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The rule was not deleted: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+            deleting = null;
+        }
+        await LoadAsync();
+    }
+
+    public void Dispose()
+    {
+        Watcher.Changed -= OnStoreChanged;
+        Clock.Changed -= OnClockChanged;
+    }
+}

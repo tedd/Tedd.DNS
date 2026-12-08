@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Tedd.DNS.Client</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+    <PackageId>Tedd.DNS.Client</PackageId>
+    <Description>High-volume asynchronous DNS client: UDP, TCP, and DNS over TLS transports, multi-server failover, response cache, and DNSSEC validation.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.DNS.Core\Tedd.DNS.Core.csproj" />
+  </ItemGroup>
+</Project>

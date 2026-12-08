@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Tedd.DNS.Modular.Host</RootNamespace>
+    <AssemblyName>Tedd.DNS.ModularServer.Host</AssemblyName>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <Description>The Tedd.DNS modular server as a console program. It needs a storage module name and its configuration string; everything else comes from the store.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.DNS.ModularServer\Tedd.DNS.ModularServer.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Modules.FileSystem\Tedd.DNS.Modules.FileSystem.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Modules.Sqlite\Tedd.DNS.Modules.Sqlite.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Modules.SqlServer\Tedd.DNS.Modules.SqlServer.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Modules.MySql\Tedd.DNS.Modules.MySql.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Modules.PostgreSql\Tedd.DNS.Modules.PostgreSql.csproj" />
+  </ItemGroup>
+</Project>

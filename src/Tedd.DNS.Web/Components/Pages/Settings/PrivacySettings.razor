@@ -1,0 +1,134 @@
+@page "/settings/privacy"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@inherits SettingsPageBase
+
+@inject DnsServerHost Host
+@inject QueryLogIndex Log
+@inject SettingsSystemInfo SystemInfo
+
+<SettingsPage Title="Privacy and log" Icon="eye" Lead="What the server writes about each DNS request, how long it keeps that data, and who can see it.">
+    <SettingsScriptNotice Script="log" Effect="No request is written to the query log until the script is on again, even with the log turned on here." />
+
+    <SettingsCard Title="Query log" Icon="list" Sub="The record of each request that the dashboard and the query log page show."
+                  Dirty="logDraft.IsDirty" Busy="Busy" ChangedElsewhere="logDraft.ChangedElsewhere" OnSave="SaveLogAsync" OnDiscard="() => Discard(logDraft)">
+        <SettingsRow Name="Write the query log" Key="@DnsConfigKeys.LogEnabled">
+            <HelpContent>
+                Off: no DNS server on this store writes a record, for any script. The dashboard and the query log page then show only the data from before. The data that is stored stays until its retention time ends.
+            </HelpContent>
+            <ChildContent>
+                <Toggle Value="enabled.IsOn" ValueChanged="value => enabled.IsOn = value" Label="Write the query log">@(enabled.IsOn ? "On" : "Off")</Toggle>
+            </ChildContent>
+        </SettingsRow>
+        <SettingsRow Name="Keep the log for" For="log-days" Key="@DnsConfigKeys.LogRetentionDays" Error="@retentionDays.Error"
+                     Help="A DNS server deletes the log data that is older than this, one time each hour. 0 keeps the data for ever; the store then grows without a limit.">
+            <div class="settings-inline">
+                <input id="log-days" class="input @(retentionDays.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="retentionDays.Value" @bind:event="oninput" />
+                <span class="settings-unit">days (0 = for ever)</span>
+            </div>
+            <div class="chips" aria-label="Common times">
+                @foreach ((string label, string days) in Retentions)
+                {
+                    <button type="button" class="chip @(retentionDays.Value.Trim() == days ? "on" : "")" @onclick="() => retentionDays.Value = days">@label</button>
+                }
+            </div>
+            @if (!Host.IsEnabled)
+            {
+                <p class="field-hint">This process runs no DNS server. The separate DNS server processes delete the old data.</p>
+            }
+        </SettingsRow>
+        <SettingsRow Name="Stored part of each response" For="log-response" Key="@DnsConfigKeys.LogResponseBytes" Error="@responseBytes.Error"
+                     Help="A response up to this size is stored in full, with all its records. Of a longer response, only the 12 bytes of the header are stored. 0 stores the header only for every response, which makes the log smaller.">
+            <div class="settings-inline">
+                <input id="log-response" class="input @(responseBytes.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="responseBytes.Value" @bind:event="oninput" />
+                <span class="settings-unit">bytes (0 to 65535)</span>
+            </div>
+        </SettingsRow>
+        <div class="settings-note">
+            <p><strong>What a record holds.</strong> The time, the address of the client, the transport (UDP, TCP, TLS, HTTPS), the name and the type of the question, the result (forwarded, cached, local, blocked and so on), the time to answer, and the response as set above.</p>
+            <p class="muted">The address of the client is always part of a record; there is no option that hides it. To store nothing about the clients, turn the log off.</p>
+        </div>
+        <SettingsAdvanced Title="Write buffer" Open="@(flushSeconds.Error is not null || bufferBytes.Error is not null)">
+            <SettingsRow Name="Store the records every" For="log-flush" Key="@DnsConfigKeys.LogFlushSeconds" Error="@flushSeconds.Error"
+                         Help="A DNS server holds new records in memory and stores them at this interval, and earlier when a buffer is full. A longer time means fewer writes, and a later view of new requests on other servers.">
+                <div class="settings-inline">
+                    <input id="log-flush" class="input @(flushSeconds.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="flushSeconds.Value" @bind:event="oninput" />
+                    <span class="settings-unit">seconds (1 to 3600)</span>
+                </div>
+            </SettingsRow>
+            <SettingsRow Name="Buffer size" For="log-buffer" Key="@DnsConfigKeys.LogBufferBytes" Error="@bufferBytes.Error"
+                         Help="The size of one memory buffer for log records. A server has one buffer for each processor core, up to 16. A full buffer is stored at once.">
+                <div class="settings-inline">
+                    <input id="log-buffer" class="input @(bufferBytes.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="bufferBytes.Value" @bind:event="oninput" />
+                    <span class="settings-unit">bytes (@MinBufferBytes to @MaxBufferBytes)</span>
+                </div>
+            </SettingsRow>
+        </SettingsAdvanced>
+        @if (Host.Server?.GetStatistics() is { } statistics)
+        {
+            <div class="settings-note">
+                <span class="muted">Since the start of this DNS server: @statistics.LogRecordsWritten.ToString("N0", CultureInfo.InvariantCulture) records stored</span>
+                @if (statistics.LogRecordsDropped > 0)
+                {
+                    <span class="badge badge-blocked" title="The store was too slow or refused the data.">@statistics.LogRecordsDropped.ToString("N0", CultureInfo.InvariantCulture) lost</span>
+                }
+            </div>
+        }
+    </SettingsCard>
+
+    <SettingsCard Title="The log in this web interface" Icon="database" Sub="Start-up settings. A change needs a new start of the program.">
+        <div class="settings-note">
+            <p>The web interface reads the stored log and keeps the newest records in memory. The dashboard and the query log page show these records only: at the start the records of the last 24 hours, up to the limit below.</p>
+        </div>
+        <SettingsRow Name="Records in memory" Key="Ui:QueryLogRecords (environment variable Ui__QueryLogRecords)" Help="The largest number of records that the dashboard and the query log page can show (1000 to 5000000). More records need more memory.">
+            <div><strong>@Log.Count.ToString("N0", CultureInfo.InvariantCulture)</strong> of @Log.Capacity.ToString("N0", CultureInfo.InvariantCulture)</div>
+            <div class="settings-meter" role="img" aria-label="Used part of the limit"><span style="width:@((Log.Count * 100.0 / Log.Capacity).ToString("0.#", CultureInfo.InvariantCulture))%"></span></div>
+        </SettingsRow>
+        <SettingsRow Name="Read new records every" Key="Ui:QueryLogSeconds (environment variable Ui__QueryLogSeconds)" Help="How often the web interface reads the new log data from the store (1 to 3600 seconds).">
+            <div>@SystemInfo.Setting("Ui:QueryLogSeconds", "5") seconds</div>
+        </SettingsRow>
+    </SettingsCard>
+
+    <SettingsCard Title="Who can see the log" Icon="groups">
+        <div class="settings-note">
+            <ul>
+                <li>An <strong>administrator</strong> sees the queries of all clients, and can change all settings.</li>
+                <li>A <strong>user</strong> sees the dashboard and the query log, with the queries of all clients.</li>
+                <li>A user with the option <strong>Restrict to own data</strong> sees only the queries from the own addresses: the addresses and networks that an administrator gave to the user, and, if that option is on, the address that the browser of the user connects from. The dashboard counts only these queries too.</li>
+            </ul>
+            <p class="muted">A user who creates the own account by a first sign-in through Google or Microsoft Entra ID is always restricted to own data.</p>
+            <a class="btn" href="settings/users"><Icon Name="user" /> Open the users</a>
+        </div>
+    </SettingsCard>
+</SettingsPage>
+
+@code {
+    // QueryLogWriter.Configure keeps the buffer between these sizes: one record of the largest size, and 64 MiB.
+    private const int MinBufferBytes = DnsQueryLogFormat.MaxOverhead + ushort.MaxValue + 1, MaxBufferBytes = 64 * 1024 * 1024;
+
+    private static readonly (string Label, string Days)[] Retentions = [("1 day", "1"), ("7 days", "7"), ("30 days", "30"), ("90 days", "90"), ("1 year", "365"), ("For ever", "0")];
+
+    private SettingsDraft logDraft = default!;
+    private SettingsField enabled = default!, retentionDays = default!, responseBytes = default!, flushSeconds = default!, bufferBytes = default!;
+
+    protected override void OnInitialized()
+    {
+        base.OnInitialized();
+        logDraft = NewDraft();
+        enabled = logDraft.ServerSwitch(DnsConfigKeys.LogEnabled, true);
+        retentionDays = logDraft.Number(DnsConfigKeys.LogRetentionDays, 30);
+        responseBytes = logDraft.Number(DnsConfigKeys.LogResponseBytes, 512);
+        flushSeconds = logDraft.Number(DnsConfigKeys.LogFlushSeconds, 5);
+        bufferBytes = logDraft.Number(DnsConfigKeys.LogBufferBytes, 262_144);
+    }
+
+    private async Task SaveLogAsync()
+    {
+        logDraft.ClearErrors();
+        retentionDays.RequireNumber(0, 36_500);
+        responseBytes.RequireNumber(0, ushort.MaxValue);
+        flushSeconds.RequireNumber(1, 3600);
+        bufferBytes.RequireNumber(MinBufferBytes, MaxBufferBytes);
+        if (logDraft.HasErrors) return;
+        await SaveAsync(logDraft, enabled.IsOn ? "The query log settings are saved." : "The query log is off.");
+    }
+}

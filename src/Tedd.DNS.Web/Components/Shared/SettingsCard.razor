@@ -1,0 +1,59 @@
+@* A card of a settings page. With OnSave, the card has a footer with the Save and Discard buttons. *@
+<section class="card settings-card">
+    <div class="card-head">
+        @if (Icon is not null)
+        {
+            <Icon Name="@Icon" />
+        }
+        <div class="grow">
+            <h2>@Title</h2>
+            @if (Sub is not null)
+            {
+                <div class="card-sub">@Sub</div>
+            }
+        </div>
+        @Head
+    </div>
+    <div class="card-body flush">@ChildContent</div>
+    @if (OnSave.HasDelegate)
+    {
+        <div class="card-foot">
+            @if (Dirty)
+            {
+                <span class="settings-unsaved" role="status">
+                    <span class="status-dot warn"></span>
+                    @(ChangedElsewhere ? "Another administrator changed a value that you are editing. Save replaces it." : "Changes are not saved yet.")
+                </span>
+            }
+            <button type="button" class="btn btn-ghost" disabled="@(!Dirty || Busy)" @onclick="OnDiscard">Discard</button>
+            <button type="button" class="btn btn-primary" disabled="@(!Dirty || Busy)" @onclick="OnSave">
+                @if (Busy)
+                {
+                    <span class="spinner"></span>
+                }
+                else
+                {
+                    <Icon Name="check" />
+                }
+                @SaveText
+            </button>
+        </div>
+    }
+</section>
+
+@code {
+    [Parameter, EditorRequired] public string Title { get; set; } = "";
+    [Parameter] public string? Sub { get; set; }
+    [Parameter] public string? Icon { get; set; }
+    /// <summary>Content at the right side of the card head, for example a state badge.</summary>
+    [Parameter] public RenderFragment? Head { get; set; }
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+    /// <summary>True if the card has edits that are not stored.</summary>
+    [Parameter] public bool Dirty { get; set; }
+    [Parameter] public bool Busy { get; set; }
+    /// <summary>True if a stored value changed while the user edited it.</summary>
+    [Parameter] public bool ChangedElsewhere { get; set; }
+    [Parameter] public string SaveText { get; set; } = "Save";
+    [Parameter] public EventCallback OnSave { get; set; }
+    [Parameter] public EventCallback OnDiscard { get; set; }
+}

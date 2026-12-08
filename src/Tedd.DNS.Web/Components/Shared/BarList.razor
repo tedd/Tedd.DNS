@@ -1,0 +1,40 @@
+@using Tedd.DNS.Web.Services
+
+@if (Items.Count == 0)
+{
+    <div class="empty-state" style="padding:2rem 1rem"><p>@EmptyText</p></div>
+}
+else
+{
+    <div class="barlist @Tone">
+        @foreach (NameCount item in Items)
+        {
+            <div class="barlist-row">
+                <div class="barlist-fill" style="width:@Percent(item.Count)%"></div>
+                @if (Href is not null)
+                {
+                    <a class="barlist-name" href="@Href(item.Name)" title="@item.Name">@item.Name</a>
+                }
+                else
+                {
+                    <span class="barlist-name" title="@item.Name">@item.Name</span>
+                }
+                <span class="barlist-value">@item.Count.ToString("N0")</span>
+            </div>
+        }
+    </div>
+}
+
+@code {
+    [Parameter, EditorRequired] public IReadOnlyList<NameCount> Items { get; set; } = [];
+    [Parameter] public string Tone { get; set; } = "tone-accent";
+    [Parameter] public string EmptyText { get; set; } = "No data in this time range.";
+    /// <summary>Makes each name a link.</summary>
+    [Parameter] public Func<string, string>? Href { get; set; }
+
+    private string Percent(long count)
+    {
+        long max = Items.Count == 0 ? 0 : Items.Max(i => i.Count);
+        return (max == 0 ? 0 : count * 100.0 / max).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+    }
+}

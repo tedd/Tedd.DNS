@@ -1,0 +1,281 @@
+using System.Collections.Concurrent;
+using System.Reflection;
+
+namespace Tedd.DNS.Modular;
+
+/// <summary>A C# script as the storage module holds it.</summary>
+/// <param name="Name">The unique name. See <see cref="DnsStoreNames"/> for the permitted characters.</param>
+/// <param name="Code">The C# source text.</param>
+/// <param name="Enabled">False: the server does not load the script.</param>
+/// <param name="Order">The position in the request chain. Lower numbers run first. Scripts with equal numbers run in name order.</param>
+/// <param name="ReadOnly">True for a built-in script: user interfaces show it, but refuse a change to its code.</param>
+/// <param name="Modified">The time of the last change in Unix milliseconds. The module sets it on save.</param>
+public sealed record DnsScriptSource(string Name, string Code, bool Enabled = true, int Order = 100, bool ReadOnly = false, long Modified = 0);
+
+/// <summary>One row of a key-value store: "id, store, key, value" without the store.</summary>
+public readonly record struct KeyValueEntry(long Id, string Key, string Value);
+
+/// <summary>One row of a value list: "id, store, value" without the store.</summary>
+/// <param name="Id">The row identifier. A module without stable row identifiers (filesystem) gives the position; it is valid until the next change.</param>
+public readonly record struct ListEntry(long Id, string Value);
+
+/// <summary>A synchronization token: a named version number that changes when the named data changes.</summary>
+public readonly record struct SyncToken(string Name, long Version);
+
+/// <summary>A block of query log records in the format of <see cref="DnsQueryLogFormat"/>.</summary>
+/// <param name="Key">An identifier that is unique in the store. Readers use it to discard a batch they have already read.</param>
+/// <param name="WrittenAt">The flush time in Unix milliseconds.</param>
+public sealed record QueryLogBatch(string Key, long WrittenAt, int RecordCount, ReadOnlyMemory<byte> Data);
+
+/// <summary>The names of the synchronization tokens that the storage modules maintain.</summary>
+public static class DnsSyncTokens
+{
+    /// <summary>Changes when a configuration value changes.</summary>
+    public const string Config = "config";
+    /// <summary>Changes when a script is saved or deleted.</summary>
+    public const string Scripts = "scripts";
+    /// <summary>The prefix of the token of a key-value store: <c>kv:&lt;store&gt;</c>.</summary>
+    public const string KeyValuePrefix = "kv:";
+    /// <summary>The prefix of the token of a value list: <c>list:&lt;store&gt;</c>.</summary>
+    public const string ListPrefix = "list:";
+
+    public static string ForKeyValue(string store) => KeyValuePrefix + store;
+    public static string ForList(string store) => ListPrefix + store;
+}
+
+/// <summary>
+/// All persistent input and output of the modular server: configuration, scripts, key-value stores, value lists,
+/// synchronization tokens, and the query log. A server needs one module and one configuration string (a directory or a
+/// connection string), nothing else.
+/// </summary>
+/// <remarks>
+/// <para>Implementations must be safe for concurrent calls and for several servers on the same store (a cluster).</para>
+/// <para>Each method that changes data also changes the related synchronization token (<see cref="DnsSyncTokens"/>), so that
+/// the other servers of the cluster find the change at their next poll.</para>
+/// </remarks>
+public interface IDnsIoModule : IAsyncDisposable
+{
+    /// <summary>The module name, for example "sqlite".</summary>
+    string Name { get; }
+
+    /// <summary>Opens the store and creates missing tables or directories.</summary>
+    /// <param name="configuration">The directory (filesystem module) or the connection string (database modules).</param>
+    ValueTask InitializeAsync(string configuration, CancellationToken cancellationToken = default);
+
+    // ----- Configuration -----
+
+    /// <summary>Reads all configuration values.</summary>
+    ValueTask<IReadOnlyDictionary<string, string>> GetConfigAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Sets a configuration value. Null removes the key.</summary>
+    ValueTask SetConfigAsync(string key, string? value, CancellationToken cancellationToken = default);
+
+    // ----- Scripts -----
+
+    ValueTask<IReadOnlyList<DnsScriptSource>> GetScriptsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Adds or replaces the script with the same name.</summary>
+    ValueTask SaveScriptAsync(DnsScriptSource script, CancellationToken cancellationToken = default);
+
+    /// <returns>False if no script has that name.</returns>
+    ValueTask<bool> DeleteScriptAsync(string name, CancellationToken cancellationToken = default);
+
+    // ----- Key-value stores -----
+
+    ValueTask<IReadOnlyList<string>> GetKeyValueStoresAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<IReadOnlyList<KeyValueEntry>> GetKeyValuesAsync(string store, CancellationToken cancellationToken = default);
+
+    ValueTask<string?> GetValueAsync(string store, string key, CancellationToken cancellationToken = default);
+
+    /// <summary>Adds the key or replaces its value.</summary>
+    ValueTask SetValueAsync(string store, string key, string value, CancellationToken cancellationToken = default);
+
+    /// <summary>Adds or replaces many keys in one operation.</summary>
+    /// <param name="replaceStore">True: keys that are not in <paramref name="values"/> are removed.</param>
+    ValueTask SetValuesAsync(string store, IEnumerable<KeyValuePair<string, string>> values, bool replaceStore = false, CancellationToken cancellationToken = default);
+
+    /// <returns>False if the key does not exist.</returns>
+    ValueTask<bool> DeleteValueAsync(string store, string key, CancellationToken cancellationToken = default);
+
+    /// <summary>Removes all keys of the store.</summary>
+    ValueTask DeleteKeyValueStoreAsync(string store, CancellationToken cancellationToken = default);
+
+    // ----- Value lists -----
+
+    ValueTask<IReadOnlyList<string>> GetListStoresAsync(CancellationToken cancellationToken = default);
+
+    ValueTask<IReadOnlyList<ListEntry>> GetListAsync(string store, CancellationToken cancellationToken = default);
+
+    ValueTask<long> GetListCountAsync(string store, CancellationToken cancellationToken = default);
+
+    /// <summary>Appends values. A list can hold the same value more than once.</summary>
+    ValueTask AddListValuesAsync(string store, IEnumerable<string> values, CancellationToken cancellationToken = default);
+
+    /// <summary>Removes all rows that are equal (ordinal) to one of the values.</summary>
+    /// <returns>The number of removed rows.</returns>
+    ValueTask<int> RemoveListValuesAsync(string store, IEnumerable<string> values, CancellationToken cancellationToken = default);
+
+    /// <summary>Replaces the full content of the list in one operation.</summary>
+    ValueTask ReplaceListAsync(string store, IEnumerable<string> values, CancellationToken cancellationToken = default);
+
+    /// <summary>Removes all values of the list.</summary>
+    ValueTask DeleteListAsync(string store, CancellationToken cancellationToken = default);
+
+    // ----- Synchronization tokens -----
+
+    ValueTask<IReadOnlyList<SyncToken>> GetSyncTokensAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Changes the version of a token, and creates the token if it does not exist. Scripts use this for custom tokens.</summary>
+    /// <returns>The new version.</returns>
+    ValueTask<long> TouchSyncTokenAsync(string name, CancellationToken cancellationToken = default);
+
+    // ----- Query log -----
+
+    /// <summary>Stores one block of query log records.</summary>
+    /// <param name="writtenAt">The flush time in Unix milliseconds.</param>
+    ValueTask AppendQueryLogAsync(long writtenAt, int recordCount, ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads the blocks with a flush time later than <paramref name="writtenAfter"/> (Unix milliseconds), oldest first.</summary>
+    IAsyncEnumerable<QueryLogBatch> ReadQueryLogAsync(long writtenAfter, CancellationToken cancellationToken = default);
+
+    /// <summary>Deletes the blocks with a flush time earlier than <paramref name="writtenBefore"/> (Unix milliseconds).</summary>
+    /// <returns>The number of deleted blocks.</returns>
+    ValueTask<long> PurgeQueryLogAsync(long writtenBefore, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Validation of store, script, token, and configuration key names. One rule set makes a name valid in every module.</summary>
+public static class DnsStoreNames
+{
+    /// <summary>The maximum length of a store, script, or token name.</summary>
+    public const int MaxNameLength = 128;
+    /// <summary>The maximum length of a key in a key-value store and of a configuration key.</summary>
+    public const int MaxKeyLength = 400;
+
+    /// <summary>True for 1 to 128 characters from <c>A-Z a-z 0-9 . _ -</c> that do not start with a period.</summary>
+    public static bool IsValid(ReadOnlySpan<char> name)
+    {
+        if (name.Length is 0 or > MaxNameLength || name[0] == '.') return false;
+        foreach (char c in name)
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-')) return false;
+        return true;
+    }
+
+    /// <summary>Throws <see cref="ArgumentException"/> for a name that <see cref="IsValid"/> rejects.</summary>
+    public static string Validate(string name, string kind = "store")
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        if (!IsValid(name))
+            throw new ArgumentException($"'{name}' is not a valid {kind} name. Use 1 to {MaxNameLength} characters from A-Z, a-z, 0-9, '.', '_', '-'; the first character must not be '.'.");
+        return name;
+    }
+
+    /// <summary>Throws for a key that is empty, too long, or has a control character.</summary>
+    public static string ValidateKey(string key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        if (key.Length is 0 or > MaxKeyLength) throw new ArgumentException($"A key must have 1 to {MaxKeyLength} characters.");
+        foreach (char c in key)
+            if (char.IsControl(c)) throw new ArgumentException("A key must not contain control characters.");
+        return key;
+    }
+
+    /// <summary>Throws for a list value that has a line break. Line breaks separate the values in the filesystem module.</summary>
+    public static string ValidateListValue(string value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        if (value.AsSpan().IndexOfAny('\r', '\n') >= 0) throw new ArgumentException("A list value must not contain a line break.");
+        return value;
+    }
+}
+
+/// <summary>Gives a storage module its names for <see cref="DnsIoModules"/>.</summary>
+[AttributeUsage(AttributeTargets.Class)]
+public sealed class DnsIoModuleAttribute(params string[] names) : Attribute
+{
+    public string[] Names { get; } = names;
+}
+
+/// <summary>The registry of storage modules by name.</summary>
+public static class DnsIoModules
+{
+    private static readonly ConcurrentDictionary<string, Func<IDnsIoModule>> Factories = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The registered names.</summary>
+    public static IReadOnlyCollection<string> Names => (IReadOnlyCollection<string>)Factories.Keys;
+
+    public static void Register(string name, Func<IDnsIoModule> factory) => Factories[name] = factory;
+
+    /// <summary>Registers each public class of the assembly that implements <see cref="IDnsIoModule"/> and has a <see cref="DnsIoModuleAttribute"/>.</summary>
+    /// <returns>The number of registered modules.</returns>
+    public static int RegisterAssembly(Assembly assembly)
+    {
+        int count = 0;
+        foreach (Type type in assembly.GetExportedTypes())
+        {
+            if (type.IsAbstract || !typeof(IDnsIoModule).IsAssignableFrom(type) || type.GetConstructor(Type.EmptyTypes) is null) continue;
+            DnsIoModuleAttribute? attribute = type.GetCustomAttribute<DnsIoModuleAttribute>();
+            if (attribute is null) continue;
+            foreach (string name in attribute.Names) Register(name, () => (IDnsIoModule)Activator.CreateInstance(type)!);
+            count++;
+        }
+        return count;
+    }
+
+    /// <summary>
+    /// Loads and registers each module assembly (<c>Tedd.DNS.Modules.*.dll</c>) of a directory, so that the aliases of the
+    /// modules are known. A host calls this one time with its own directory.
+    /// </summary>
+    /// <returns>The number of registered modules.</returns>
+    public static int RegisterFromDirectory(string directory)
+    {
+        int count = 0;
+        foreach (string file in Directory.EnumerateFiles(directory, "Tedd.DNS.Modules.*.dll"))
+        {
+            try
+            {
+                count += RegisterAssembly(Assembly.Load(new AssemblyName(Path.GetFileNameWithoutExtension(file))));
+            }
+            catch (Exception e) when (e is FileNotFoundException or FileLoadException or BadImageFormatException)
+            {
+                // Not a loadable module assembly (for example a shared base library without module classes): skip it.
+            }
+        }
+        return count;
+    }
+
+    /// <summary>
+    /// Creates a module by name. For a name that is not registered, the assembly <c>Tedd.DNS.Modules.&lt;name&gt;</c> is loaded
+    /// and registered first, so that a deployment can add a module as a file.
+    /// </summary>
+    public static IDnsIoModule Create(string name)
+    {
+        if (Factories.TryGetValue(name, out Func<IDnsIoModule>? factory)) return factory();
+        try
+        {
+            RegisterAssembly(Assembly.Load(new AssemblyName("Tedd.DNS.Modules." + name)));
+        }
+        catch (Exception e) when (e is FileNotFoundException or FileLoadException or BadImageFormatException)
+        {
+            // Reported below with the list of known names.
+        }
+        if (Factories.TryGetValue(name, out factory)) return factory();
+        throw new ArgumentException($"The storage module '{name}' is not known. Known modules: {string.Join(", ", Factories.Keys.Order())}.");
+    }
+
+    /// <summary>Creates a module and opens its store.</summary>
+    public static async ValueTask<IDnsIoModule> OpenAsync(string name, string configuration, CancellationToken cancellationToken = default)
+    {
+        IDnsIoModule module = Create(name);
+        try
+        {
+            await module.InitializeAsync(configuration, cancellationToken).ConfigureAwait(false);
+            return module;
+        }
+        catch
+        {
+            await module.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+}

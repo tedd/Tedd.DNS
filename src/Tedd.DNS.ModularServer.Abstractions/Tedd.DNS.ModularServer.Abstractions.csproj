@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Tedd.DNS.Modular</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Description>Contracts of the Tedd.DNS modular server: the storage (IO) module interface, the C# script plugin interface, and the compact query log format.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.DNS.Core\Tedd.DNS.Core.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Client\Tedd.DNS.Client.csproj" />
+  </ItemGroup>
+</Project>

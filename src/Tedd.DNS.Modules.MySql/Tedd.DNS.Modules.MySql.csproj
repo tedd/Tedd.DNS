@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Description>MySQL and MariaDB storage module of the Tedd.DNS modular server.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="MySqlConnector" Version="3.0.0" />
+    <ProjectReference Include="..\Tedd.DNS.Modules.Sql\Tedd.DNS.Modules.Sql.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tedd.DNS.Modules.Tests" />
+  </ItemGroup>
+</Project>

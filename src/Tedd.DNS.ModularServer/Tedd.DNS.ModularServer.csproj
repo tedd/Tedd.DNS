@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Tedd.DNS.Modular</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Description>The Tedd.DNS modular server engine: C# script plugins compiled at run time, cached key-value stores and lists, cluster synchronization tokens, script timers, and a buffered compact query log. All storage goes through one IO module.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.9.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.DNS.ModularServer.Abstractions\Tedd.DNS.ModularServer.Abstractions.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Core\Tedd.DNS.Core.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Client\Tedd.DNS.Client.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Client.Doh\Tedd.DNS.Client.Doh.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Server\Tedd.DNS.Server.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Server.Doh\Tedd.DNS.Server.Doh.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Scripts\*.cs" />
+    <Compile Remove="Scripts\*.cs" />
+    <None Include="Scripts\*.cs" />
+  </ItemGroup>
+</Project>

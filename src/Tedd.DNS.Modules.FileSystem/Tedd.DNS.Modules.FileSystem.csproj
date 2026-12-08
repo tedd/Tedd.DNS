@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Description>Storage module of the Tedd.DNS modular server that keeps all data in hand-editable files of one directory.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.DNS.ModularServer.Abstractions\Tedd.DNS.ModularServer.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

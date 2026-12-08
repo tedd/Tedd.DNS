@@ -1,0 +1,164 @@
+﻿@page "/Account/Manage/TwoFactorAuthentication"
+
+@using Microsoft.AspNetCore.Http.Features
+@using Microsoft.AspNetCore.Identity
+@using Tedd.DNS.Web.Data
+
+@inject UserManager<ApplicationUser> UserManager
+@inject SignInManager<ApplicationUser> SignInManager
+@inject IdentityRedirectManager RedirectManager
+
+<PageTitle>Two-factor authentication · Tedd.DNS</PageTitle>
+
+<h2>Two-factor authentication</h2>
+<StatusMessage />
+<p>
+    With two-factor authentication, a sign-in with your password asks for a second proof too: a 6-digit code from an authenticator app on your phone.
+    A person who learns your password can not sign in without your phone.
+</p>
+@if (canTrack)
+{
+    <dl class="facts">
+        <dt>Status</dt>
+        <dd><span class="badge @(is2faEnabled ? "badge-ok" : "badge-muted")">@(is2faEnabled ? "On" : "Off")</span></dd>
+        @if (is2faEnabled)
+        {
+            <dt>Recovery codes</dt>
+            <dd>@recoveryCodesLeft not used</dd>
+            <dt>This browser</dt>
+            <dd>@(isMachineRemembered ? "Remembered: a sign-in from this browser does not ask for a code." : "A sign-in from this browser asks for a code.")</dd>
+        }
+    </dl>
+
+    if (is2faEnabled)
+    {
+        if (recoveryCodesLeft == 0)
+        {
+            <div class="alert alert-danger" role="alert">
+                <Icon Name="alert" />
+                <span>
+                    <strong>You have no recovery code left.</strong>
+                    If you lose your phone, you can not sign in. <a href="Account/Manage/GenerateRecoveryCodes">Make new recovery codes</a> now.
+                </span>
+            </div>
+        }
+        else if (recoveryCodesLeft == 1)
+        {
+            <div class="alert alert-danger" role="alert">
+                <Icon Name="alert" />
+                <span>
+                    <strong>You have 1 recovery code left.</strong>
+                    <a href="Account/Manage/GenerateRecoveryCodes">Make new recovery codes</a> before you need them.
+                </span>
+            </div>
+        }
+        else if (recoveryCodesLeft <= 3)
+        {
+            <div class="alert alert-warn" role="status">
+                <Icon Name="alert" />
+                <span>
+                    <strong>You have @recoveryCodesLeft recovery codes left.</strong>
+                    It is a good moment to <a href="Account/Manage/GenerateRecoveryCodes">make new recovery codes</a>.
+                </span>
+            </div>
+        }
+    }
+
+    <section class="manage-section">
+        <h3>Authenticator app</h3>
+        @if (!hasAuthenticator)
+        {
+            <p>No authenticator app is set up. The setup takes about two minutes; you need your phone.</p>
+            <div class="row">
+                <a href="Account/Manage/EnableAuthenticator" class="btn btn-primary">Set up an authenticator app</a>
+            </div>
+        }
+        else if (!is2faEnabled)
+        {
+            <p>The setup is not complete: the account has a key, but two-factor authentication is off. Open the setup to see the key and to confirm a code.</p>
+            <div class="row">
+                <a href="Account/Manage/EnableAuthenticator" class="btn btn-primary">Set up the authenticator app</a>
+                <a href="Account/Manage/ResetAuthenticator" class="btn">Reset the authenticator key</a>
+            </div>
+        }
+        else
+        {
+            <p>To add the account to a second device, show the setup key again. To make the app of a lost device useless, reset the key.</p>
+            <div class="row">
+                <a href="Account/Manage/EnableAuthenticator" class="btn">Show the setup key</a>
+                <a href="Account/Manage/ResetAuthenticator" class="btn">Reset the authenticator key</a>
+            </div>
+        }
+    </section>
+
+    if (is2faEnabled)
+    {
+        <section class="manage-section">
+            <h3>Recovery codes</h3>
+            <p>A recovery code lets you sign in when you do not have your phone. Each code works one time.</p>
+            <div class="row">
+                <a href="Account/Manage/GenerateRecoveryCodes" class="btn">Make new recovery codes</a>
+            </div>
+        </section>
+
+        <section class="manage-section">
+            <h3>Turn off</h3>
+            <div class="row">
+                @if (isMachineRemembered)
+                {
+                    <form @formname="forget-browser" @onsubmit="OnSubmitForgetBrowserAsync" method="post">
+                        <AntiforgeryToken />
+                        <button type="submit" class="btn" title="The next sign-in from this browser asks for a code again">Forget this browser</button>
+                    </form>
+                }
+                <a href="Account/Manage/Disable2fa" class="btn btn-danger">Turn off two-factor authentication</a>
+            </div>
+        </section>
+    }
+}
+else
+{
+    <div class="alert alert-danger" role="alert">
+        <Icon Name="alert" />
+        <span>
+            <strong>This browser did not accept the cookies of this site.</strong>
+            Two-factor authentication needs a cookie. Accept the cookie policy, then open this page again.
+        </span>
+    </div>
+}
+
+@code {
+    private bool canTrack;
+    private bool hasAuthenticator;
+    private int recoveryCodesLeft;
+    private bool is2faEnabled;
+    private bool isMachineRemembered;
+
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var user = await UserManager.GetUserAsync(HttpContext.User);
+        if (user is null)
+        {
+            RedirectManager.RedirectToInvalidUser(UserManager, HttpContext);
+            return;
+        }
+
+        canTrack = HttpContext.Features.Get<ITrackingConsentFeature>()?.CanTrack ?? true;
+        hasAuthenticator = await UserManager.GetAuthenticatorKeyAsync(user) is not null;
+        is2faEnabled = await UserManager.GetTwoFactorEnabledAsync(user);
+        isMachineRemembered = await SignInManager.IsTwoFactorClientRememberedAsync(user);
+        recoveryCodesLeft = await UserManager.CountRecoveryCodesAsync(user);
+    }
+
+    private async Task OnSubmitForgetBrowserAsync()
+    {
+        await SignInManager.ForgetTwoFactorClientAsync();
+
+        RedirectManager.RedirectToCurrentPageWithStatus(
+            "The current browser has been forgotten. When you login again from this browser you will be prompted for your 2fa code.",
+            HttpContext);
+    }
+}

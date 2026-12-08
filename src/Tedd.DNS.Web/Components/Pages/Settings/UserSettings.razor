@@ -1,0 +1,428 @@
+@page "/settings/users"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@inherits SettingsPageBase
+@using Microsoft.Extensions.Options
+
+@inject UserAdminService Users
+@inject UserContext CurrentUser
+@inject IOptions<IdentityOptions> Identity
+
+<SettingsPage Title="Users" Icon="user" Wide="true" Lead="The people who can sign in to this web interface, and what each of them can see.">
+    <Actions>
+        <button type="button" class="btn btn-primary" @onclick="OpenCreate" disabled="@(users is null)"><Icon Name="plus" /> Add a user</button>
+    </Actions>
+    <ChildContent>
+        @if (pageError is not null)
+        {
+            <div class="alert alert-danger" role="alert">
+                <Icon Name="alert" />
+                <span class="grow">@pageError</span>
+                <button type="button" class="btn btn-ghost btn-icon btn-sm" @onclick="() => pageError = null" aria-label="Dismiss"><Icon Name="x" /></button>
+            </div>
+        }
+        <section class="card">
+            @if (users is null)
+            {
+                <div class="card-body"><div class="skeleton" style="height:9rem"></div></div>
+            }
+            else if (users.Count == 0)
+            {
+                <EmptyState Icon="user" Title="No user" Text="The store has no user. The first-time setup creates the first administrator." />
+            }
+            else
+            {
+                <div class="table-wrap">
+                    <table class="table settings-table">
+                        <thead>
+                            <tr>
+                                <th>User</th>
+                                <th>Role</th>
+                                <th>Sees</th>
+                                <th>Sign-in</th>
+                                <th>State</th>
+                                <th>Last sign-in</th>
+                                <th><span class="sr-only">Actions</span></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (ApplicationUser user in users)
+                            {
+                                bool locked = IsLocked(user);
+                                <tr @key="user.Id">
+                                    <td>
+                                        <strong>@user.UserName</strong>
+                                        @if (user.Id == myId)
+                                        {
+                                            <span class="badge badge-accent">You</span>
+                                        }
+                                        <div class="cell-sub">@(string.IsNullOrEmpty(user.Email) ? "No e-mail address" : user.Email)</div>
+                                    </td>
+                                    <td>
+                                        <span class="badge @(user.Role == AppRoles.Admin ? "badge-violet" : "badge-muted")">@(user.Role == AppRoles.Admin ? "Administrator" : "User")</span>
+                                    </td>
+                                    <td>
+                                        @if (user.Role == AppRoles.Admin)
+                                        {
+                                            <span>All data and settings</span>
+                                        }
+                                        else if (!user.RestrictToOwnData)
+                                        {
+                                            <span>The queries of all clients</span>
+                                        }
+                                        else
+                                        {
+                                            <span class="badge badge-local">Own data only</span>
+                                            <div class="cell-sub mono">@OwnAddressText(user)</div>
+                                        }
+                                    </td>
+                                    <td>
+                                        <div class="settings-user-tags">
+                                            @if (user.PasswordHash is not null)
+                                            {
+                                                <span class="badge">Password</span>
+                                            }
+                                            @if (user.TwoFactorEnabled)
+                                            {
+                                                <span class="badge badge-ok">Two-factor</span>
+                                            }
+                                            @if (user.Passkeys.Count > 0)
+                                            {
+                                                <span class="badge badge-cached">@user.Passkeys.Count @(user.Passkeys.Count == 1 ? "passkey" : "passkeys")</span>
+                                            }
+                                            @foreach (string provider in user.Logins.Select(login => login.LoginProvider).Distinct())
+                                            {
+                                                <span class="badge badge-cached">@ProviderName(provider)</span>
+                                            }
+                                            @if (user.PasswordHash is null && user.Passkeys.Count == 0 && user.Logins.Count == 0)
+                                            {
+                                                <span class="badge badge-local" title="The user has no password. The first sign-in is through Google or Microsoft Entra ID, with the e-mail address of the user.">External sign-in only</span>
+                                            }
+                                        </div>
+                                    </td>
+                                    <td>
+                                        @if (locked)
+                                        {
+                                            <span class="badge badge-blocked" title="Too many wrong passwords.">Locked until @Clock.Format(user.LockoutEnd!.Value, "HH:mm")</span>
+                                        }
+                                        else if (user.AccessFailedCount > 0)
+                                        {
+                                            <span class="muted nowrap">@user.AccessFailedCount wrong @(user.AccessFailedCount == 1 ? "password" : "passwords")</span>
+                                        }
+                                        else
+                                        {
+                                            <span class="badge badge-ok">OK</span>
+                                        }
+                                    </td>
+                                    <td class="nowrap">
+                                        @if (user.LastSignIn is { } last)
+                                        {
+                                            <span title="@BrowserClock.Relative(last)">@Clock.Format(last, "yyyy-MM-dd HH:mm")</span>
+                                        }
+                                        else
+                                        {
+                                            <span class="muted">Never</span>
+                                        }
+                                    </td>
+                                    <td class="actions">
+                                        <button type="button" class="btn btn-ghost btn-icon btn-sm" title="Edit" aria-label="Edit @user.UserName" @onclick="() => OpenEdit(user)"><Icon Name="edit" /></button>
+                                        <button type="button" class="btn btn-ghost btn-icon btn-sm" title="Set a password" aria-label="Set a password for @user.UserName" @onclick="() => OpenPassword(user)"><Icon Name="key" /></button>
+                                        @if (user.TwoFactorEnabled || user.AuthenticatorKey is not null)
+                                        {
+                                            <button type="button" class="btn btn-ghost btn-icon btn-sm" title="Reset two-factor" aria-label="Reset the two-factor sign-in of @user.UserName" @onclick="() => OpenConfirm(user, Confirm.ResetTwoFactor)"><Icon Name="shield-off" /></button>
+                                        }
+                                        @if (locked || user.AccessFailedCount > 0)
+                                        {
+                                            <button type="button" class="btn btn-ghost btn-icon btn-sm" title="@(locked ? "Unlock" : "Clear the wrong passwords")" aria-label="Unlock @user.UserName" disabled="@working" @onclick="() => UnlockAsync(user)"><Icon Name="lock" /></button>
+                                        }
+                                        <button type="button" class="btn btn-ghost btn-icon btn-sm" title="@(user.Id == myId ? "You cannot delete your own account" : "Delete")" aria-label="Delete @user.UserName" disabled="@(user.Id == myId)" @onclick="() => OpenConfirm(user, Confirm.Delete)"><Icon Name="trash" /></button>
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+                <div class="card-foot">
+                    <span>@users.Count @(users.Count == 1 ? "user" : "users") · @users.Count(u => u.Role == AppRoles.Admin) with the role Administrator</span>
+                </div>
+            }
+        </section>
+
+        <SettingsCard Title="Roles and restriction" Icon="info">
+            <div class="settings-note">
+                <ul>
+                    <li><strong>Administrator:</strong> all pages, all settings, and the queries of all clients. At least one administrator always stays.</li>
+                    <li><strong>User:</strong> the dashboard and the query log, without the settings.</li>
+                    <li><strong>Restrict to own data</strong> (for the role User): the user sees only the queries that come from the own addresses.</li>
+                </ul>
+                <p class="muted">A change of the role or of the restriction ends the open sessions of that user within one minute. The user signs in again.</p>
+            </div>
+        </SettingsCard>
+    </ChildContent>
+</SettingsPage>
+
+@if (edit is not null)
+{
+    <Modal Title="@(editId is null ? "Add a user" : $"Edit {editName}")" OnClose="CloseEdit" CloseOnBackdrop="false" Wide="true">
+        <ChildContent>
+            @if (formError is not null)
+            {
+                <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>@formError</span></div>
+            }
+            <div class="field-row">
+                <div class="field">
+                    <label for="user-name">User name</label>
+                    <input id="user-name" class="input" autocomplete="off" spellcheck="false" maxlength="64" @bind="edit.UserName" />
+                    <p class="field-hint">2 to 64 characters. The user signs in with this name.</p>
+                </div>
+                <div class="field">
+                    <label for="user-email">E-mail address <span class="optional">optional</span></label>
+                    <input id="user-email" class="input" type="email" autocomplete="off" spellcheck="false" @bind="edit.Email" />
+                    <p class="field-hint">A sign-in through Google or Microsoft Entra ID finds the user by this address. Two users cannot have the same address.</p>
+                </div>
+            </div>
+            <div class="field">
+                <label for="user-role">Role</label>
+                <select id="user-role" class="select" @bind="edit.Role">
+                    <option value="@AppRoles.User">User: dashboard and query log</option>
+                    <option value="@AppRoles.Admin">Administrator: everything</option>
+                </select>
+            </div>
+            @if (edit.Role == AppRoles.Admin)
+            {
+                <p class="field-hint" style="margin-bottom:1rem">An administrator always sees the queries of all clients, so the restriction to own data is not available for this role.</p>
+            }
+            else
+            {
+                <div class="field">
+                    <Toggle Value="edit.RestrictToOwnData" ValueChanged="value => edit.RestrictToOwnData = value" Label="Restrict to own data">Restrict to own data</Toggle>
+                    <p class="field-hint">On: the dashboard and the query log show this user only the queries from the addresses below. Off: the user sees the queries of all clients.</p>
+                </div>
+                @if (edit.RestrictToOwnData)
+                {
+                    <div class="field">
+                        <label for="user-addresses">Own addresses</label>
+                        <textarea id="user-addresses" class="textarea mono" placeholder="@("192.168.1.20\n10.0.0.0/24\nfd00::/64")" spellcheck="false" @bind="addressesText"></textarea>
+                        <p class="field-hint">
+                            One IP address or one network (with a prefix length such as /24) for each line. The user sees a query when the address of the client is one of these addresses or is inside one of these networks.
+                            A device with an IPv4 and an IPv6 address needs both in the list.
+                        </p>
+                    </div>
+                    <div class="field">
+                        <Toggle Value="edit.IncludeBrowserAddress" ValueChanged="value => edit.IncludeBrowserAddress = value" Label="Include the address of the browser">Include the address of the browser</Toggle>
+                        <p class="field-hint">
+                            On: the address that the browser of the user connects from at that moment counts as an own address, so a user at home sees the queries of the device in use without a list.
+                            Behind a reverse proxy this is the address of the proxy for every user, unless the proxy is named in the start-up setting Ui:TrustedProxies.
+                        </p>
+                    </div>
+                    @if (!edit.IncludeBrowserAddress && string.IsNullOrWhiteSpace(addressesText))
+                    {
+                        <div class="alert alert-warn"><Icon Name="alert" /><span>Without an address and without the address of the browser, the user sees no query at all.</span></div>
+                    }
+                }
+            }
+            @if (editId is null)
+            {
+                <hr />
+                <div class="field">
+                    <label for="user-password">Password <span class="optional">optional</span></label>
+                    <div class="input-group">
+                        <input id="user-password" class="input" type="@(showPassword ? "text" : "password")" autocomplete="new-password" @bind="password" @bind:event="oninput" />
+                        <button type="button" class="btn" @onclick="() => showPassword = !showPassword" aria-pressed="@showPassword"><Icon Name="eye" /> @(showPassword ? "Hide" : "Show")</button>
+                    </div>
+                    <p class="field-hint">At least @MinPasswordLength characters. The user can change it on the own account page.</p>
+                </div>
+                @if (password.Length == 0)
+                {
+                    <div class="alert @(string.IsNullOrWhiteSpace(edit.Email) ? "alert-warn" : "")">
+                        <Icon Name="info" />
+                        <span>
+                            Without a password, the user signs in through Google or Microsoft Entra ID only. That first sign-in finds the user by the e-mail address above.
+                            @if (string.IsNullOrWhiteSpace(edit.Email))
+                            {
+                                <strong> Enter the e-mail address, or the user cannot sign in until you set a password.</strong>
+                            }
+                        </span>
+                    </div>
+                }
+            }
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="CloseEdit">Cancel</button>
+            <button type="button" class="btn btn-primary" disabled="@working" @onclick="SaveUserAsync">@(editId is null ? "Add the user" : "Save")</button>
+        </Footer>
+    </Modal>
+}
+
+@if (passwordUser is not null)
+{
+    <Modal Title="@($"Set a password for {passwordUser.UserName}")" OnClose="() => passwordUser = null" CloseOnBackdrop="false">
+        <ChildContent>
+            @if (formError is not null)
+            {
+                <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>@formError</span></div>
+            }
+            <p class="muted">The new password replaces the old one. The open sessions of the user end, and a lockout ends too. Give the password to the user in a safe way; the user can change it on the own account page.</p>
+            <div class="field">
+                <label for="set-password">New password</label>
+                <div class="input-group">
+                    <input id="set-password" class="input" type="@(showPassword ? "text" : "password")" autocomplete="new-password" @bind="password" @bind:event="oninput" />
+                    <button type="button" class="btn" @onclick="() => showPassword = !showPassword" aria-pressed="@showPassword"><Icon Name="eye" /> @(showPassword ? "Hide" : "Show")</button>
+                </div>
+                <p class="field-hint">At least @MinPasswordLength characters.</p>
+            </div>
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="() => passwordUser = null">Cancel</button>
+            <button type="button" class="btn btn-primary" disabled="@(working || password.Length == 0)" @onclick="SetPasswordAsync">Set the password</button>
+        </Footer>
+    </Modal>
+}
+
+<ConfirmDialog Open="@(confirmUser is not null)" Danger="true" Busy="working" OnConfirm="ConfirmAsync" OnCancel="() => confirmUser = null"
+               Title="@(confirm == Confirm.Delete ? "Delete the user?" : "Reset the two-factor sign-in?")"
+               ConfirmText="@(confirm == Confirm.Delete ? "Delete the user" : "Reset two-factor")"
+               Message="@(confirm == Confirm.Delete
+                            ? $"The user {confirmUser?.UserName} is deleted with the passkeys and the links to Google and Entra ID. This cannot be undone."
+                            : $"The authenticator app and the recovery codes of {confirmUser?.UserName} stop to work, and the sign-in asks for no second step until the user sets it up again. Do this when the user lost the device.")">
+    @if (formError is not null)
+    {
+        <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>@formError</span></div>
+    }
+</ConfirmDialog>
+
+@code {
+    private enum Confirm { Delete, ResetTwoFactor }
+
+    private List<ApplicationUser>? users;
+    private string? myId, pageError, formError, editId, editName;
+    private UserEdit? edit;
+    private ApplicationUser? passwordUser, confirmUser;
+    private Confirm confirm;
+    private string addressesText = "", password = "";
+    private bool showPassword, working;
+
+    private int MinPasswordLength => Identity.Value.Password.RequiredLength;
+
+    protected override async Task OnInitializedAsync()
+    {
+        myId = (await CurrentUser.GetUserAsync())?.Id;
+        await LoadAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        try
+        {
+            users = await Users.GetAllAsync();
+        }
+        catch (Exception e)
+        {
+            users ??= [];
+            pageError = "The users could not be read: " + e.Message;
+        }
+    }
+
+    private static bool IsLocked(ApplicationUser user) => user.LockoutEnd is { } end && end > DateTimeOffset.UtcNow;
+
+    private static string ProviderName(string scheme) => scheme switch
+    {
+        ExternalSignIn.Google => "Google",
+        ExternalSignIn.Entra => "Entra ID",
+        _ => scheme,
+    };
+
+    private static string OwnAddressText(ApplicationUser user)
+    {
+        var parts = new List<string>(user.OwnAddresses.Take(3));
+        if (user.OwnAddresses.Count > 3) parts.Add($"and {user.OwnAddresses.Count - 3} more");
+        if (user.IncludeBrowserAddress) parts.Add("the address of the browser");
+        return parts.Count == 0 ? "no address: sees nothing" : string.Join(", ", parts);
+    }
+
+    /// <summary>Runs one change of a user. Only one runs at a time, because the user manager of the session is not safe for two.</summary>
+    /// <returns>Null after success, else the reasons of the failure.</returns>
+    private async Task<string?> ChangeAsync(string? targetId, Func<string?, Task<IdentityResult>> change)
+    {
+        if (working) return "Another change runs. Try again in a moment.";
+        working = true;
+        try
+        {
+            string? actingId = (await CurrentUser.GetUserAsync())?.Id;
+            IdentityResult result = await change(actingId);
+            if (!result.Succeeded) return string.Join(" ", result.Errors.Select(error => error.Description));
+            // A change of the own account ends the other sessions of the account, but not this one.
+            if (targetId is not null && targetId == actingId) await CurrentUser.KeepSessionAsync();
+            await LoadAsync();
+            return null;
+        }
+        catch (Exception e)
+        {
+            return e.Message;
+        }
+        finally
+        {
+            working = false;
+        }
+    }
+
+    // ----- Add and edit -----
+
+    private void OpenCreate()
+    {
+        (edit, editId, editName, formError, addressesText, password, showPassword) = (new UserEdit(), null, null, null, "", "", false);
+    }
+
+    private void OpenEdit(ApplicationUser user)
+    {
+        (edit, editId, editName, formError, password, showPassword) = (UserEdit.From(user), user.Id, user.UserName, null, "", false);
+        addressesText = string.Join('\n', user.OwnAddresses);
+    }
+
+    private void CloseEdit() => (edit, password) = (null, "");
+
+    private async Task SaveUserAsync()
+    {
+        if (edit is not { } values) return;
+        values.OwnAddresses = [.. addressesText.Split(['\n', ',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
+        string? id = editId;
+        string? newPassword = password.Length == 0 ? null : password;
+        formError = await ChangeAsync(id, actingId => id is null ? Users.CreateAsync(values, newPassword) : Users.UpdateAsync(id, values, actingId));
+        // The service wrote the addresses in their normal form into the object.
+        addressesText = string.Join('\n', values.OwnAddresses);
+        if (formError is not null) return;
+        Toasts.Show(id is null ? $"The user {values.UserName} is added." : $"The user {values.UserName} is saved.");
+        CloseEdit();
+    }
+
+    // ----- Password, two-factor, lockout, delete -----
+
+    private void OpenPassword(ApplicationUser user) => (passwordUser, formError, password, showPassword) = (user, null, "", false);
+
+    private async Task SetPasswordAsync()
+    {
+        if (passwordUser is not { } user) return;
+        string newPassword = password;
+        formError = await ChangeAsync(user.Id, _ => Users.SetPasswordAsync(user.Id, newPassword));
+        if (formError is not null) return;
+        Toasts.Show($"The password of {user.UserName} is set.");
+        (passwordUser, password) = (null, "");
+    }
+
+    private void OpenConfirm(ApplicationUser user, Confirm kind) => (confirmUser, confirm, formError) = (user, kind, null);
+
+    private async Task ConfirmAsync()
+    {
+        if (confirmUser is not { } user) return;
+        Confirm kind = confirm;
+        formError = await ChangeAsync(user.Id, actingId => kind == Confirm.Delete ? Users.DeleteAsync(user.Id, actingId) : Users.ResetTwoFactorAsync(user.Id));
+        if (formError is not null) return;
+        Toasts.Show(kind == Confirm.Delete ? $"The user {user.UserName} is deleted." : $"The two-factor sign-in of {user.UserName} is reset.");
+        confirmUser = null;
+    }
+
+    private async Task UnlockAsync(ApplicationUser user)
+    {
+        pageError = await ChangeAsync(user.Id, _ => Users.UnlockAsync(user.Id));
+        if (pageError is null) Toasts.Show($"{user.UserName} can sign in again.");
+    }
+}

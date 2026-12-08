@@ -1,0 +1,142 @@
+@page "/setup"
+
+@using System.ComponentModel.DataAnnotations
+@using Microsoft.AspNetCore.Authorization
+@using Microsoft.AspNetCore.Identity
+@using Tedd.DNS.Web.Data
+@using Tedd.DNS.Web.Services
+
+@attribute [AllowAnonymous]
+
+@inject SetupService SetupState
+@inject UserManager<ApplicationUser> UserManager
+@inject SignInManager<ApplicationUser> SignInManager
+@inject IdentityRedirectManager RedirectManager
+@inject ILogger<Setup> Logger
+
+<PageTitle>First-time setup · Tedd.DNS</PageTitle>
+
+<h1 class="auth-title">Welcome</h1>
+<p class="auth-lead">Create the first administrator. This page is available only while no user exists.</p>
+
+<StatusMessage Message="@errorMessage" />
+
+<EditForm Model="Input" method="post" OnValidSubmit="CreateAsync" FormName="setup" class="auth-form">
+    <DataAnnotationsValidator />
+    <div class="field">
+        <label for="Input.SetupKey">Setup key</label>
+        <InputText @bind-Value="Input.SetupKey" id="Input.SetupKey" class="input mono" autocomplete="off" spellcheck="false" placeholder="XXXXX-XXXXX-XXXXX-XXXXX" aria-required="true" autofocus />
+        <p class="field-hint">
+            @if (SetupState.KeyIsConfigured)
+            {
+                <span>The key is the value of the environment variable <code>TEDD_DNS_SETUP_KEY</code> (or of the setting <code>SetupKey</code>) of the server.</span>
+            }
+            else
+            {
+                <span>The server wrote the key to its log when it started. Look for the line “First-time setup”.</span>
+            }
+        </p>
+        <ValidationMessage For="() => Input.SetupKey" class="field-error" />
+    </div>
+    <div class="field">
+        <label for="Input.UserName">User name</label>
+        <InputText @bind-Value="Input.UserName" id="Input.UserName" class="input" autocomplete="username" aria-required="true" />
+        <ValidationMessage For="() => Input.UserName" class="field-error" />
+    </div>
+    <div class="field">
+        <label for="Input.Email">E-mail address <span class="optional">optional</span></label>
+        <InputText @bind-Value="Input.Email" id="Input.Email" class="input" autocomplete="email" />
+        <p class="field-hint">Sign-in through Google or Microsoft Entra ID finds your user by this address.</p>
+        <ValidationMessage For="() => Input.Email" class="field-error" />
+    </div>
+    <div class="field">
+        <label for="Input.Password">Password</label>
+        <InputText type="password" @bind-Value="Input.Password" id="Input.Password" class="input" autocomplete="new-password" aria-required="true" />
+        <p class="field-hint">At least 10 characters. A long phrase is better than a short complex word.</p>
+        <ValidationMessage For="() => Input.Password" class="field-error" />
+    </div>
+    <div class="field">
+        <label for="Input.ConfirmPassword">Password again</label>
+        <InputText type="password" @bind-Value="Input.ConfirmPassword" id="Input.ConfirmPassword" class="input" autocomplete="new-password" aria-required="true" />
+        <ValidationMessage For="() => Input.ConfirmPassword" class="field-error" />
+    </div>
+    <button type="submit" class="btn btn-primary btn-block">Create administrator</button>
+</EditForm>
+
+@code {
+    private string? errorMessage;
+
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    [SupplyParameterFromForm]
+    private InputModel Input { get; set; } = default!;
+
+    protected override async Task OnInitializedAsync()
+    {
+        Input ??= new();
+        if (!await SetupState.IsRequiredAsync()) RedirectManager.RedirectTo("Account/Login");
+    }
+
+    private async Task CreateAsync()
+    {
+        if (!SetupState.Verify(Input.SetupKey))
+        {
+            // The delay makes a search for the key slow.
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            Logger.LogWarning("First-time setup: a wrong setup key was entered from {Address}.", HttpContext.Connection.RemoteIpAddress);
+            errorMessage = "Error: The setup key is not correct.";
+            return;
+        }
+        var user = new ApplicationUser
+        {
+            UserName = Input.UserName.Trim(),
+            Email = string.IsNullOrWhiteSpace(Input.Email) ? null : Input.Email.Trim(),
+            EmailConfirmed = true,
+            Role = AppRoles.Admin,
+        };
+        IdentityResult? result = await SetupState.CreateFirstUserAsync(() => UserManager.CreateAsync(user, Input.Password));
+        if (result is null)
+        {
+            RedirectManager.RedirectTo("Account/Login");
+            return;
+        }
+        if (!result.Succeeded)
+        {
+            errorMessage = "Error: " + string.Join(" ", result.Errors.Select(e => e.Description));
+            return;
+        }
+        Logger.LogInformation("First-time setup: created the administrator {User}.", user.UserName);
+        await SignInManager.SignInAsync(user, isPersistent: false);
+        RedirectManager.RedirectTo("");
+    }
+
+    private sealed class InputModel
+    {
+        [Required(ErrorMessage = "Enter the setup key.")]
+        public string SetupKey { get; set; } = "";
+
+        [Required(ErrorMessage = "Enter a user name.")]
+        [StringLength(64, MinimumLength = 2, ErrorMessage = "The user name must have 2 to 64 characters.")]
+        public string UserName { get; set; } = "";
+
+        private string? _email;
+
+        // An empty field arrives as an empty text, which is not an address: it means "no address".
+        [EmailAddress(ErrorMessage = "This is not an e-mail address.")]
+        public string? Email
+        {
+            get => _email;
+            set => _email = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+        }
+
+        [Required(ErrorMessage = "Enter a password.")]
+        [StringLength(256, MinimumLength = 10, ErrorMessage = "The password must have at least 10 characters.")]
+        [DataType(DataType.Password)]
+        public string Password { get; set; } = "";
+
+        [DataType(DataType.Password)]
+        [Compare(nameof(Password), ErrorMessage = "The two passwords are not the same.")]
+        public string ConfirmPassword { get; set; } = "";
+    }
+}

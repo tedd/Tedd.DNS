@@ -1,0 +1,290 @@
+@page "/settings/all"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@inherits SettingsPageBase
+
+<SettingsPage Title="All settings" Icon="terminal" Wide="true" Lead="Each key of the configuration store with its raw value. For experts: the other settings pages edit the same keys, and they check each value.">
+    <div class="alert alert-danger" role="note">
+        <Icon Name="alert" />
+        <div>
+            <strong>A wrong value here can stop all DNS answers.</strong>
+            This page stores a value as you type it, without a check. The DNS servers use it at once.
+            For example, a wrong <code>@DnsConfigKeys.Listen</code> closes the DNS ports, and a wrong <code>@DnsConfigKeys.Upstreams</code> leaves the servers without an upstream server.
+            Change a key here only if you know its format; for all other changes, use the page that the key names.
+        </div>
+    </div>
+
+    <SettingsCard Title="Configuration keys" Icon="database" Sub="@($"{Settings.Current.Count} keys are stored. A key that is not stored has its default value.")">
+        <div class="settings-toolbar">
+            <div class="search">
+                <Icon Name="search" />
+                <input class="input" type="search" placeholder="Search in keys, values and descriptions" aria-label="Search" autocomplete="off" @bind="search" @bind:event="oninput" />
+            </div>
+            <Toggle Value="showUnset" ValueChanged="value => showUnset = value" Label="Show the known keys that are not stored">Show keys that are not stored</Toggle>
+            <button type="button" class="btn btn-primary" disabled="@Busy" @onclick="OpenAdd"><Icon Name="plus" /> Add a key</button>
+        </div>
+        @{
+            List<Row> rows = Rows();
+        }
+        @if (rows.Count == 0)
+        {
+            @if (search.Trim().Length != 0)
+            {
+                <EmptyState Icon="search" Title="No key found" Text="No key, value or description contains the search text." />
+            }
+            else
+            {
+                <EmptyState Icon="database" Title="The store has no key" Text="All settings have their default values. Turn on the switch above to see the keys that the program knows." />
+            }
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table class="table settings-table">
+                    <thead>
+                        <tr><th>Key</th><th>Value</th><th class="actions"><span class="sr-only">Actions</span></th></tr>
+                    </thead>
+                    <tbody>
+                        @foreach (Row row in rows)
+                        {
+                            <tr @key="row.Key">
+                                <td class="cell-key">
+                                    <strong>@row.Key</strong>
+                                    @if (row.Info is { } info)
+                                    {
+                                        <div class="setting-help">@info.Description</div>
+                                        <div class="settings-source">Default: @info.Default · Page: <a href="@info.Page">@info.PageName</a></div>
+                                    }
+                                    else
+                                    {
+                                        <div class="settings-source">The program does not know this key. A script of your own can read it.</div>
+                                    }
+                                </td>
+                                <td>
+                                    @if (row.Value is null)
+                                    {
+                                        <span class="badge badge-muted">Not stored</span>
+                                    }
+                                    else if (row.Secret)
+                                    {
+                                        <span class="badge badge-violet"><Icon Name="lock" /> Stored, not shown</span>
+                                        <div class="settings-source">A secret value is never shown, and this page does not edit it.</div>
+                                    }
+                                    else
+                                    {
+                                        <div class="settings-keyvalue">@row.Value</div>
+                                    }
+                                </td>
+                                <td class="actions">
+                                    @if (row.Secret)
+                                    {
+                                        @if (row.Info is { } owner)
+                                        {
+                                            <a class="btn btn-sm" href="@owner.Page">Open @owner.PageName</a>
+                                        }
+                                        else
+                                        {
+                                            <button type="button" class="btn btn-ghost btn-icon" disabled="@Busy" title="Delete the key" aria-label="Delete the key @row.Key" @onclick="() => deleteKey = row.Key"><Icon Name="trash" /></button>
+                                        }
+                                    }
+                                    else if (row.Value is null)
+                                    {
+                                        <button type="button" class="btn btn-sm" disabled="@Busy" @onclick="() => OpenEdit(row)"><Icon Name="plus" /> Set</button>
+                                    }
+                                    else
+                                    {
+                                        <button type="button" class="btn btn-ghost btn-icon" disabled="@Busy" title="Change the value" aria-label="Change the value of @row.Key" @onclick="() => OpenEdit(row)"><Icon Name="edit" /></button>
+                                        <button type="button" class="btn btn-ghost btn-icon" disabled="@Busy" title="Delete the key" aria-label="Delete the key @row.Key" @onclick="() => deleteKey = row.Key"><Icon Name="trash" /></button>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </SettingsCard>
+</SettingsPage>
+
+@if (editing)
+{
+    <Modal Title="@(editIsNew ? "Add a key" : review ? "Store this value?" : "Change a value")" OnClose="CloseEdit" CloseOnBackdrop="false" Wide="true">
+        <ChildContent>
+            @if (!review)
+            {
+                <div class="field">
+                    <label for="all-key">Key</label>
+                    @if (editIsNew)
+                    {
+                        <input id="all-key" class="input mono @(editKeyError is null ? "" : "invalid")" autocomplete="off" spellcheck="false" maxlength="@DnsStoreNames.MaxKeyLength" placeholder="myscript.option" @bind="editKey" @bind:event="oninput" />
+                        @if (editKeyError is not null)
+                        {
+                            <div class="field-error" role="alert">@editKeyError</div>
+                        }
+                        <p class="field-hint">A name that a script of your own reads, for example with a prefix of that script. The names of the program are in the table.</p>
+                    }
+                    else
+                    {
+                        <input id="all-key" class="input mono" readonly value="@editKey" />
+                        @if (SettingsCatalog.Find(editKey) is { } info)
+                        {
+                            <p class="field-hint">@info.Description Default: @info.Default</p>
+                        }
+                    }
+                </div>
+                <div class="field">
+                    <label for="all-value">Value</label>
+                    <textarea id="all-value" class="textarea mono" style="min-height:7rem" spellcheck="false" autocomplete="off" @bind="editValue" @bind:event="oninput"></textarea>
+                    <p class="field-hint">The value is stored as it is, with its spaces and line breaks. @(editIsNew ? "A key needs a value." : "An empty value deletes the key, and the default applies.")</p>
+                </div>
+                @if (!editIsNew && StoredValue(editKey) != editOriginal)
+                {
+                    <div class="alert alert-warn" role="status">
+                        <Icon Name="alert" />
+                        <span>The stored value changed while this dialog was open. The next step shows the value that is stored now; Save replaces it.</span>
+                    </div>
+                }
+            }
+            else
+            {
+                <p>Compare the two values. The DNS servers and the web interface use the new value at once, and this page does not check it.</p>
+                <div class="settings-compare">
+                    <div>
+                        <div class="settings-subhead">Key</div>
+                        <div class="mono settings-value">@editKey.Trim()</div>
+                    </div>
+                    <div>
+                        <div class="settings-subhead">Stored now</div>
+                        @if (StoredValue(editKey.Trim()).Length == 0)
+                        {
+                            <div class="muted">Not stored.</div>
+                        }
+                        else
+                        {
+                            <div class="log-view">@StoredValue(editKey.Trim())</div>
+                        }
+                    </div>
+                    <div>
+                        <div class="settings-subhead">New value</div>
+                        @if (editValue.Length == 0)
+                        {
+                            <div class="muted">None: the key is deleted, and the default applies.</div>
+                        }
+                        else
+                        {
+                            <div class="log-view">@editValue</div>
+                        }
+                    </div>
+                </div>
+            }
+        </ChildContent>
+        <Footer>
+            @if (!review)
+            {
+                <button type="button" class="btn btn-ghost" @onclick="CloseEdit">Cancel</button>
+                <button type="button" class="btn btn-primary" disabled="@(!CanReview)" @onclick="Review">Continue</button>
+            }
+            else
+            {
+                <button type="button" class="btn btn-ghost" disabled="@Busy" @onclick="() => review = false">Back</button>
+                <button type="button" class="btn @(editValue.Length == 0 ? "btn-danger" : "btn-primary")" disabled="@Busy" @onclick="SaveEditAsync">@(editValue.Length == 0 ? "Delete the key" : "Store the value")</button>
+            }
+        </Footer>
+    </Modal>
+}
+
+<ConfirmDialog Open="@(deleteKey is not null)" Title="Delete this key?" ConfirmText="Delete the key" Danger="true" Busy="Busy" OnConfirm="DeleteAsync" OnCancel="() => deleteKey = null"
+               Message="@DeleteMessage">
+    <p class="mono settings-value">@deleteKey</p>
+</ConfirmDialog>
+
+@code {
+    private sealed record Row(string Key, string? Value, SettingsKeyInfo? Info, bool Secret);
+
+    private string search = "", editKey = "", editValue = "", editOriginal = "";
+    private string? editKeyError, deleteKey;
+    private bool showUnset, editing, editIsNew, review;
+
+    private string StoredValue(string key) => Settings.Current.GetValueOrDefault(key) ?? "";
+
+    private bool CanReview => editIsNew ? editKey.Trim().Length != 0 && editValue.Length != 0 : editValue != StoredValue(editKey);
+
+    private string DeleteMessage => deleteKey is null ? ""
+        : SettingsCatalog.Find(deleteKey) is { } info ? $"The key is removed from the store, and its default applies at once: {info.Default}"
+        : "The key is removed from the store. A script that reads it gets no value.";
+
+    private List<Row> Rows()
+    {
+        var rows = new List<Row>();
+        foreach ((string key, string value) in Settings.Current) rows.Add(new Row(key, value, SettingsCatalog.Find(key), SettingsCatalog.IsSecret(key, value)));
+        if (showUnset)
+            foreach (SettingsKeyInfo info in SettingsCatalog.All)
+                if (!Settings.Current.ContainsKey(info.Key)) rows.Add(new Row(info.Key, null, info, info.Secret));
+        string text = search.Trim();
+        if (text.Length != 0) rows.RemoveAll(row => !Matches(row, text));
+        rows.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+        return rows;
+    }
+
+    // The search does not look into a secret value: a hit would tell a part of it.
+    private static bool Matches(Row row, string text) =>
+        row.Key.Contains(text, StringComparison.OrdinalIgnoreCase)
+        || (!row.Secret && row.Value?.Contains(text, StringComparison.OrdinalIgnoreCase) == true)
+        || row.Info?.Description.Contains(text, StringComparison.OrdinalIgnoreCase) == true
+        || row.Info?.PageName.Contains(text, StringComparison.OrdinalIgnoreCase) == true;
+
+    private void OpenAdd()
+    {
+        (editing, editIsNew, review, editKey, editValue, editOriginal, editKeyError) = (true, true, false, "", "", "", null);
+    }
+
+    private void OpenEdit(Row row)
+    {
+        if (row.Secret) return;
+        (editing, editIsNew, review, editKey, editValue, editOriginal, editKeyError) = (true, false, false, row.Key, row.Value ?? "", row.Value ?? "", null);
+    }
+
+    private void CloseEdit()
+    {
+        if (!Busy) (editing, review) = (false, false);
+    }
+
+    private void Review()
+    {
+        if (editIsNew)
+        {
+            editKeyError = ValidateNewKey(editKey.Trim());
+            if (editKeyError is not null) return;
+        }
+        review = true;
+    }
+
+    private string? ValidateNewKey(string key)
+    {
+        if (key.Length is 0 or > DnsStoreNames.MaxKeyLength) return $"A key has 1 to {DnsStoreNames.MaxKeyLength} characters.";
+        if (key.Any(char.IsControl)) return "A key must not contain a line break or another control character.";
+        if (Settings.Current.ContainsKey(key)) return "This key is stored. Change its value in the table.";
+        if (SettingsCatalog.Find(key) is { Secret: true } secret) return $"This key holds a secret. Set it on the page {secret.PageName}.";
+        return SettingsCatalog.IsSecret(key) ? "A key whose name has the word secret, password or privatekey is treated as a secret, and this page does not store secrets. Use another name." : null;
+    }
+
+    private async Task SaveEditAsync()
+    {
+        string key = editKey.Trim(), value = editValue;
+        // A value that looks like an encrypted secret would be hidden after the save; this page stores readable values only.
+        if (SettingsCatalog.IsSecret(key, value))
+        {
+            Toasts.Error("This key or value is a secret. This page does not store secrets.");
+            return;
+        }
+        bool saved = await RunAsync(() => Settings.SetAsync(key, value), value.Length == 0 ? $"The key {key} is deleted." : $"The key {key} is stored.", "The value was not stored");
+        if (saved) (editing, review) = (false, false);
+    }
+
+    private async Task DeleteAsync()
+    {
+        if (deleteKey is not { } key) return;
+        deleteKey = null;
+        if (SettingsCatalog.Find(key) is { Secret: true }) return;
+        await RunAsync(() => Settings.SetAsync(key, null), $"The key {key} is deleted.", "The key was not deleted");
+    }
+}

@@ -1,0 +1,229 @@
+@page "/"
+@implements IDisposable
+
+@inject QueryLogIndex Log
+@inject UserContext CurrentUser
+@inject DnsData Data
+@inject DnsServerHost Host
+@inject SettingsService Settings
+
+<PageTitle>Dashboard · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Dashboard</h1>
+        <p class="page-lead">@(data is not null && scope.IsRestricted ? "The DNS queries of your own devices." : "The DNS queries of your network.")</p>
+    </div>
+    <div class="page-actions">
+        <div class="btn-group" role="group" aria-label="Time range">
+            @foreach (int option in new[] { 1, 6, 24 })
+            {
+                <button type="button" class="btn btn-sm @(hours == option ? "active" : "")" @onclick="() => SetRange(option)">@(option == 1 ? "1 hour" : option + " hours")</button>
+            }
+        </div>
+    </div>
+</header>
+
+@* The scope is not known before the first load, so the notice waits for the data. *@
+@if (data is not null && scope.IsRestricted)
+{
+    <div class="alert">
+        <Icon Name="eye" />
+        <span>
+            You see the queries from your own addresses only:
+            <span class="mono">@(scope.Describe().Any() ? string.Join(", ", scope.Describe()) : "no address is assigned to you yet")</span>.
+        </span>
+    </div>
+}
+
+@if (data is null)
+{
+    <div class="grid grid-4">
+        @for (int i = 0; i < 4; i++)
+        {
+            <div class="tile"><div class="skeleton" style="height:5.2rem"></div></div>
+        }
+    </div>
+}
+else
+{
+    <div class="stack">
+        <div class="grid grid-4">
+            <StatTile Label="Total queries" Value="@data.Total.ToString("N0")" Note="@($"{data.UniqueClients:N0} clients · {data.UniqueDomains:N0} domains")" Icon="activity" Tone="tone-cached" />
+            <StatTile Label="Queries blocked" Value="@data.Blocked.ToString("N0")" Note="@(Settings.IsBlockingActive ? "Blocking is on" : "Blocking is off")" Icon="shield" Tone="tone-blocked" />
+            <StatTile Label="Percentage blocked" Value="@(data.BlockedPercent.ToString("0.0") + "%")" Note="@($"{data.Cached:N0} answers from the cache")" Icon="percent" Tone="tone-local" />
+            <StatTile Label="Domains on lists" Value="@listDomains.ToString("N0")" Note="@($"{listCount:N0} lists · {ruleCount:N0} rules")" Icon="file" Tone="tone-ok" />
+        </div>
+
+        <section class="card">
+            <div class="card-head">
+                <h2>Queries over time</h2>
+                <span class="card-sub">@(bucketMinutes) minutes for each bar</span>
+                <span class="spacer"></span>
+                <div class="legend">
+                    <span class="legend-item"><span class="legend-swatch" style="background:var(--ok)"></span>Forwarded or local</span>
+                    <span class="legend-item"><span class="legend-swatch" style="background:var(--cached)"></span>From cache</span>
+                    <span class="legend-item"><span class="legend-swatch" style="background:var(--blocked)"></span>Blocked</span>
+                </div>
+            </div>
+            <div class="card-body">
+                <TimelineChart Buckets="data.Timeline" />
+            </div>
+        </section>
+
+        <div class="grid grid-3">
+            <section class="card">
+                <div class="card-head"><h2>Answered by</h2></div>
+                <div class="card-body">
+                    <DonutChart Items="StatusItems()" Label="Queries by answer source" ColorOf="StatusColor" />
+                </div>
+            </section>
+            <section class="card">
+                <div class="card-head"><h2>Query types</h2></div>
+                <div class="card-body">
+                    <DonutChart Items="data.QueryTypes" Label="Queries by record type" />
+                </div>
+            </section>
+            <section class="card">
+                <div class="card-head"><h2>Server</h2></div>
+                <div class="card-body">
+                    @if (statistics is { } s)
+                    {
+                        <dl class="facts" style="margin:0">
+                            <dt>Running for</dt>
+                            <dd>@BrowserClock.Duration(DateTimeOffset.UtcNow - s.StartedAt)</dd>
+                            <dt>Requests</dt>
+                            <dd>@s.Requests.ToString("N0")</dd>
+                            <dt>Cache</dt>
+                            <dd>@s.CacheEntries.ToString("N0") entries · @CacheRatio(s) hits</dd>
+                            <dt>Average answer</dt>
+                            <dd>@data.AverageMilliseconds.ToString("0.0") ms</dd>
+                            <dt>Script errors</dt>
+                            <dd>
+                                @if (s.ScriptErrors == 0)
+                                {
+                                    <span class="badge badge-ok">none</span>
+                                }
+                                else
+                                {
+                                    <a class="badge badge-blocked" href="tools/trace">@s.ScriptErrors.ToString("N0")</a>
+                                }
+                            </dd>
+                        </dl>
+                    }
+                    else
+                    {
+                        <dl class="facts" style="margin:0">
+                            <dt>DNS server</dt>
+                            <dd>@(Host.Server is not null ? "Running" : Host.IsEnabled ? "Starting" : "In other processes")</dd>
+                            <dt>Average answer</dt>
+                            <dd>@data.AverageMilliseconds.ToString("0.0") ms</dd>
+                        </dl>
+                    }
+                </div>
+            </section>
+        </div>
+
+        <div class="grid grid-3">
+            <section class="card">
+                <div class="card-head"><h2>Top permitted domains</h2></div>
+                <BarList Items="data.TopPermitted" Tone="tone-ok" Href="@(name => "queries?domain=" + Uri.EscapeDataString(name))" />
+            </section>
+            <section class="card">
+                <div class="card-head"><h2>Top blocked domains</h2></div>
+                <BarList Items="data.TopBlocked" Tone="tone-blocked" EmptyText="No query was blocked in this time range." Href="@(name => "queries?domain=" + Uri.EscapeDataString(name))" />
+            </section>
+            <section class="card">
+                <div class="card-head"><h2>Top clients</h2></div>
+                <BarList Items="data.TopClients" Tone="tone-cached" Href="@(name => "queries?client=" + Uri.EscapeDataString(name))" />
+            </section>
+        </div>
+    </div>
+}
+
+@code {
+    private UserScope scope = UserScope.None;
+    private DashboardData? data;
+    private ModularServerStatistics? statistics;
+    private int hours = 24, bucketMinutes = 10, listCount, ruleCount;
+    private long listDomains;
+    private long lastLoad;
+    private bool pending;
+
+    protected override async Task OnInitializedAsync()
+    {
+        scope = await CurrentUser.GetScopeAsync();
+        Log.Updated += OnUpdated;
+        // The newest queries are still in the buffer of the DNS server; this stores and reads them.
+        try
+        {
+            await Log.RefreshAsync(flush: true);
+        }
+        catch (Exception)
+        {
+            // The dashboard shows what is in memory; the background reader reports store errors in the server log.
+        }
+        await LoadCountsAsync();
+        Load();
+    }
+
+    private async Task LoadCountsAsync()
+    {
+        List<SubscribedList> lists = await Data.Lists.GetAllAsync();
+        listCount = lists.Count(l => l.Enabled);
+        listDomains = lists.Where(l => l.Enabled).Sum(l => (long)l.EntryCount);
+        ruleCount = (await Data.Domains.GetAllAsync()).Count(r => r.Enabled);
+    }
+
+    private void Load()
+    {
+        bucketMinutes = hours switch { 1 => 1, 6 => 5, _ => 10 };
+        data = Log.GetDashboard(scope, hours, bucketMinutes);
+        statistics = scope.IsRestricted ? null : Host.Server?.GetStatistics();
+        lastLoad = Environment.TickCount64;
+    }
+
+    private void SetRange(int value)
+    {
+        hours = value;
+        Load();
+    }
+
+    // New records can arrive many times each second. The page reads them at most one time in two seconds.
+    private void OnUpdated()
+    {
+        if (pending) return;
+        pending = true;
+        _ = InvokeAsync(async () =>
+        {
+            long wait = 2000 - (Environment.TickCount64 - lastLoad);
+            if (wait > 0) await Task.Delay((int)wait);
+            pending = false;
+            scope = await CurrentUser.GetScopeAsync();
+            Load();
+            StateHasChanged();
+        });
+    }
+
+    private IReadOnlyList<NameCount> StatusItems() =>
+    [
+        new("Forwarded", data!.Forwarded),
+        new("Cache", data.Cached),
+        new("Local", data.Local),
+        new("Blocked", data.Blocked),
+        new("Other", Math.Max(0, data.Total - data.Forwarded - data.Cached - data.Local - data.Blocked)),
+    ];
+
+    private static string? StatusColor(string name) => name switch
+    {
+        "Forwarded" => "var(--ok)",
+        "Cache" => "var(--cached)",
+        "Local" => "var(--local)",
+        "Blocked" => "var(--blocked)",
+        _ => "var(--muted)",
+    };
+
+    private static string CacheRatio(ModularServerStatistics s) => s.CacheHits + s.CacheMisses == 0 ? "0%" : (s.CacheHits * 100.0 / (s.CacheHits + s.CacheMisses)).ToString("0") + "%";
+
+    public void Dispose() => Log.Updated -= OnUpdated;
+}

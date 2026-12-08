@@ -1,0 +1,180 @@
+﻿@page "/Account/Login"
+@layout Tedd.DNS.Web.Components.Layout.AuthLayout
+
+@using System.ComponentModel.DataAnnotations
+@using Microsoft.AspNetCore.Authentication
+@using Microsoft.AspNetCore.Identity
+@using Tedd.DNS.Web.Data
+@using Tedd.DNS.Web.Services
+
+@inject UserManager<ApplicationUser> UserManager
+@inject SignInManager<ApplicationUser> SignInManager
+@inject SettingsService Settings
+@inject ExternalSignIn External
+@inject ILogger<Login> Logger
+@inject IdentityRedirectManager RedirectManager
+
+<PageTitle>Sign in · Tedd.DNS</PageTitle>
+
+<h1 class="auth-title">Sign in</h1>
+<p class="auth-lead">Sign in to administer your DNS server.</p>
+
+<StatusMessage Message="@errorMessage" />
+
+@if (ShowPassword || ShowPasskey)
+{
+    <EditForm EditContext="editContext" method="post" OnSubmit="LoginUser" FormName="login" class="auth-form">
+        <DataAnnotationsValidator />
+        @if (ShowPassword)
+        {
+            <div class="field">
+                <label for="Input.UserName">User name</label>
+                <InputText @bind-Value="Input.UserName" id="Input.UserName" class="input" autocomplete="username webauthn" aria-required="true" autofocus />
+                <ValidationMessage For="() => Input.UserName" class="field-error" />
+            </div>
+            <div class="field">
+                <label for="Input.Password">Password</label>
+                <InputText type="password" @bind-Value="Input.Password" id="Input.Password" class="input" autocomplete="current-password" aria-required="true" />
+                <ValidationMessage For="() => Input.Password" class="field-error" />
+            </div>
+            <label class="check">
+                <InputCheckbox @bind-Value="Input.RememberMe" />
+                <span>Keep me signed in on this device</span>
+            </label>
+            <button type="submit" class="btn btn-primary btn-block">Sign in</button>
+        }
+        @if (ShowPasskey)
+        {
+            @if (ShowPassword)
+            {
+                <div class="auth-divider"><span>or</span></div>
+            }
+            <PasskeySubmit Operation="PasskeyOperation.Request" Name="Input.Passkey" EmailName="Input.UserName" class="btn btn-secondary btn-block">Sign in with a passkey</PasskeySubmit>
+        }
+    </EditForm>
+}
+
+@if (providers.Count > 0)
+{
+    @if (ShowPassword || ShowPasskey)
+    {
+        <div class="auth-divider"><span>or</span></div>
+    }
+    <form action="Account/PerformExternalLogin" method="post" class="auth-form">
+        <AntiforgeryToken />
+        <input type="hidden" name="ReturnUrl" value="@ReturnUrl" />
+        @foreach (ExternalProvider provider in providers)
+        {
+            <button type="submit" class="btn btn-secondary btn-block sso sso-@provider.Scheme.ToLowerInvariant()" name="provider" value="@provider.Scheme">Continue with @provider.DisplayName</button>
+        }
+    </form>
+}
+
+@code {
+    private string? errorMessage;
+    private EditContext editContext = default!;
+    private IReadOnlyList<ExternalProvider> providers = [];
+
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    [SupplyParameterFromForm]
+    private InputModel Input { get; set; } = default!;
+
+    [SupplyParameterFromQuery]
+    private string? ReturnUrl { get; set; }
+
+    /// <summary>"/Account/Login?local=1" shows the password form also when an administrator turned it off. This prevents a lockout when the external service fails.</summary>
+    [SupplyParameterFromQuery]
+    private string? Local { get; set; }
+
+    // Without an external service, the password is the only way in, so the form cannot be turned off then.
+    private bool ShowPassword => Settings.GetBoolean(UiConfigKeys.PasswordSignIn, true) || providers.Count == 0 || !string.IsNullOrEmpty(Local);
+    private bool ShowPasskey => Settings.GetBoolean(UiConfigKeys.PasskeySignIn, true);
+
+    protected override async Task OnInitializedAsync()
+    {
+        Input ??= new();
+        editContext = new EditContext(Input);
+        providers = External.Enabled;
+
+        if (HttpMethods.IsGet(HttpContext.Request.Method))
+        {
+            // A signed-in browser has no use for the form, and a form made for one session fails when that session ends.
+            if (HttpContext.User.Identity?.IsAuthenticated == true) RedirectManager.RedirectTo(ReturnUrl);
+
+            // Clear the existing external cookie to ensure a clean login process
+            await HttpContext.SignOutAsync(IdentityConstants.ExternalScheme);
+        }
+    }
+
+    public async Task LoginUser()
+    {
+        if (!string.IsNullOrEmpty(Input.Passkey?.Error))
+        {
+            errorMessage = $"Error: {Input.Passkey.Error}";
+            return;
+        }
+
+        SignInResult result;
+        ApplicationUser? user = null;
+        if (!string.IsNullOrEmpty(Input.Passkey?.CredentialJson))
+        {
+            if (!ShowPasskey)
+            {
+                errorMessage = "Error: Sign-in with a passkey is turned off.";
+                return;
+            }
+            // A passkey sign-in does not use the form fields.
+            result = await SignInManager.PasskeySignInAsync(Input.Passkey.CredentialJson);
+        }
+        else
+        {
+            if (!ShowPassword || !editContext.Validate()) return;
+            string name = Input.UserName.Trim();
+            user = await UserManager.FindByNameAsync(name);
+            // An e-mail address identifies the user too, if exactly one user has it.
+            if (user is null && name.Contains('@')) user = await UserManager.FindByEmailAsync(name);
+            // Each wrong password counts toward the temporary lockout of the account.
+            result = user is null ? SignInResult.Failed : await SignInManager.PasswordSignInAsync(user, Input.Password, Input.RememberMe, lockoutOnFailure: true);
+        }
+
+        if (result.Succeeded)
+        {
+            Logger.LogInformation("User {User} signed in.", user?.UserName ?? "(passkey)");
+            if (user is not null && await UserManager.FindByIdAsync(user.Id) is { } current)
+            {
+                current.LastSignIn = DateTimeOffset.UtcNow;
+                await UserManager.UpdateAsync(current);
+            }
+            RedirectManager.RedirectTo(ReturnUrl);
+        }
+        else if (result.RequiresTwoFactor)
+        {
+            RedirectManager.RedirectTo("Account/LoginWith2fa", new() { ["returnUrl"] = ReturnUrl, ["rememberMe"] = Input.RememberMe });
+        }
+        else if (result.IsLockedOut)
+        {
+            Logger.LogWarning("The account {User} is locked out.", user?.UserName);
+            RedirectManager.RedirectTo("Account/Lockout");
+        }
+        else
+        {
+            errorMessage = "Error: The user name or the password is not correct.";
+        }
+    }
+
+    private sealed class InputModel
+    {
+        [Required(ErrorMessage = "Enter your user name.")]
+        public string UserName { get; set; } = "";
+
+        [Required(ErrorMessage = "Enter your password.")]
+        [DataType(DataType.Password)]
+        public string Password { get; set; } = "";
+
+        public bool RememberMe { get; set; }
+
+        public PasskeyInputModel? Passkey { get; set; }
+    }
+}

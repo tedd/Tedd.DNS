@@ -1,0 +1,491 @@
+@page "/queries"
+@implements IDisposable
+
+@inject QueryLogIndex Log
+@inject UserContext CurrentUser
+@inject DnsData Data
+@inject BrowserClock Clock
+@inject ToastService Toasts
+
+<PageTitle>Query log · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Query log</h1>
+        <p class="page-lead">@(entries is not null && scope.IsRestricted ? "The DNS requests of your own devices, the newest first." : "The DNS requests that the server received, the newest first.")</p>
+    </div>
+    <div class="page-actions">
+        <Toggle Value="live" ValueChanged="SetLiveAsync" Title="Show new queries as they arrive. This works on the first page.">Live update</Toggle>
+        <button type="button" class="btn" disabled="@refreshing" @onclick="RefreshAsync">
+            @if (refreshing)
+            {
+                <span class="spinner" aria-hidden="true"></span>
+            }
+            else
+            {
+                <Icon Name="refresh" />
+            }
+            Refresh
+            @if (hasNewer)
+            {
+                <span class="badge badge-accent">new</span>
+            }
+        </button>
+    </div>
+</header>
+
+@if (entries is not null && scope.IsRestricted)
+{
+    <div class="alert">
+        <Icon Name="eye" />
+        <span>
+            You see the queries from your own addresses only:
+            <span class="mono">@(scope.Describe().Any() ? string.Join(", ", scope.Describe()) : "no address is assigned to you yet")</span>.
+        </span>
+    </div>
+}
+
+<div class="stack">
+    <section class="card" aria-label="Filter">
+        <div class="card-body filter-bar">
+            <div class="field filter-wide">
+                <label for="filter-domain">Domain</label>
+                <div class="search">
+                    <Icon Name="search" />
+                    <input id="filter-domain" class="input" type="search" autocomplete="off" spellcheck="false" placeholder="Part of a domain name" @bind="domainText" @bind:event="oninput" @bind:after="ApplyTypedFilterAsync" />
+                </div>
+            </div>
+            <div class="field">
+                <label for="filter-client">Client</label>
+                <input id="filter-client" class="input" type="search" autocomplete="off" spellcheck="false" placeholder="Start of an address" @bind="clientText" @bind:event="oninput" @bind:after="ApplyTypedFilterAsync" />
+            </div>
+            <div class="field">
+                <label for="filter-type">Record type</label>
+                <select id="filter-type" class="select" @bind="typeChoice" @bind:after="ApplyFilterAsync">
+                    <option value="">All types</option>
+                    @foreach (DnsRecordType type in DataDisplay.CommonTypes)
+                    {
+                        <option value="@type.ToMnemonic()">@type.ToMnemonic()</option>
+                    }
+                </select>
+            </div>
+            <div class="field">
+                <label for="filter-status">Status</label>
+                <select id="filter-status" class="select" @bind="statusChoice" @bind:after="ApplyFilterAsync">
+                    <option value="">All</option>
+                    <option value="@StatusBlocked">Blocked (all kinds)</option>
+                    <option value="@StatusPermitted">Answered (not blocked)</option>
+                    @foreach (DnsQueryStatus status in DataDisplay.Statuses)
+                    {
+                        <option value="@status">@DataDisplay.StatusLabel(status)</option>
+                    }
+                </select>
+            </div>
+            <div class="field">
+                <label for="filter-range">Time</label>
+                <select id="filter-range" class="select" @bind="rangeChoice" @bind:after="ApplyFilterAsync">
+                    <option value="">All in memory</option>
+                    <option value="15">Last 15 minutes</option>
+                    <option value="60">Last hour</option>
+                    <option value="360">Last 6 hours</option>
+                    <option value="1440">Last 24 hours</option>
+                    <option value="@RangeCustom">From … to …</option>
+                </select>
+            </div>
+            @if (rangeChoice == RangeCustom)
+            {
+                <div class="field">
+                    <label for="filter-from">From</label>
+                    <input id="filter-from" class="input" type="datetime-local" @bind="customFrom" @bind:after="ApplyFilterAsync" />
+                </div>
+                <div class="field">
+                    <label for="filter-to">To</label>
+                    <input id="filter-to" class="input" type="datetime-local" @bind="customTo" @bind:after="ApplyFilterAsync" />
+                </div>
+            }
+            @if (HasFilter)
+            {
+                <div class="filter-actions">
+                    <button type="button" class="btn btn-ghost" @onclick="ClearFilterAsync"><Icon Name="x" /> Clear the filter</button>
+                </div>
+            }
+        </div>
+    </section>
+
+    <section class="card">
+        @if (entries is null)
+        {
+            <div class="card-body"><div class="skeleton" style="height:14rem"></div></div>
+        }
+        else if (entries.Count == 0)
+        {
+            @if (HasFilter)
+            {
+                <EmptyState Icon="filter" Title="No query matches the filter" Text="Change the filter, or look at all queries.">
+                    <button type="button" class="btn btn-primary" @onclick="ClearFilterAsync">Clear the filter</button>
+                </EmptyState>
+            }
+            else
+            {
+                <EmptyState Icon="list" Title="No query yet" Text="@(scope.IsRestricted ? "No request from your addresses is in the log. Make sure that your device uses this server as its DNS server." : "Set this server as the DNS server of a device or of your router. The requests then show here.")">
+                    <button type="button" class="btn btn-primary" disabled="@refreshing" @onclick="RefreshAsync"><Icon Name="refresh" /> Refresh</button>
+                </EmptyState>
+            }
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table class="table table-compact table-lg">
+                    <thead>
+                        <tr>
+                            <th>Time</th>
+                            <th>Type</th>
+                            <th>Domain</th>
+                            <th>Client</th>
+                            <th>Status</th>
+                            <th>Protocol</th>
+                            <th class="num">Answer time</th>
+                            <th>Response</th>
+                            @if (isAdmin)
+                            {
+                                <th><span class="sr-only">Actions</span></th>
+                            }
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (QueryEntry entry in entries)
+                        {
+                            string client = entry.Client.ToString();
+                            <tr class="@(entry.IsBlocked ? "row-blocked" : "")" @key="entry.Sequence">
+                                <td class="nowrap mono">@Clock.Format(entry.Time)</td>
+                                <td>@entry.Type.ToMnemonic()</td>
+                                <td class="cell-domain"><button type="button" class="link-btn" title="Show only this domain" @onclick="() => FilterDomainAsync(entry.Domain)">@entry.Domain</button></td>
+                                <td class="mono nowrap"><button type="button" class="link-btn" title="Show only this client" @onclick="() => FilterClientAsync(client)">@client</button></td>
+                                <td><span class="badge @DataDisplay.StatusBadge(entry.Status)" title="@DataDisplay.StatusHelp(entry.Status)">@DataDisplay.StatusLabel(entry.Status)</span></td>
+                                <td>@DataDisplay.ProtocolLabel(entry.Protocol)</td>
+                                <td class="num">@entry.ElapsedMilliseconds.ToString("0.0") ms</td>
+                                <td class="nowrap">@(entry.ResponseCode is { } code ? code.ToMnemonic() : "–")</td>
+                                @if (isAdmin)
+                                {
+                                    <td class="actions">
+                                        <button type="button" class="btn btn-ghost btn-sm" disabled="@busy" title="Add a deny rule for exactly this domain" aria-label="@($"Block {entry.Domain}")" @onclick="() => AddRuleAsync(entry, DomainKind.Deny)"><Icon Name="ban" /> Block</button>
+                                        <button type="button" class="btn btn-ghost btn-sm" disabled="@busy" title="Add an allow rule for exactly this domain" aria-label="@($"Allow {entry.Domain}")" @onclick="() => AddRuleAsync(entry, DomainKind.Allow)"><Icon Name="check" /> Allow</button>
+                                    </td>
+                                }
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+        @if (entries is not null)
+        {
+            <div class="card-foot">
+                <span>The page reads the newest @Log.Capacity.ToString("N0") queries, which the web interface keeps in memory.</span>
+                <label class="row" style="gap:.4rem">
+                    <span>Rows</span>
+                    <select class="select input-sm" style="width:auto" @bind="pageSize" @bind:after="ApplyFilterAsync">
+                        <option value="25">25</option>
+                        <option value="50">50</option>
+                        <option value="100">100</option>
+                        <option value="250">250</option>
+                    </select>
+                </label>
+                <Pager Page="page" PageSize="pageSize" Total="total" PageChanged="SetPageAsync" />
+            </div>
+        }
+    </section>
+</div>
+
+@code {
+    private const string StatusBlocked = "blocked", StatusPermitted = "permitted", RangeCustom = "custom";
+    private const string RuleComment = "Added from the query log";
+
+    private UserScope scope = UserScope.None;
+    private bool isAdmin, live = true, refreshing, busy, hasNewer, pending, disposed;
+    private List<QueryEntry>? entries;
+    private int total, page, pageSize = 50;
+    private long lastLoad;
+
+    private string domainText = "", clientText = "", typeChoice = "", statusChoice = "", rangeChoice = "";
+    private DateTime? customFrom, customTo;
+    private (string? Domain, string? Client) appliedQuery;
+    private CancellationTokenSource? typing;
+
+    /// <summary>A domain filter from a link, for example from the dashboard.</summary>
+    [SupplyParameterFromQuery(Name = "domain")]
+    public string? QueryDomain { get; set; }
+
+    /// <summary>A client filter from a link.</summary>
+    [SupplyParameterFromQuery(Name = "client")]
+    public string? QueryClient { get; set; }
+
+    private bool HasFilter => !string.IsNullOrWhiteSpace(domainText) || !string.IsNullOrWhiteSpace(clientText) || typeChoice.Length > 0 || statusChoice.Length > 0 || rangeChoice.Length > 0;
+
+    protected override async Task OnInitializedAsync()
+    {
+        ApplyQuery();
+        isAdmin = await CurrentUser.IsAdminAsync();
+        Log.Updated += OnUpdated;
+        Clock.Changed += OnClockChanged;
+        // The newest queries are still in the buffer of the DNS server; this stores and reads them.
+        try
+        {
+            await Log.RefreshAsync(flush: true);
+        }
+        catch (Exception)
+        {
+            // The page shows what is in memory; the background reader reports store errors in the server log.
+        }
+        await LoadAsync();
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        // A link to this page with another filter, used while the page is open.
+        if (entries is null || appliedQuery == (QueryDomain, QueryClient)) return;
+        ApplyQuery();
+        await LoadAsync();
+    }
+
+    private void ApplyQuery()
+    {
+        appliedQuery = (QueryDomain, QueryClient);
+        domainText = QueryDomain?.Trim() ?? "";
+        clientText = QueryClient?.Trim() ?? "";
+        page = 0;
+    }
+
+    private QueryFilter BuildFilter()
+    {
+        DateTimeOffset? from = null, to = null;
+        if (rangeChoice == RangeCustom)
+        {
+            // The browser gives the two times in its own time zone, without an offset.
+            if (customFrom is { } start) from = new DateTimeOffset(DateTime.SpecifyKind(start, DateTimeKind.Unspecified), Clock.Offset);
+            if (customTo is { } end) to = new DateTimeOffset(DateTime.SpecifyKind(end, DateTimeKind.Unspecified), Clock.Offset);
+        }
+        else if (int.TryParse(rangeChoice, out int minutes))
+        {
+            from = DateTimeOffset.UtcNow.AddMinutes(-minutes);
+        }
+        IReadOnlyCollection<DnsQueryStatus>? status = statusChoice switch
+        {
+            "" => null,
+            StatusBlocked => DataDisplay.BlockedStatuses,
+            StatusPermitted => DataDisplay.PermittedStatuses,
+            _ => Enum.TryParse(statusChoice, out DnsQueryStatus one) ? [one] : null,
+        };
+        return new QueryFilter(domainText, clientText, DnsMnemonics.TryParseRecordType(typeChoice, out DnsRecordType type) ? type : null, status, from, to);
+    }
+
+    /// <summary>Reads one page of the log. The scope of the user is read for each call, so a change by an administrator applies at once.</summary>
+    private async Task<List<QueryEntry>> QueryAsync(QueryFilter filter)
+    {
+        scope = await CurrentUser.GetScopeAsync();
+        List<QueryEntry> result = Log.Query(scope, filter, page * pageSize, pageSize, out total);
+        return result;
+    }
+
+    private async Task LoadAsync()
+    {
+        QueryFilter filter = BuildFilter();
+        List<QueryEntry> result = await QueryAsync(filter);
+        if (result.Count == 0 && total > 0)
+        {
+            // The page number is behind the last page, because the filter now matches fewer queries.
+            page = (total - 1) / pageSize;
+            result = await QueryAsync(filter);
+        }
+        entries = result;
+        lastLoad = Environment.TickCount64;
+        hasNewer = false;
+    }
+
+    // New records can arrive many times each second. The page reads them at most one time in two seconds, and only on the first page.
+    private void OnUpdated()
+    {
+        if (pending) return;
+        pending = true;
+        _ = InvokeAsync(async () =>
+        {
+            try
+            {
+                long wait = 2000 - (Environment.TickCount64 - lastLoad);
+                if (wait > 0) await Task.Delay((int)wait);
+                pending = false;
+                if (disposed) return;
+                if (live && page == 0) await LoadAsync();
+                else hasNewer = true;
+                StateHasChanged();
+            }
+            catch (Exception)
+            {
+                // The next record starts a new read.
+                pending = false;
+            }
+        });
+    }
+
+    private void OnClockChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private async Task SetLiveAsync(bool value)
+    {
+        live = value;
+        if (live && page == 0) await LoadAsync();
+    }
+
+    private async Task RefreshAsync()
+    {
+        if (refreshing) return;
+        refreshing = true;
+        try
+        {
+            await Log.RefreshAsync(flush: true);
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The query log could not be read from the store: " + e.Message);
+        }
+        finally
+        {
+            refreshing = false;
+        }
+        await LoadAsync();
+    }
+
+    // ----- Filter -----
+
+    private async Task ApplyFilterAsync()
+    {
+        page = 0;
+        await LoadAsync();
+    }
+
+    /// <summary>Applies a text filter a short time after the last key, so that fast typing does not read the log for each letter.</summary>
+    private async Task ApplyTypedFilterAsync()
+    {
+        typing?.Cancel();
+        typing?.Dispose();
+        CancellationTokenSource current = typing = new CancellationTokenSource();
+        try
+        {
+            await Task.Delay(250, current.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        await ApplyFilterAsync();
+    }
+
+    private Task FilterDomainAsync(string domain)
+    {
+        domainText = domain;
+        return ApplyFilterAsync();
+    }
+
+    private Task FilterClientAsync(string client)
+    {
+        clientText = client;
+        return ApplyFilterAsync();
+    }
+
+    private Task ClearFilterAsync()
+    {
+        domainText = clientText = typeChoice = statusChoice = rangeChoice = "";
+        customFrom = customTo = null;
+        return ApplyFilterAsync();
+    }
+
+    private async Task SetPageAsync(int value)
+    {
+        page = Math.Max(0, value);
+        await LoadAsync();
+    }
+
+    // ----- Rules from a row (administrator) -----
+
+    /// <summary>
+    /// Makes an exact rule for the domain of a row, for the groups of the client of that row. Allow wins over deny in the
+    /// blocking script, so a deny rule also turns off an exact allow rule for the same domain, and the reverse.
+    /// </summary>
+    private async Task AddRuleAsync(QueryEntry entry, DomainKind kind)
+    {
+        if (busy) return;
+        busy = true;
+        try
+        {
+            if (!await CurrentUser.IsAdminAsync())
+            {
+                isAdmin = false;
+                Toasts.Error("Only an administrator can change the rules.");
+                return;
+            }
+            if (DnsData.NormalizeDomainRule(entry.Domain, DomainMatch.Exact, out string? error) is not { } domain)
+            {
+                Toasts.Error($"No rule was made for \"{entry.Domain}\": {error}");
+                return;
+            }
+
+            List<DnsGroup> groups = await Data.GetGroupsAsync();
+            // A client that is not in the client list, or has no group, uses the default group for the new rule.
+            DnsClientEntry? client = DataClientActivity.FindEntry(await Data.Clients.GetAllAsync(), entry.Client);
+            List<string> groupIds = [.. groups.Select(g => g.Id).Where(id => client?.GroupIds.Contains(id) == true)];
+            if (groupIds.Count == 0) groupIds = [DnsGroup.DefaultId];
+
+            List<DomainRule> rules = await Data.Domains.GetAllAsync();
+            List<DomainRule> exact = [.. rules.Where(r => r.Match == DomainMatch.Exact && string.Equals(r.Domain, domain, StringComparison.OrdinalIgnoreCase))];
+            int turnedOff = 0;
+            foreach (DomainRule opposite in exact.Where(r => r.Kind != kind && r.Enabled && r.GroupIds.Any(groupIds.Contains)))
+            {
+                opposite.Enabled = false;
+                await Data.Domains.SaveAsync(opposite);
+                turnedOff++;
+            }
+            DomainRule? same = exact.FirstOrDefault(r => r.Kind == kind);
+            if (same is null)
+            {
+                await Data.Domains.SaveAsync(new DomainRule { Domain = domain, Kind = kind, Match = DomainMatch.Exact, Comment = RuleComment, GroupIds = groupIds });
+            }
+            else if (!same.Enabled || groupIds.Any(id => !same.GroupIds.Contains(id)))
+            {
+                same.Enabled = true;
+                same.GroupIds = [.. groups.Select(g => g.Id).Where(id => same.GroupIds.Contains(id) || groupIds.Contains(id))];
+                await Data.Domains.SaveAsync(same);
+            }
+            else if (turnedOff == 0)
+            {
+                Toasts.Show($"{(kind == DomainKind.Deny ? "A deny" : "An allow")} rule for {domain} exists already.");
+                return;
+            }
+            await Data.RebuildRuntimeAsync();
+
+            string names = (groupIds.Count == 1 ? "group " : "groups ") + string.Join(", ", groups.Where(g => groupIds.Contains(g.Id)).Select(g => g.Name));
+            string message = kind == DomainKind.Deny ? $"{domain} is blocked now for the {names}." : $"{domain} is allowed now for the {names}.";
+            if (turnedOff > 0) message += kind == DomainKind.Deny ? " The allow rule for this domain was turned off." : " The deny rule for this domain was turned off.";
+            // A deny rule has no effect while an allow expression of the same groups matches the name.
+            if (kind == DomainKind.Deny && rules.FirstOrDefault(r => r.Enabled && r.Kind == DomainKind.Allow && r.Match == DomainMatch.Regex && r.GroupIds.Any(groupIds.Contains) && DataBlocking.Matches(r, domain, out _)) is { } winner)
+                Toasts.Error($"{message} But the allow rule \"{DataBlocking.DescribeRule(winner)}\" still permits it; change that rule on the page Domains.");
+            else
+                Toasts.Show(message);
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The rule was not stored: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    public void Dispose()
+    {
+        disposed = true;
+        Log.Updated -= OnUpdated;
+        Clock.Changed -= OnClockChanged;
+        typing?.Cancel();
+        typing?.Dispose();
+    }
+}

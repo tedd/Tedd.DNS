@@ -1,0 +1,23 @@
+@page "/Error"
+@layout Tedd.DNS.Web.Components.Layout.AuthLayout
+@attribute [AllowAnonymous]
+@using System.Diagnostics
+
+<PageTitle>Error · Tedd.DNS</PageTitle>
+
+<h1 class="auth-title">An error occurred</h1>
+<p class="auth-lead">The server could not complete the request. The log of the server has the details.</p>
+@if (!string.IsNullOrEmpty(RequestId))
+{
+    <p class="field-hint">Request identifier: <code>@RequestId</code></p>
+}
+<a class="btn btn-secondary btn-block" href="">Back to the dashboard</a>
+
+@code {
+    [CascadingParameter]
+    private HttpContext? HttpContext { get; set; }
+
+    private string? RequestId { get; set; }
+
+    protected override void OnInitialized() => RequestId = Activity.Current?.Id ?? HttpContext?.TraceIdentifier;
+}

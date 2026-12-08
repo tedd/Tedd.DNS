@@ -1,0 +1,107 @@
+using System.Data.Common;
+using System.Text;
+using Tedd.DNS.Modules.Sql;
+
+namespace Tedd.DNS.Modules.SqlServer;
+
+/// <summary>
+/// The Transact-SQL of SQL Server. Names, keys, and list values have the collation <c>Latin1_General_100_BIN2</c>, which
+/// compares UTF-16 code units (ordinal).
+/// </summary>
+internal sealed class SqlServerDialect : SqlDialect
+{
+    public static readonly SqlServerDialect Instance = new();
+
+    private const string BinaryCollation = "Latin1_General_100_BIN2";
+
+    // The server permits 2100. The driver uses some of them for its own call.
+    public override int MaxParameters => 2000;
+
+    // SQL Server ignores spaces at the end in '=' and in unique indexes, also with a binary collation.
+    public override bool IgnoresTrailingSpaces => true;
+
+    public override string QuoteIdentifier(string identifier) => $"[{identifier}]";
+
+    protected override string ColumnType(SqlColumn column) => column.Type switch
+    {
+        SqlColumnType.Identity => "BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY",
+        SqlColumnType.Name => $"NVARCHAR({column.Length}) COLLATE {BinaryCollation}",
+        SqlColumnType.BinaryText => $"NVARCHAR(MAX) COLLATE {BinaryCollation}",
+        SqlColumnType.Blob => "VARBINARY(MAX)",
+        SqlColumnType.Int32 => "INT",
+        SqlColumnType.Int64 => "BIGINT",
+        SqlColumnType.Boolean => "BIT",
+        _ => "NVARCHAR(MAX)",
+    };
+
+    public override IReadOnlyList<string> CreateTable(SqlTable table)
+    {
+        // One statement makes the table with its indexes, so another server never sees a table without them.
+        StringBuilder sql = new();
+        sql.Append("IF OBJECT_ID(N'").Append(QuoteIdentifier(table.Name)).Append("', N'U') IS NULL CREATE TABLE ").Append(QuoteIdentifier(table.Name)).Append(" (");
+        AppendColumnDefinitions(sql, table);
+        foreach (SqlIndex index in table.Indexes)
+        {
+            sql.Append(index.Unique ? ", CONSTRAINT " : ", INDEX ").Append(QuoteIdentifier(index.Name)).Append(index.Unique ? " UNIQUE NONCLUSTERED (" : " NONCLUSTERED (");
+            AppendColumns(sql, index.Columns);
+            sql.Append(')');
+        }
+        return [sql.Append(')').ToString()];
+    }
+
+    public override string Limit(string select, int rows) => $"SELECT TOP ({rows}) {select["SELECT ".Length..]}";
+
+    public override void ConfigureParameter(DbParameter parameter, SqlColumnType type)
+    {
+        // A fixed size gives one cached plan for each statement, and not one for each text length.
+        if (parameter.Value is string text) parameter.Size = text.Length <= 4000 ? 4000 : -1;
+        else if (parameter.Value is byte[] octets) parameter.Size = octets.Length <= 8000 ? 8000 : -1;
+    }
+
+    // INSERT ... SELECT with ORDER BY is the form for which SQL Server assigns the identity values in the given order.
+    public override string InsertRows(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, int rows)
+    {
+        StringBuilder sql = new();
+        AppendInsertHead(sql, table, sharedColumns, rowColumns);
+        sql.Append(" SELECT ");
+        AppendColumns(sql, sharedColumns.Concat(rowColumns), "s.");
+        sql.Append(" FROM (VALUES ");
+        AppendRows(sql, sharedColumns, rowColumns, rows, static row => row.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        sql.Append(") AS s ([n], ");
+        AppendColumns(sql, sharedColumns.Concat(rowColumns));
+        sql.Append(") ORDER BY s.[n]");
+        return sql.ToString();
+    }
+
+    public override string Upsert(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, IReadOnlyList<string> keyColumns, int rows)
+    {
+        string[] columns = [.. sharedColumns, .. rowColumns];
+        StringBuilder sql = new();
+        // HOLDLOCK keeps the key range locked between the search and the insert.
+        sql.Append("MERGE ").Append(QuoteIdentifier(table)).Append(" WITH (HOLDLOCK) AS t USING (VALUES ");
+        AppendRows(sql, sharedColumns, rowColumns, rows, null);
+        sql.Append(") AS s (");
+        AppendColumns(sql, columns);
+        sql.Append(") ON ");
+        for (int i = 0; i < keyColumns.Count; i++)
+        {
+            if (i > 0) sql.Append(" AND ");
+            // The key columns are name columns. The explicit collation keeps the comparison binary, whatever collation the
+            // database gives to the values of the source.
+            sql.Append("t.").Append(QuoteIdentifier(keyColumns[i])).Append(" = s.").Append(QuoteIdentifier(keyColumns[i])).Append(" COLLATE ").Append(BinaryCollation);
+        }
+        bool first = true;
+        foreach (string column in columns.Except(keyColumns))
+        {
+            sql.Append(first ? " WHEN MATCHED THEN UPDATE SET " : ", ");
+            first = false;
+            sql.Append("t.").Append(QuoteIdentifier(column)).Append(" = s.").Append(QuoteIdentifier(column));
+        }
+        sql.Append(" WHEN NOT MATCHED THEN INSERT (");
+        AppendColumns(sql, columns);
+        sql.Append(") VALUES (");
+        AppendColumns(sql, columns, "s.");
+        sql.Append(");");
+        return sql.ToString();
+    }
+}

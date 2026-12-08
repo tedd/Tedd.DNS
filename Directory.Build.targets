@@ -1,0 +1,6 @@
+<Project>
+  <!-- The readme of the NuGet packages. It describes the libraries only and uses absolute links. -->
+  <ItemGroup Condition="'$(IsPackable)' == 'true'">
+    <None Include="$(MSBuildThisFileDirectory)src/NUGET.md" Pack="true" PackagePath="README.md" Visible="false" />
+  </ItemGroup>
+</Project>

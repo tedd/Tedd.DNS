@@ -1,0 +1,75 @@
+﻿@page "/Account/Manage/Disable2fa"
+
+@using Microsoft.AspNetCore.Identity
+@using Tedd.DNS.Web.Data
+
+@inject UserManager<ApplicationUser> UserManager
+@inject SignInManager<ApplicationUser> SignInManager
+@inject IdentityRedirectManager RedirectManager
+@inject ILogger<Disable2fa> Logger
+
+<PageTitle>Turn off two-factor authentication · Tedd.DNS</PageTitle>
+
+<h2>Turn off two-factor authentication</h2>
+<StatusMessage />
+
+<div class="alert alert-warn" role="alert">
+    <Icon Name="alert" />
+    <span>
+        <strong>After this, your password alone is enough to sign in.</strong>
+        The key in your authenticator app stays valid, so you can turn two-factor authentication on again without a new setup.
+        To make the key invalid too, <a href="Account/Manage/ResetAuthenticator">reset the authenticator key</a>.
+    </span>
+</div>
+
+<form @formname="disable-2fa" @onsubmit="OnSubmitAsync" method="post" class="row">
+    <AntiforgeryToken />
+    <button class="btn btn-danger" type="submit">Turn off two-factor authentication</button>
+    <a class="btn btn-ghost" href="Account/Manage/TwoFactorAuthentication">Cancel</a>
+</form>
+
+@code {
+    private ApplicationUser? user;
+
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    protected override async Task OnInitializedAsync()
+    {
+        user = await UserManager.GetUserAsync(HttpContext.User);
+        if (user is null)
+        {
+            RedirectManager.RedirectToInvalidUser(UserManager, HttpContext);
+            return;
+        }
+
+        if (HttpMethods.IsGet(HttpContext.Request.Method) && !await UserManager.GetTwoFactorEnabledAsync(user))
+        {
+            throw new InvalidOperationException("Cannot disable 2FA for user as it's not currently enabled.");
+        }
+    }
+
+    private async Task OnSubmitAsync()
+    {
+        if (user is null)
+        {
+            RedirectManager.RedirectToInvalidUser(UserManager, HttpContext);
+            return;
+        }
+
+        var disable2faResult = await UserManager.SetTwoFactorEnabledAsync(user, false);
+        if (!disable2faResult.Succeeded)
+        {
+            throw new InvalidOperationException("Unexpected error occurred disabling 2FA.");
+        }
+        // The change gave the account a new security stamp, which ends its sessions. This one stays.
+        await SignInManager.RefreshSignInAsync(user);
+
+        var userId = await UserManager.GetUserIdAsync(user);
+        Logger.LogInformation("User with ID '{UserId}' has disabled 2fa.", userId);
+        RedirectManager.RedirectToWithStatus(
+            "Account/Manage/TwoFactorAuthentication",
+            "2fa has been disabled. You can reenable 2fa when you setup an authenticator app",
+            HttpContext);
+    }
+}

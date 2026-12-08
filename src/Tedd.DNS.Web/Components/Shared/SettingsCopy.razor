@@ -1,0 +1,31 @@
+@* A value that the user copies to another program: a read-only field with a copy button. *@
+@using Tedd.DNS.Web.Services
+@inject IJSRuntime JS
+@inject ToastService Toasts
+
+<div class="input-group">
+    <input class="input mono" readonly value="@Value" aria-label="@Label" />
+    <button type="button" class="btn" @onclick="CopyAsync" disabled="@string.IsNullOrEmpty(Value)" title="Copy to the clipboard"><Icon Name="copy" /> Copy</button>
+</div>
+
+@code {
+    // The clipboard is not available on a page without HTTPS; the user then selects the text in the field.
+    private const string Refused = "The browser did not permit the copy. Select the text in the field and copy it yourself.";
+
+    [Parameter, EditorRequired] public string Value { get; set; } = "";
+    /// <summary>The accessible name of the field.</summary>
+    [Parameter, EditorRequired] public string Label { get; set; } = "";
+
+    private async Task CopyAsync()
+    {
+        try
+        {
+            if (await JS.InvokeAsync<bool>("teddDns.copy", Value)) Toasts.Show("Copied to the clipboard.");
+            else Toasts.Error(Refused);
+        }
+        catch (Exception e) when (e is JSException or JSDisconnectedException or OperationCanceledException)
+        {
+            Toasts.Error(Refused);
+        }
+    }
+}

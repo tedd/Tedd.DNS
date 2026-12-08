@@ -1,0 +1,453 @@
+@page "/settings/dns"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@inherits SettingsPageBase
+
+<SettingsPage Title="DNS" Icon="globe" Lead="Where this server sends the questions that it cannot answer itself, which domains go to other servers, and the limits that protect the server.">
+    <SettingsScriptNotice Script="forward" Effect="No question goes to the upstream servers, and the conditional forwarding has no effect, until the script is on again." />
+    <SettingsScriptNotice Script="ratelimit" Effect="The rate limit has no effect until the script is on again." />
+
+    <SettingsCard Title="Upstream DNS servers" Icon="server" Sub="The resolvers that answer the questions for names on the internet."
+                  Dirty="upstreamDraft.IsDirty" Busy="Busy" ChangedElsewhere="upstreamDraft.ChangedElsewhere" OnSave="SaveUpstreamsAsync" OnDiscard="() => Discard(upstreamDraft)">
+        <div class="settings-note">
+            <p>
+                Select the servers of one or more public resolvers, or add the address of another server below. For most networks, the two IPv4 addresses of one resolver are enough.
+            </p>
+            <ul class="muted">
+                <li><strong>IPv6:</strong> select these only if this server has an IPv6 connection to the internet.</li>
+                <li><strong>TLS</strong> and <strong>HTTPS</strong> encrypt the questions on the way to the resolver. They are slower for the first question.</li>
+                <li>An HTTPS server has a host name, and this computer must find the address of that name without this DNS server. If this computer uses itself as its only DNS server, select TLS and not HTTPS.</li>
+            </ul>
+        </div>
+        <div class="settings-resolvers">
+            @foreach (SettingsResolver resolver in SettingsDnsRules.Resolvers)
+            {
+                <div class="settings-resolver @(resolver.All.Any(IsSelected) ? "on" : "")">
+                    <div class="settings-resolver-name">@resolver.Name</div>
+                    <div class="settings-resolver-text">@resolver.Text</div>
+                    @foreach ((string kind, string[] entries) in Groups(resolver))
+                    {
+                        <div class="settings-resolver-group">
+                            <span class="settings-resolver-kind">@kind</span>
+                            <div class="settings-resolver-choices">
+                                @foreach (string entry in entries)
+                                {
+                                    <label class="check" title="@entry">
+                                        <input type="checkbox" checked="@IsSelected(entry)" @onchange="e => Toggle(entry, e.Value is true)" />
+                                        <span class="mono">@ShortName(entry)</span>
+                                    </label>
+                                }
+                            </div>
+                        </div>
+                    }
+                </div>
+            }
+        </div>
+        <SettingsRow Name="Another server" For="dns-custom" Error="@newServerError">
+            <HelpContent>
+                The address of a DNS server, for example of your internet provider or of a resolver in your network. Forms: <code>192.0.2.1</code>, <code>192.0.2.1:5353</code>, <code>[2001:db8::1]:53</code>, <code>tcp://192.0.2.1</code>,
+                <code>tls://192.0.2.1#dns.example</code> (the name is the one in the certificate), <code>https://dns.example/dns-query</code>.
+            </HelpContent>
+            <ChildContent>
+                <form class="input-group" @onsubmit="AddServers">
+                    <input id="dns-custom" class="input mono @(newServerError is null ? "" : "invalid")" placeholder="192.0.2.1" autocomplete="off" spellcheck="false" @bind="newServer" @bind:event="oninput" />
+                    <button type="submit" class="btn" disabled="@string.IsNullOrWhiteSpace(newServer)"><Icon Name="plus" /> Add</button>
+                </form>
+            </ChildContent>
+        </SettingsRow>
+        <SettingsRow Name="Servers in use" Key="@DnsConfigKeys.Upstreams" Error="@upstreams.Error">
+            <HelpContent>
+                The first server gets each question. The next one is used when a server does not answer in time or answers with an error. HTTPS servers are used after all other servers.
+                A change empties the answer cache.
+            </HelpContent>
+            <ChildContent>
+                @if (servers.Count == 0)
+                {
+                    <div class="alert alert-warn" style="margin:0"><Icon Name="alert" /><span>No server is selected. Select at least one.</span></div>
+                }
+                else
+                {
+                    <ol class="settings-list">
+                        @for (int i = 0; i < servers.Count; i++)
+                        {
+                            int index = i;
+                            string server = servers[i];
+                            string? error = SettingsDnsRules.ValidateServer(server);
+                            <li class="settings-list-item @(error is null ? "" : "invalid")" title="@error">
+                                <span class="settings-list-order">@(index + 1)</span>
+                                <span class="mono">@server</span>
+                                @if (error is not null)
+                                {
+                                    <span class="badge badge-blocked">Not valid</span>
+                                }
+                                else
+                                {
+                                    <span class="badge badge-muted hide-narrow">@(SettingsDnsRules.ResolverOf(server) ?? "Custom")</span>
+                                    <span class="badge @(SettingsDnsRules.ServerTransport(server) is "TLS" or "HTTPS" ? "badge-ok" : "badge-muted")">@SettingsDnsRules.ServerTransport(server)</span>
+                                }
+                                <button type="button" class="btn btn-ghost btn-icon btn-sm" disabled="@(index == 0)" @onclick="() => Move(index, -1)" title="Use earlier" aria-label="Move @server up"><Icon Name="chevron-left" Class="settings-up" /></button>
+                                <button type="button" class="btn btn-ghost btn-icon btn-sm" disabled="@(index == servers.Count - 1)" @onclick="() => Move(index, 1)" title="Use later" aria-label="Move @server down"><Icon Name="chevron-right" Class="settings-up" /></button>
+                                <button type="button" class="btn btn-ghost btn-icon btn-sm" @onclick="() => RemoveServer(index)" title="Remove" aria-label="Remove @server"><Icon Name="x" /></button>
+                            </li>
+                        }
+                    </ol>
+                }
+            </ChildContent>
+        </SettingsRow>
+    </SettingsCard>
+
+    <SettingsCard Title="Conditional forwarding" Icon="network" Sub="Send the questions for some domains to other DNS servers."
+                  Dirty="forwardDraft.IsDirty" Busy="Busy" ChangedElsewhere="forwardDraft.ChangedElsewhere" OnSave="SaveForwardingAsync" OnDiscard="() => Discard(forwardDraft)">
+        <div class="settings-note">
+            <p>
+                A question for the domain of a rule, or for a name below it, goes to the servers of the rule and not to the upstream servers. Use this for the names of your own network,
+                for example <code>home.lan</code> or <code>fritz.box</code> with the address of your router, so that the query log can show device names.
+                For the reverse lookup of the addresses 192.168.1.x, the domain is <code>1.168.192.in-addr.arpa</code>.
+            </p>
+            <p class="muted">If two rules match, the rule with the longer domain is used. Blocking and the local DNS records come before these rules.</p>
+            <span class="setting-key">@UiConfigKeys.ConditionalForwarding</span>
+        </div>
+        @if (rules.Exists(r => r.IsRule))
+        {
+            <div class="settings-rules">
+                <div class="settings-rule settings-rule-head"><span>Domain</span><span>DNS servers, with commas between them</span><span></span></div>
+                @foreach (SettingsForwardLine rule in rules.Where(r => r.IsRule))
+                {
+                    <div class="settings-rule" @key="rule">
+                        <input class="input mono settings-rule-domain @(rule.Error is null ? "" : "invalid")" placeholder="home.lan" aria-label="Domain" autocomplete="off" spellcheck="false"
+                               @bind="rule.Domain" @bind:event="oninput" @bind:after="SyncRules" />
+                        <input class="input mono @(rule.Error is null ? "" : "invalid")" placeholder="192.168.1.1" aria-label="DNS servers" autocomplete="off" spellcheck="false"
+                               @bind="rule.Servers" @bind:event="oninput" @bind:after="SyncRules" />
+                        <button type="button" class="btn btn-ghost btn-icon" @onclick="() => RemoveRule(rule)" title="Remove this rule" aria-label="Remove the rule for @rule.Domain"><Icon Name="trash" /></button>
+                        @if (rule.Error is not null)
+                        {
+                            <div class="field-error" role="alert">@rule.Error</div>
+                        }
+                    </div>
+                }
+            </div>
+        }
+        else
+        {
+            <EmptyState Icon="network" Title="No rule" Text="All questions that are not blocked and not answered from the local DNS records go to the upstream servers." />
+        }
+        <div class="settings-note">
+            <div class="settings-inline">
+                <button type="button" class="btn" @onclick="AddRule"><Icon Name="plus" /> Add a rule</button>
+                <button type="button" class="btn" @onclick="OpenHome"><Icon Name="home" /> Add the rules for a home network…</button>
+            </div>
+            @if (rules.Count(r => !r.IsRule) is > 0 and int other)
+            {
+                <p class="field-hint" style="margin-top:.6rem">The stored value has @other @(other == 1 ? "line that is not a rule (a comment). It is kept." : "lines that are not rules (comments). They are kept.")</p>
+            }
+        </div>
+    </SettingsCard>
+
+    <SettingsCard Title="Rate limit" Icon="zap" Sub="Refuse the requests of a client that sends too many."
+                  Dirty="limitDraft.IsDirty" Busy="Busy" ChangedElsewhere="limitDraft.ChangedElsewhere" OnSave="SaveLimitAsync" OnDiscard="() => Discard(limitDraft)">
+        <SettingsRow Name="Requests for each client" For="limit-count" Key="@UiConfigKeys.RateLimitCount" Error="@limitCount.Error"
+                     Help="The largest number of requests that one client address can send in one time window. A client above the limit gets the answer REFUSED until the next window starts. 0 turns the limit off.">
+            <div class="settings-inline">
+                <input id="limit-count" class="input @(limitCount.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="limitCount.Value" @bind:event="oninput" />
+                <span class="settings-unit">requests (0 = no limit)</span>
+            </div>
+            <div class="chips" aria-label="Common limits">
+                <button type="button" class="chip @(limitCount.Value.Trim() == "0" ? "on" : "")" @onclick="() => SetLimit(0, 60)">Off</button>
+                <button type="button" class="chip @(limitCount.Value.Trim() == "1000" && limitSeconds.Value.Trim() == "60" ? "on" : "")" @onclick="() => SetLimit(1000, 60)">1000 in 60 seconds</button>
+            </div>
+        </SettingsRow>
+        <SettingsRow Name="Time window" For="limit-seconds" Key="@UiConfigKeys.RateLimitSeconds" Error="@limitSeconds.Error" Help="The length of the window in which the requests are counted.">
+            <div class="settings-inline">
+                <input id="limit-seconds" class="input @(limitSeconds.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="limitSeconds.Value" @bind:event="oninput" />
+                <span class="settings-unit">seconds (1 to 86400)</span>
+            </div>
+        </SettingsRow>
+    </SettingsCard>
+
+    <SettingsCard Title="Cache and server" Icon="database" Sub="The memory for answers, and options of the DNS server itself."
+                  Dirty="engineDraft.IsDirty" Busy="Busy" ChangedElsewhere="engineDraft.ChangedElsewhere" OnSave="SaveEngineAsync" OnDiscard="() => Discard(engineDraft)">
+        <SettingsRow Name="Answer cache" Key="@DnsConfigKeys.CacheEnabled"
+                     Help="Keep the answers of the upstream servers in memory for the time that each answer permits. This makes repeated questions fast. A change of this switch empties the cache.">
+            <Toggle Value="cacheEnabled.IsOn" ValueChanged="value => cacheEnabled.IsOn = value" Label="Answer cache">@(cacheEnabled.IsOn ? "On" : "Off")</Toggle>
+        </SettingsRow>
+        <SettingsRow Name="Cache size" For="cache-entries" Key="@DnsConfigKeys.CacheMaxEntries" Error="@cacheEntries.Error"
+                     Help="The largest number of answers in the cache. When the cache is full, the oldest tenth is removed. A change empties the cache.">
+            <div class="settings-inline">
+                <input id="cache-entries" class="input @(cacheEntries.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheEntries.Value" @bind:event="oninput" />
+                <span class="settings-unit">answers (16 to 10000000)</span>
+            </div>
+        </SettingsRow>
+        <SettingsAdvanced Title="Server behaviour" Open="@(unhandled.Error is not null || syncSeconds.Error is not null)">
+            <SettingsRow Name="Request that no script handles" Key="@DnsConfigKeys.Unhandled"
+                         Help="The answer when no script gave one. With the built-in script forward turned on, every request is handled, so this applies only without that script.">
+                <div class="settings-options" role="radiogroup" aria-label="Request that no script handles">
+                    @foreach ((string value, string title, string text) in UnhandledOptions)
+                    {
+                        <label class="settings-option @(unhandled.Value == value ? "on" : "")">
+                            <input type="radio" name="dns-unhandled" checked="@(unhandled.Value == value)" @onchange="() => unhandled.Value = value" />
+                            <span>
+                                <span class="settings-option-title">@title</span> <code>@value</code>
+                                <span class="settings-option-text" style="display:block">@text</span>
+                            </span>
+                        </label>
+                    }
+                </div>
+            </SettingsRow>
+            <SettingsRow Name="Look for changes every" For="dns-sync" Key="@DnsConfigKeys.SyncSeconds" Error="@syncSeconds.Error"
+                         Help="How often each DNS server reads the store for changes that another program made. The DNS server inside this web interface applies the changes of these pages at once; other DNS servers on the same store apply them after this time.">
+                <div class="settings-inline">
+                    <input id="dns-sync" class="input @(syncSeconds.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="syncSeconds.Value" @bind:event="oninput" />
+                    <span class="settings-unit">seconds (1 to 86400)</span>
+                </div>
+            </SettingsRow>
+        </SettingsAdvanced>
+    </SettingsCard>
+</SettingsPage>
+
+@if (homeOpen)
+{
+    <Modal Title="Rules for a home network" OnClose="() => homeOpen = false" CloseOnBackdrop="false">
+        <ChildContent>
+            <p class="muted">Most home routers know the names of the devices in the network. These rules send the questions about your devices to the router.</p>
+            @if (homeError is not null)
+            {
+                <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>@homeError</span></div>
+            }
+            <div class="field">
+                <label for="home-router">Address of the router</label>
+                <input id="home-router" class="input mono" placeholder="192.168.1.1" autocomplete="off" spellcheck="false" @bind="homeRouter" />
+                <p class="field-hint">The IP address of the router, or of another DNS server that knows your devices.</p>
+            </div>
+            <div class="field">
+                <label for="home-domain">Local domain <span class="optional">optional</span></label>
+                <input id="home-domain" class="input mono" placeholder="home.lan" autocomplete="off" spellcheck="false" @bind="homeDomain" />
+                <p class="field-hint">The domain that the router gives to the devices, for example home.lan, lan, or fritz.box.</p>
+            </div>
+            <div class="field">
+                <label for="home-network">Network <span class="optional">optional</span></label>
+                <input id="home-network" class="input mono" placeholder="192.168.1.0/24" autocomplete="off" spellcheck="false" @bind="homeNetwork" />
+                <p class="field-hint">The IPv4 network of your devices with the prefix /8, /16 or /24. With it, the names of the addresses of the devices (reverse lookup) come from the router too.</p>
+            </div>
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="() => homeOpen = false">Cancel</button>
+            <button type="button" class="btn btn-primary" @onclick="AddHome">Add the rules</button>
+        </Footer>
+    </Modal>
+}
+
+@code {
+    private static readonly (string Value, string Title, string Text)[] UnhandledOptions =
+    [
+        ("refused", "Refuse (default)", "Answers REFUSED. The client asks its next DNS server."),
+        ("servfail", "Server failure", "Answers SERVFAIL. Most clients try again later."),
+        ("drop", "No answer", "Sends nothing. The client waits until its time limit."),
+    ];
+
+    private SettingsDraft upstreamDraft = default!, forwardDraft = default!, limitDraft = default!, engineDraft = default!;
+    private SettingsField upstreams = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, unhandled = default!, syncSeconds = default!;
+    private List<string> servers = [];
+    private List<SettingsForwardLine> rules = [];
+    private string newServer = "", homeRouter = "", homeDomain = "", homeNetwork = "";
+    private string? newServerError, homeError;
+    private bool homeOpen;
+
+    protected override void OnInitialized()
+    {
+        base.OnInitialized();
+        upstreamDraft = NewDraft();
+        // An absent value means the default servers, so the page shows these as selected.
+        upstreams = upstreamDraft.Add(DnsConfigKeys.Upstreams, raw => FormatServers(SettingsDnsRules.SplitServers(string.IsNullOrWhiteSpace(raw) ? DnsConfigKeys.DefaultUpstreams : raw)));
+        forwardDraft = NewDraft();
+        forwarding = forwardDraft.Add(UiConfigKeys.ConditionalForwarding, raw => SettingsDnsRules.FormatForwarding(SettingsDnsRules.ParseForwarding(raw)));
+        limitDraft = NewDraft();
+        limitCount = limitDraft.Number(UiConfigKeys.RateLimitCount, 0);
+        limitSeconds = limitDraft.Number(UiConfigKeys.RateLimitSeconds, 60);
+        engineDraft = NewDraft();
+        cacheEnabled = engineDraft.ServerSwitch(DnsConfigKeys.CacheEnabled, true);
+        cacheEntries = engineDraft.Number(DnsConfigKeys.CacheMaxEntries, 100_000);
+        unhandled = engineDraft.Add(DnsConfigKeys.Unhandled, raw => raw?.Trim().ToLowerInvariant() switch { "servfail" => "servfail", "drop" => "drop", _ => "refused" });
+        syncSeconds = engineDraft.Number(DnsConfigKeys.SyncSeconds, 60);
+        OnStoredValuesChanged();
+    }
+
+    private static string FormatServers(IEnumerable<string> list) => string.Join(", ", list);
+
+    // The two editors are built again only when their field has another value than the editor shows: after a
+    // change of the store that the field followed, and after Discard.
+    protected override void OnStoredValuesChanged()
+    {
+        if (FormatServers(servers) != upstreams.Value) servers = [.. SettingsDnsRules.SplitServers(upstreams.Value)];
+        if (SettingsDnsRules.FormatForwarding(rules) != forwarding.Value) rules = SettingsDnsRules.ParseForwarding(forwarding.Value);
+    }
+
+    // ----- Upstream servers -----
+
+    private static IEnumerable<(string Kind, string[] Entries)> Groups(SettingsResolver resolver)
+    {
+        yield return ("IPv4", resolver.IPv4);
+        yield return ("IPv6", resolver.IPv6);
+        if (resolver.Tls.Length != 0) yield return ("TLS", resolver.Tls);
+        if (resolver.Https is { } https) yield return ("HTTPS", [https]);
+    }
+
+    /// <summary>The text of a check box: the address, without the transport and the certificate name that the group label gives.</summary>
+    private static string ShortName(string entry)
+    {
+        if (entry.StartsWith("https://", StringComparison.Ordinal)) return new Uri(entry).Host;
+        if (!entry.StartsWith("tls://", StringComparison.Ordinal)) return entry;
+        int hash = entry.IndexOf('#');
+        return hash < 0 ? entry[6..] : entry[6..hash];
+    }
+
+    private bool IsSelected(string entry)
+    {
+        string key = SettingsDnsRules.ServerKey(entry);
+        return servers.Exists(server => SettingsDnsRules.ServerKey(server) == key);
+    }
+
+    private void SyncServers()
+    {
+        upstreams.Value = FormatServers(servers);
+        upstreams.Error = null;
+    }
+
+    private void Toggle(string entry, bool selected)
+    {
+        string key = SettingsDnsRules.ServerKey(entry);
+        servers.RemoveAll(server => SettingsDnsRules.ServerKey(server) == key);
+        if (selected) servers.Add(entry);
+        SyncServers();
+    }
+
+    private void AddServers()
+    {
+        newServerError = null;
+        string[] entries = SettingsDnsRules.SplitServers(newServer);
+        if (entries.Select(SettingsDnsRules.ValidateServer).FirstOrDefault(message => message is not null) is { } error)
+        {
+            newServerError = error;
+            return;
+        }
+        foreach (string entry in entries)
+            if (!IsSelected(entry)) servers.Add(entry);
+        newServer = "";
+        SyncServers();
+    }
+
+    private void Move(int index, int direction)
+    {
+        (servers[index], servers[index + direction]) = (servers[index + direction], servers[index]);
+        SyncServers();
+    }
+
+    private void RemoveServer(int index)
+    {
+        servers.RemoveAt(index);
+        SyncServers();
+    }
+
+    private async Task SaveUpstreamsAsync()
+    {
+        upstreams.Error = servers.Count == 0 ? "Select at least one server. Without an upstream server, no name outside your network gets an answer."
+            : servers.Exists(server => SettingsDnsRules.ValidateServer(server) is not null) ? "Remove the server that is marked as not valid. With a server that is not valid, the DNS server does not use the list."
+            : null;
+        if (upstreams.Error is not null) return;
+        await SaveAsync(upstreamDraft, "The upstream servers are saved. The answer cache starts empty.");
+    }
+
+    // ----- Conditional forwarding -----
+
+    private void SyncRules() => forwarding.Value = SettingsDnsRules.FormatForwarding(rules);
+
+    private void AddRule() => rules.Add(new SettingsForwardLine { IsRule = true });
+
+    private void RemoveRule(SettingsForwardLine rule)
+    {
+        rules.Remove(rule);
+        SyncRules();
+    }
+
+    private void OpenHome()
+    {
+        homeError = null;
+        homeOpen = true;
+    }
+
+    private void AddHome()
+    {
+        string router = homeRouter.Trim();
+        if (!System.Net.IPAddress.TryParse(router, out _) || router.Contains('%'))
+        {
+            homeError = "Enter the IP address of the router, for example 192.168.1.1.";
+            return;
+        }
+        var domains = new List<string>();
+        if (!string.IsNullOrWhiteSpace(homeDomain))
+        {
+            if (DnsData.ToHostName(homeDomain) is not { } domain)
+            {
+                homeError = "The local domain is not a domain name. Enter a name such as home.lan, or leave the field empty.";
+                return;
+            }
+            domains.Add(domain.ToLowerInvariant());
+        }
+        if (!string.IsNullOrWhiteSpace(homeNetwork))
+        {
+            if (SettingsDnsRules.ReverseZone(homeNetwork) is not { } zone)
+            {
+                homeError = "Enter the network as an IPv4 address with the prefix /8, /16 or /24, for example 192.168.1.0/24, or leave the field empty.";
+                return;
+            }
+            domains.Add(zone);
+        }
+        if (domains.Count == 0)
+        {
+            homeError = "Enter the local domain, the network, or both.";
+            return;
+        }
+        foreach (string domain in domains)
+        {
+            // A rule for the same domain gets the new server, so that the list has one rule for each domain.
+            SettingsForwardLine? existing = rules.Find(rule => rule.IsRule && string.Equals(rule.Domain.Trim().TrimEnd('.'), domain, StringComparison.OrdinalIgnoreCase));
+            if (existing is null) rules.Add(new SettingsForwardLine { IsRule = true, Domain = domain, Servers = router });
+            else existing.Servers = router;
+        }
+        SyncRules();
+        homeOpen = false;
+        homeRouter = homeDomain = homeNetwork = "";
+    }
+
+    private async Task SaveForwardingAsync()
+    {
+        if (!SettingsDnsRules.ValidateForwarding(rules)) return;
+        rules.RemoveAll(rule => rule.IsEmpty);
+        SyncRules();
+        await SaveAsync(forwardDraft, "The conditional forwarding is saved.");
+    }
+
+    // ----- Rate limit, cache, server -----
+
+    private void SetLimit(int count, int seconds)
+    {
+        limitCount.Value = count.ToString(CultureInfo.InvariantCulture);
+        if (count != 0) limitSeconds.Value = seconds.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private async Task SaveLimitAsync()
+    {
+        limitDraft.ClearErrors();
+        limitCount.RequireNumber(0, 1_000_000);
+        limitSeconds.RequireNumber(1, 86_400);
+        if (limitDraft.HasErrors) return;
+        await SaveAsync(limitDraft, limitCount.Value == "0" ? "The rate limit is off." : "The rate limit is saved.");
+    }
+
+    private async Task SaveEngineAsync()
+    {
+        engineDraft.ClearErrors();
+        cacheEntries.RequireNumber(16, 10_000_000);
+        syncSeconds.RequireNumber(1, 86_400);
+        if (engineDraft.HasErrors) return;
+        await SaveAsync(engineDraft, "The cache and server options are saved.");
+    }
+}

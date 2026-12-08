@@ -1,0 +1,373 @@
+@page "/tools"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@implements IDisposable
+
+@inject DnsServerHost Host
+@inject DnsData Data
+@inject GravityService Gravity
+@inject SettingsService Settings
+@inject QueryLogIndex Log
+@inject StoreWatcher Watcher
+@inject BrowserClock Clock
+
+<PageTitle>Tools · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Tools</h1>
+        <p class="page-lead">The state of the DNS server at a glance, the update of the lists, and the tools to find the cause of a problem.</p>
+    </div>
+    <div class="page-actions">
+        <span class="muted">The numbers update every @RefreshSeconds seconds.</span>
+        <button type="button" class="btn" @onclick="RefreshAsync"><Icon Name="refresh" /> Refresh</button>
+    </div>
+</header>
+
+<div class="stack">
+    <nav class="tool-grid" aria-label="Tools">
+        <a class="tool-card" href="tools/search"><Icon Name="search" /><div><strong>Search lists</strong><span>Find out why a domain is blocked or not.</span></div></a>
+        <a class="tool-card" href="tools/lookup"><Icon Name="globe" /><div><strong>DNS lookup</strong><span>Ask this server or another one for a name.</span></div></a>
+        <a class="tool-card" href="tools/network"><Icon Name="network" /><div><strong>Network</strong><span>Addresses of the server and the clients it has seen.</span></div></a>
+        <a class="tool-card" href="tools/trace"><Icon Name="terminal" /><div><strong>Script trace</strong><span>Messages and errors of the DNS scripts.</span></div></a>
+    </nav>
+
+    <div class="grid grid-4">
+        <StatTile Label="DNS server" Value="@stateText" Note="@stateNote" Icon="server" Tone="@stateTone" />
+        <StatTile Label="Running for" Value="@(server is null ? "–" : BrowserClock.Duration(DateTimeOffset.UtcNow - server.StartedAt))" Note="@(server is null ? "" : "since " + Clock.Format(server.StartedAt, "yyyy-MM-dd HH:mm"))" Icon="clock" Tone="tone-cached" />
+        <StatTile Label="Requests" Value="@(statistics is null ? "–" : statistics.Requests.ToString("N0"))" Note="@(statistics is null ? "" : $"{statistics.Blocked:N0} blocked ({DataDisplay.Percent(statistics.Blocked, statistics.Requests)})")" Icon="activity" Tone="tone-accent" />
+        <StatTile Label="Cache hits" Value="@(statistics is null ? "–" : DataDisplay.Percent(statistics.CacheHits, statistics.CacheHits + statistics.CacheMisses))" Note="@(statistics is null ? "" : $"{statistics.CacheEntries:N0} answers in the cache")" Icon="zap" Tone="tone-local" />
+    </div>
+
+    @if (server?.ListenerError is { } listenerError)
+    {
+        <div class="alert alert-danger" style="margin-bottom:0" role="alert">
+            <Icon Name="alert" />
+            <span>The DNS listeners did not start: @listenerError.TrimEnd('.'). Change the listen addresses on the page <a href="settings/dns">Settings · DNS</a>, or stop the program that uses the port.</span>
+        </div>
+    }
+
+    <div class="grid grid-2">
+        <section class="card">
+            <div class="card-head"><h2>Server</h2></div>
+            <div class="card-body">
+                <dl class="facts facts-tight">
+                    <dt>State</dt>
+                    <dd>@stateDetail</dd>
+                    @if (server is not null)
+                    {
+                        <dt>Node name</dt>
+                        <dd class="mono">@server.NodeName</dd>
+                        <dt>Listeners</dt>
+                        <dd>
+                            @if (listeners.Count == 0)
+                            {
+                                <span class="badge badge-blocked">none</span>
+                            }
+                            else
+                            {
+                                <span class="mono">@string.Join(", ", listeners)</span>
+                            }
+                        </dd>
+                        <dt>DNS over HTTPS</dt>
+                        <dd>
+                            @if (server.DohUrls.Count == 0)
+                            {
+                                <span class="muted">off</span>
+                            }
+                            else
+                            {
+                                <span class="mono">@string.Join(", ", server.DohUrls.Select(u => u + DataDisplay.DohPath))</span>
+                            }
+                        </dd>
+                    }
+                    <dt>Upstream servers</dt>
+                    <dd class="mono">@Settings.Get(DnsConfigKeys.Upstreams, DnsConfigKeys.DefaultUpstreams)</dd>
+                    <dt>Blocking</dt>
+                    <dd>
+                        @if (Settings.IsBlockingActive)
+                        {
+                            <span class="badge badge-ok">on</span>
+                        }
+                        else if (Settings.BlockingResumesAt is { } resumes)
+                        {
+                            <span class="badge badge-local">off until @Clock.Format(resumes, "HH:mm:ss")</span>
+                        }
+                        else
+                        {
+                            <span class="badge badge-blocked">off</span>
+                        }
+                    </dd>
+                    <dt>Query log</dt>
+                    <dd>
+                        @(Settings.GetBoolean(DnsConfigKeys.LogEnabled, true) ? "on" : "off") · @Log.Count.ToString("N0") of at most @Log.Capacity.ToString("N0") queries in memory
+                    </dd>
+                    <dt>Storage module</dt>
+                    <dd class="mono">@Host.Io.Name</dd>
+                </dl>
+            </div>
+        </section>
+
+        <section class="card">
+            <div class="card-head"><h2>Counters</h2><span class="card-sub">since the start of the server</span></div>
+            <div class="card-body">
+                @if (statistics is { } s)
+                {
+                    <dl class="facts facts-tight">
+                        <dt>Requests</dt>
+                        <dd>@s.Requests.ToString("N0")</dd>
+                        <dt>Open TCP connections</dt>
+                        <dd>@s.OpenTcpConnections.ToString("N0")</dd>
+                        <dt>Cache</dt>
+                        <dd>@s.CacheEntries.ToString("N0") entries · @s.CacheHits.ToString("N0") hits · @s.CacheMisses.ToString("N0") misses</dd>
+                        <dt>Query log records</dt>
+                        <dd>
+                            @s.LogRecordsWritten.ToString("N0") stored
+                            @if (s.LogRecordsDropped > 0)
+                            {
+                                <span class="badge badge-blocked" title="The store was too slow, so the server could not keep these records.">@s.LogRecordsDropped.ToString("N0") lost</span>
+                            }
+                        </dd>
+                        <dt>Script errors</dt>
+                        <dd>
+                            @if (s.ScriptErrors == 0)
+                            {
+                                <span class="badge badge-ok">none</span>
+                            }
+                            else
+                            {
+                                <a class="badge badge-blocked" href="tools/trace">@s.ScriptErrors.ToString("N0")</a>
+                            }
+                        </dd>
+                        <dt>Script reloads</dt>
+                        <dd>@s.ScriptReloads.ToString("N0")</dd>
+                        <dt>Checks for changes</dt>
+                        <dd>@s.SyncPolls.ToString("N0")</dd>
+                    </dl>
+                }
+                else
+                {
+                    <p class="muted" style="margin:0">This process runs no DNS server, so it has no counters. The dashboard shows the numbers of the query log.</p>
+                }
+            </div>
+        </section>
+    </div>
+
+    @if (statistics is not null)
+    {
+        <section class="card">
+            <div class="card-head"><h2>Requests by result</h2></div>
+            <BarList Items="StatusItems()" Tone="tone-cached" EmptyText="The server has not answered a request yet." />
+        </section>
+    }
+
+    <section class="card">
+        <div class="card-head">
+            <h2>Scripts</h2>
+            <span class="card-sub">The scripts decide what happens with each request.</span>
+            <span class="spacer"></span>
+            <a class="btn btn-sm" href="scripts"><Icon Name="code" /> Scripts</a>
+        </div>
+        @if (scripts.Count == 0)
+        {
+            <div class="card-body"><p class="muted" style="margin:0">@(server is null ? "This process runs no DNS server, so the state of the scripts is not known here." : "No script is stored.")</p></div>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table class="table table-md">
+                    <thead>
+                        <tr>
+                            <th>Script</th>
+                            <th>State</th>
+                            <th class="num">Order</th>
+                            <th class="num">Errors</th>
+                            <th>Last message</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (ScriptStatus script in scripts)
+                        {
+                            ScriptDiagnostic? problem = script.Diagnostics.FirstOrDefault(d => d.Severity == ScriptDiagnosticSeverity.Error);
+                            <tr class="@(script.Enabled ? "" : "row-disabled")" @key="script.Name">
+                                <td class="mono">@script.Name</td>
+                                <td>
+                                    @if (!script.Enabled)
+                                    {
+                                        <span class="badge badge-muted">Off</span>
+                                    }
+                                    else if (script.Loaded)
+                                    {
+                                        <span class="badge badge-ok">Running</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="badge badge-blocked">Not running</span>
+                                    }
+                                </td>
+                                <td class="num">@script.Order</td>
+                                <td class="num">@script.Errors.ToString("N0")</td>
+                                <td>
+                                    @if (script.Enabled && problem is not null)
+                                    {
+                                        <span class="cell-error">Line @problem.Line: @problem.Message</span>
+                                    }
+                                    else if (script.LastError is not null)
+                                    {
+                                        <span class="cell-error">@script.LastError</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="muted">–</span>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </section>
+
+    <section class="card">
+        <div class="card-head">
+            <h2>Update lists</h2>
+            <span class="spacer"></span>
+            <a class="btn btn-sm" href="lists"><Icon Name="file" /> Lists</a>
+            <button type="button" class="btn btn-sm btn-primary" disabled="@(Gravity.IsRunning || activeLists == 0)" @onclick="UpdateListsAsync"><Icon Name="refresh" /> Update all lists</button>
+        </div>
+        <div class="card-body">
+            <dl class="facts facts-tight">
+                <dt>Active lists</dt>
+                <dd>@activeLists.ToString("N0") with @listDomains.ToString("N0") domains</dd>
+                <dt>Lists with an error</dt>
+                <dd>
+                    @if (failedLists == 0)
+                    {
+                        <span class="badge badge-ok">none</span>
+                    }
+                    else
+                    {
+                        <a class="badge badge-blocked" href="lists">@failedLists.ToString("N0")</a>
+                    }
+                </dd>
+                <dt>Newest download</dt>
+                <dd>@(newestUpdate is { } newest ? $"{BrowserClock.Relative(newest)} ({Clock.Format(newest)})" : "never")</dd>
+                <dt>Oldest download</dt>
+                <dd>@(oldestUpdate is { } oldest ? $"{BrowserClock.Relative(oldest)} ({Clock.Format(oldest)})" : "never")</dd>
+                <dt>Last full update</dt>
+                <dd>@(Gravity.IsRunning ? "runs at this time" : Gravity.LastRun is { } last ? $"{BrowserClock.Relative(last)} ({Clock.Format(last)})" : "not since the start of the web interface")</dd>
+                <dt>Automatic update</dt>
+                <dd>@(Settings.GetInt32(UiConfigKeys.ListUpdateHours, 168) is var hours and > 0 ? $"when a list is older than {hours:N0} hours" : "off")</dd>
+            </dl>
+        </div>
+    </section>
+
+    <DataListUpdater @ref="updater" OnCompleted="LoadListsAsync" />
+</div>
+
+@code {
+    private const int RefreshSeconds = 5;
+
+    private ModularDnsServer? server;
+    private ModularServerStatistics? statistics;
+    private IReadOnlyList<IPEndPoint> listeners = [];
+    private IReadOnlyList<ScriptStatus> scripts = [];
+    private string stateText = "", stateNote = "", stateDetail = "", stateTone = "tone-accent";
+    private int activeLists, failedLists;
+    private long listDomains;
+    private DateTimeOffset? newestUpdate, oldestUpdate;
+    private DataListUpdater? updater;
+    private Timer? timer;
+
+    protected override async Task OnInitializedAsync()
+    {
+        Read();
+        Clock.Changed += OnTick;
+        Watcher.Changed += OnStoreChanged;
+        timer = new Timer(_ => OnTick(), null, RefreshSeconds * 1000, RefreshSeconds * 1000);
+        await LoadListsAsync();
+    }
+
+    /// <summary>Reads the values that the server has in memory. This is fast, so the timer does it too.</summary>
+    private void Read()
+    {
+        server = Host.Server;
+        statistics = server?.GetStatistics();
+        listeners = server is null ? [] : DataDisplay.Listeners(server);
+        scripts = server is null ? [] : [.. server.GetScriptStatus().OrderBy(s => s.Order).ThenBy(s => s.Name, StringComparer.Ordinal)];
+        if (!Host.IsEnabled)
+        {
+            (stateText, stateNote, stateTone) = ("External", "other processes answer", "tone-cached");
+            stateDetail = "This process does not answer DNS requests (Dns:Enabled = false). Separate server processes use the same store.";
+        }
+        else if (server is null)
+        {
+            (stateText, stateNote, stateTone) = ("Starting", "", "tone-local");
+            stateDetail = "The DNS server starts.";
+        }
+        else if (server.ListenerError is not null || listeners.Count == 0)
+        {
+            (stateText, stateNote, stateTone) = ("Not listening", "node " + server.NodeName, "tone-blocked");
+            stateDetail = "The scripts run, but the server does not accept DNS requests.";
+        }
+        else
+        {
+            (stateText, stateNote, stateTone) = ("Running", "node " + server.NodeName, "tone-ok");
+            stateDetail = "The server answers DNS requests.";
+        }
+    }
+
+    private async Task LoadListsAsync()
+    {
+        try
+        {
+            List<SubscribedList> active = [.. (await Data.Lists.GetAllAsync()).Where(l => l.Enabled)];
+            activeLists = active.Count;
+            failedLists = active.Count(l => l.Status.Length > 0);
+            listDomains = active.Sum(l => (long)l.EntryCount);
+            newestUpdate = active.Max(l => l.LastUpdated);
+            oldestUpdate = active.Any(l => l.LastUpdated is null) ? null : active.Min(l => l.LastUpdated);
+        }
+        catch (Exception)
+        {
+            // The numbers of the lists stay as they are; the next change of the store starts a new read.
+        }
+    }
+
+    private void OnTick() => _ = InvokeAsync(() =>
+    {
+        Read();
+        StateHasChanged();
+    });
+
+    private void OnStoreChanged(string token)
+    {
+        if (token != DnsSyncTokens.ForKeyValue("ui.lists")) return;
+        _ = InvokeAsync(async () =>
+        {
+            await LoadListsAsync();
+            StateHasChanged();
+        });
+    }
+
+    private async Task RefreshAsync()
+    {
+        Read();
+        await LoadListsAsync();
+    }
+
+    private async Task UpdateListsAsync()
+    {
+        if (updater is not null) await updater.StartAsync(null);
+    }
+
+    private IReadOnlyList<NameCount> StatusItems() =>
+        [.. Enum.GetValues<DnsQueryStatus>().Select(status => new NameCount(DataDisplay.StatusLabel(status), statistics![status])).Where(item => item.Count > 0).OrderByDescending(item => item.Count)];
+
+    public void Dispose()
+    {
+        Clock.Changed -= OnTick;
+        Watcher.Changed -= OnStoreChanged;
+        timer?.Dispose();
+    }
+}

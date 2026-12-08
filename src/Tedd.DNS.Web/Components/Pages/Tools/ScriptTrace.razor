@@ -1,0 +1,258 @@
+@page "/tools/trace"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@implements IDisposable
+
+@inject DnsServerHost Host
+@inject BrowserClock Clock
+
+<PageTitle>Script trace · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Script trace</h1>
+        <p class="page-lead">The messages and the errors that the DNS scripts wrote. Look here when a script does not do what you expect.</p>
+    </div>
+    <div class="page-actions">
+        <Toggle Value="auto" ValueChanged="SetAuto" Title="@($"Read the new messages every {RefreshSeconds} seconds.")">Automatic refresh</Toggle>
+        <button type="button" class="btn" @onclick="Read"><Icon Name="refresh" /> Refresh</button>
+    </div>
+</header>
+
+<div class="stack">
+    @if (!hasServer)
+    {
+        <section class="card">
+            <EmptyState Icon="terminal" Title="No trace in this process"
+                        Text="@(Host.IsEnabled ? "The DNS server starts. The trace shows when the server runs." : "This process does not answer DNS requests (Dns:Enabled = false), so no script runs here. Each server process keeps its own trace.")">
+                <a class="btn" href="tools"><Icon Name="tools" /> Back to the tools</a>
+            </EmptyState>
+        </section>
+    }
+    else
+    {
+        @if (failed.Count > 0)
+        {
+            <div class="alert alert-danger" style="margin-bottom:0" role="alert">
+                <Icon Name="alert" />
+                <span>
+                    @(failed.Count == 1 ? "This script is on but does not run" : "These scripts are on but do not run"):
+                    <span class="mono">@string.Join(", ", failed)</span>.
+                    Open the page <a href="scripts">Scripts</a> to see the lines with an error.
+                </span>
+            </div>
+        }
+
+        <section class="card">
+            <div class="card-head">
+                <h2>Messages</h2>
+                <span class="card-sub">newest first · the server keeps the last @MaxEntries messages</span>
+                <span class="spacer"></span>
+                <a class="btn btn-sm" href="scripts"><Icon Name="code" /> Scripts</a>
+            </div>
+            @{
+                List<ScriptTraceEntry> shown = Filtered();
+                int errors = visible.Count(e => e.IsError);
+            }
+            @if (trace.Count == 0)
+            {
+                <EmptyState Icon="terminal" Title="No message yet" Text="A message shows here when a script calls the Trace function, when a script fails, and when a script has errors and is not loaded." />
+            }
+            else
+            {
+                <div class="card-body toolbar" style="border-bottom:1px solid var(--border)">
+                    <div class="btn-group" role="group" aria-label="Kind of message">
+                        <button type="button" class="btn btn-sm @(errorsOnly ? "" : "active")" aria-pressed="@(errorsOnly ? "false" : "true")" @onclick="() => SetErrorsOnly(false)">All</button>
+                        <button type="button" class="btn btn-sm @(errorsOnly ? "active" : "")" aria-pressed="@(errorsOnly ? "true" : "false")" @onclick="() => SetErrorsOnly(true)">Errors (@errors.ToString("N0"))</button>
+                    </div>
+                    <select class="select input-sm" aria-label="Script" @bind="script" @bind:after="FirstPage">
+                        <option value="">All scripts</option>
+                        @foreach (string name in scriptNames)
+                        {
+                            <option value="@name">@name</option>
+                        }
+                    </select>
+                    <div class="search">
+                        <Icon Name="search" />
+                        <input class="input input-sm" type="search" placeholder="Filter the messages" aria-label="Filter the messages" @bind="filter" @bind:event="oninput" @bind:after="FirstPage" />
+                    </div>
+                    <button type="button" class="btn btn-sm" disabled="@(!HasFilter)" @onclick="ClearFilter"><Icon Name="x" /> Clear the filter</button>
+                    @if (hiddenBefore is null)
+                    {
+                        <button type="button" class="btn btn-sm" disabled="@(visible.Count == 0)" title="Hide the messages that are here now, so that you see only new ones. The server keeps them." @onclick="HideCurrent"><Icon Name="eye" /> Hide these messages</button>
+                    }
+                </div>
+                @if (hiddenBefore is { } cut)
+                {
+                    <div class="card-body toolbar" style="border-bottom:1px solid var(--border)">
+                        <span class="count-line">The messages before @Clock.Format(cut, "HH:mm:ss") are hidden.</span>
+                        <button type="button" class="btn btn-sm" @onclick="ShowHidden">Show them again</button>
+                    </div>
+                }
+                @if (shown.Count == 0)
+                {
+                    @if (HasFilter)
+                    {
+                        <EmptyState Icon="filter" Title="No message matches the filter">
+                            <button type="button" class="btn" @onclick="ClearFilter">Clear the filter</button>
+                        </EmptyState>
+                    }
+                    else
+                    {
+                        <EmptyState Icon="terminal" Title="No new message" Text="@(auto ? "New messages show here automatically." : "Select Refresh to read the new messages.")" />
+                    }
+                }
+                else
+                {
+                    <div class="table-wrap">
+                        <table class="table table-compact table-md trace-table">
+                            <thead>
+                                <tr>
+                                    <th>Time</th>
+                                    <th>Script</th>
+                                    <th>Message</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (ScriptTraceEntry entry in shown.Skip(page * PageSize).Take(PageSize))
+                                {
+                                    <tr class="@(entry.IsError ? "trace-error" : "")">
+                                        <td class="nowrap mono" title="@Clock.Format(entry.Time)">@Clock.Format(entry.Time, "HH:mm:ss.fff")</td>
+                                        <td class="nowrap">
+                                            <button type="button" class="link-btn mono" title="Show only the messages of this script" @onclick="() => SetScript(entry.Script)">@entry.Script</button>
+                                            @if (entry.IsError)
+                                            {
+                                                <span class="badge badge-blocked">error</span>
+                                            }
+                                        </td>
+                                        <td class="trace-message">@entry.Message</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                    <div class="card-foot">
+                        <span class="count-line"><strong>@shown.Count.ToString("N0")</strong> of @trace.Count.ToString("N0") messages · read @Clock.Format(readAt, "HH:mm:ss")</span>
+                        <Pager Page="page" PageSize="PageSize" Total="shown.Count" PageChanged="value => page = value" />
+                    </div>
+                }
+            }
+        </section>
+    }
+</div>
+
+@code {
+    private const int RefreshSeconds = 2;
+    private const int PageSize = 100;
+    /// <summary>The number of messages that <see cref="ModularDnsServer"/> keeps.</summary>
+    private const int MaxEntries = 500;
+
+    private bool hasServer;
+    private IReadOnlyList<ScriptTraceEntry> trace = [];
+    private List<ScriptTraceEntry> visible = [];
+    private List<string> scriptNames = [];
+    private List<string> failed = [];
+    private DateTimeOffset readAt = DateTimeOffset.UtcNow;
+    private DateTimeOffset? hiddenBefore;
+    private string filter = "", script = "";
+    private bool errorsOnly;
+    private bool auto = true;
+    private int page;
+    private Timer? timer;
+
+    protected override void OnInitialized()
+    {
+        Read();
+        Clock.Changed += OnClockChanged;
+        timer = new Timer(_ => OnTick(), null, RefreshSeconds * 1000, RefreshSeconds * 1000);
+    }
+
+    /// <summary>Copies the trace of the server. The server keeps it in memory, so this is fast.</summary>
+    private void Read()
+    {
+        ModularDnsServer? server = Host.Server;
+        hasServer = server is not null;
+        trace = server?.GetTrace() ?? [];
+        failed = server is null ? [] : [.. server.GetScriptStatus().Where(s => s.Enabled && !s.Loaded).Select(s => s.Name).Order(StringComparer.Ordinal)];
+        readAt = DateTimeOffset.UtcNow;
+        visible = [.. trace.Where(e => hiddenBefore is not { } cut || e.Time > cut)];
+        scriptNames = [.. trace.Select(e => e.Script).Append(script).Where(n => n.Length > 0).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+        if (page > 0 && page * PageSize >= Filtered().Count) page = 0;
+    }
+
+    /// <summary>The messages that pass the filter, newest first.</summary>
+    private List<ScriptTraceEntry> Filtered()
+    {
+        string text = filter.Trim();
+        var result = new List<ScriptTraceEntry>(visible.Count);
+        for (int i = visible.Count - 1; i >= 0; i--)
+        {
+            ScriptTraceEntry entry = visible[i];
+            if (errorsOnly && !entry.IsError) continue;
+            if (script.Length > 0 && entry.Script != script) continue;
+            if (text.Length > 0 && !entry.Message.Contains(text, StringComparison.OrdinalIgnoreCase) && !entry.Script.Contains(text, StringComparison.OrdinalIgnoreCase)) continue;
+            result.Add(entry);
+        }
+        return result;
+    }
+
+    private bool HasFilter => errorsOnly || script.Length > 0 || filter.Trim().Length > 0;
+
+    private void OnTick()
+    {
+        if (!auto) return;
+        _ = InvokeAsync(() =>
+        {
+            Read();
+            StateHasChanged();
+        });
+    }
+
+    private void OnClockChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private void SetAuto(bool value)
+    {
+        auto = value;
+        if (value) Read();
+    }
+
+    private void SetErrorsOnly(bool value)
+    {
+        errorsOnly = value;
+        page = 0;
+    }
+
+    private void SetScript(string name)
+    {
+        script = name;
+        page = 0;
+    }
+
+    private void FirstPage() => page = 0;
+
+    private void ClearFilter()
+    {
+        filter = "";
+        script = "";
+        errorsOnly = false;
+        page = 0;
+    }
+
+    private void HideCurrent()
+    {
+        hiddenBefore = DateTimeOffset.UtcNow;
+        page = 0;
+        Read();
+    }
+
+    private void ShowHidden()
+    {
+        hiddenBefore = null;
+        Read();
+    }
+
+    public void Dispose()
+    {
+        Clock.Changed -= OnClockChanged;
+        timer?.Dispose();
+    }
+}

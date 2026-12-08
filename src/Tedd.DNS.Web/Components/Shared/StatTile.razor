@@ -1,0 +1,15 @@
+<div class="tile rise @Tone">
+    <div class="tile-icon"><Icon Name="@Icon" /></div>
+    <div class="tile-label">@Label</div>
+    <div class="tile-value">@Value</div>
+    <div class="tile-note">@Note</div>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public string Label { get; set; } = "";
+    [Parameter, EditorRequired] public string Value { get; set; } = "";
+    [Parameter] public string? Note { get; set; }
+    [Parameter] public string Icon { get; set; } = "activity";
+    /// <summary>One of: tone-accent, tone-ok, tone-blocked, tone-cached, tone-local, tone-violet.</summary>
+    [Parameter] public string Tone { get; set; } = "tone-accent";
+}

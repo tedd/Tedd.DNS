@@ -1,0 +1,121 @@
+@* A short reference of the script interface (Tedd.DNS.Modular), for the script editor page. *@
+@using Tedd.DNS.Modular
+
+<details class="card script-help">
+    <summary>
+        <Icon Name="info" />
+        <span><strong>Script API help</strong> <span class="muted">What a script can do, in short</span></span>
+        <Icon Name="chevron-down" Class="script-help-mark" />
+    </summary>
+    <div class="script-help-body">
+        <section>
+            <h3>The form of a script</h3>
+            <p>
+                A script is a C# file with one or more public classes that derive from <code>DnsScript</code>. The server makes <strong>one object</strong> of each class.
+                All requests use that object, on many threads at the same time: fields are shared, so use thread-safe types.
+            </p>
+            <p>These namespaces need no <code>using</code> line:</p>
+            <p class="script-help-list">
+                @foreach (string name in ScriptCompiler.ImplicitUsings)
+                {
+                    <code>@name</code>
+                }
+            </p>
+            <p>The newest C# version and nullable reference types are on. <code>unsafe</code> code is not permitted.</p>
+        </section>
+
+        <section>
+            <h3>Events that a script can override</h3>
+            <dl class="script-help-members">
+                <dt><code>StartupAsync(cancellationToken)</code></dt>
+                <dd>One time after the load. Get the stores and lists and add the timers here. <code>Host</code> is available from here on.</dd>
+                <dt><code>OnRequestAsync(request, response, cancellationToken)</code></dt>
+                <dd>For each DNS request, in run order. Fill the response to answer; return without a change to let the next script answer.</dd>
+                <dt><code>OnResponseAsync(request, response, cancellationToken)</code></dt>
+                <dd>For each request after the answer is known, in all scripts. Use it to write the log or to change the answer.</dd>
+                <dt><code>OnSyncAsync(syncEvent, cancellationToken)</code></dt>
+                <dd>When data in the store changed. <code>syncEvent.Token</code> is <code>config</code>, <code>scripts</code>, <code>kv:&lt;store&gt;</code> or <code>list:&lt;store&gt;</code>; test it with <code>IsKeyValueStore(name)</code> and <code>IsList(name)</code>. At startup each token arrives one time with <code>IsStartup</code> set.</dd>
+                <dt><code>OnTimerAsync(timer, cancellationToken)</code></dt>
+                <dd>When a timer of the script elapses. <code>timer.Name</code> tells which one.</dd>
+                <dt><code>ShutdownAsync(cancellationToken)</code></dt>
+                <dd>Before the server unloads the script, for example when a script was saved.</dd>
+            </dl>
+        </section>
+
+        <section>
+            <h3><code>request</code> — the question</h3>
+            <dl class="script-help-members">
+                <dt><code>QuestionName</code></dt>
+                <dd>The name in lower case without the last period, as <code>ReadOnlySpan&lt;char&gt;</code> (no allocation). <code>QuestionNameString</code> gives a string.</dd>
+                <dt><code>QuestionType</code>, <code>QuestionClass</code>, <code>HasQuestion</code></dt>
+                <dd>The record type (<code>DnsRecordType.A</code>, <code>AAAA</code>, …), the class, and false if the request has no readable question.</dd>
+                <dt><code>RemoteAddress</code>, <code>RemotePort</code>, <code>IsFrom(network, prefixLength)</code></dt>
+                <dd>The client that asks, as <code>NetAddress</code>.</dd>
+                <dt><code>LocalAddress</code>, <code>LocalPort</code>, <code>Protocol</code></dt>
+                <dd>The server address and the transport that received the request.</dd>
+                <dt><code>Header</code>, <code>Data</code>, <code>Message</code></dt>
+                <dd>The DNS header, the bytes of the request, and the request as an object model (parsed at first use).</dd>
+                <dt><code>Items</code>, <code>Elapsed</code></dt>
+                <dd>Values that scripts hand to later scripts for this request, and the time since the request arrived.</dd>
+            </dl>
+        </section>
+
+        <section>
+            <h3><code>response</code> — the answer</h3>
+            <p>Each of these methods answers the request, so that later scripts do not get <code>OnRequestAsync</code>. The <code>status</code> parameter is what the query log shows.</p>
+            <dl class="script-help-members">
+                <dt><code>SetAddress(address, ttl, status)</code>, <code>SetAddresses(addresses, ttl, status)</code></dt>
+                <dd>Answer an A or AAAA question with addresses. An address that does not fit the question type gives an answer without records.</dd>
+                <dt><code>SetNxDomain(status)</code>, <code>SetEmpty(responseCode, status)</code></dt>
+                <dd>"The name does not exist", or an answer without records with the response code that you choose.</dd>
+                <dt><code>SetRefused()</code>, <code>SetServerFailure()</code>, <code>Drop()</code></dt>
+                <dd>Refuse, report a failure, or send no answer at all.</dd>
+                <dt><code>SetMessage(message, status)</code>, <code>SetData(bytes, status)</code></dt>
+                <dd>Answer with a <code>DnsMessage</code> that you made, or with the bytes of a DNS message.</dd>
+                <dt><code>await ForwardAsync(client, …)</code></dt>
+                <dd>Send the request to the servers of a DNS client, such as <code>Host.Client</code>, and use their answer.</dd>
+                <dt><code>Clear()</code>, <code>Handled</code>, <code>Status</code>, <code>Tag</code>, <code>ResponseCode</code></dt>
+                <dd>Remove the answer so that the next script can answer; read or set the state of the answer.</dd>
+            </dl>
+            <p>Values of <code>DnsQueryStatus</code>:</p>
+            <p class="script-help-list">
+                @foreach (string name in Enum.GetNames<DnsQueryStatus>())
+                {
+                    <code>@name</code>
+                }
+            </p>
+        </section>
+
+        <section>
+            <h3><code>Host</code> — the services of the server</h3>
+            <dl class="script-help-members">
+                <dt><code>Host.Config</code></dt>
+                <dd>The settings: <code>Get(key, default)</code>, <code>GetInt32</code>, <code>GetInt64</code>, <code>GetBoolean</code>, <code>GetAll()</code>, <code>SetAsync(key, value)</code>. The server keeps the copy current.</dd>
+                <dt><code>await Host.GetStoreAsync(name)</code></dt>
+                <dd>A key-value store with a copy in memory: <code>store[key]</code>, <code>TryGetValue</code>, <code>ContainsKey</code>, <code>GetAll()</code>, <code>SetAsync</code>, <code>RemoveAsync</code>. Get it one time in <code>StartupAsync</code> and keep it.</dd>
+                <dt><code>await Host.GetListAsync(name)</code></dt>
+                <dd>A list of values with a copy in memory: <code>Contains(value)</code>, <code>ContainsDomain(name)</code> (the name or a parent domain), <code>IsRegexMatch(input)</code>, <code>Values</code>, <code>AddAsync</code>, <code>RemoveAsync</code>, <code>ReplaceAsync</code>.</dd>
+                <dt><code>Host.Timers</code></dt>
+                <dd><code>Add(name, interval)</code>, <code>Get(name)</code>, <code>Remove(name)</code>. The shortest interval is 10 ms.</dd>
+                <dt><code>Host.Client</code>, <code>Host.GetClient(servers)</code></dt>
+                <dd>The DNS client for the upstream servers of the settings (with the cache), or for servers that you name: <code>Host.GetClient("10.0.0.1, tls://9.9.9.9#dns.quad9.net")</code>. <code>await client.QueryAsync(name, type)</code> asks a question of your own.</dd>
+                <dt><code>Host.Log</code></dt>
+                <dd><code>Write(request, response)</code> adds a record to the query log.</dd>
+                <dt><code>Host.Shared</code>, <code>Host.TouchSyncTokenAsync(name)</code></dt>
+                <dd>Objects that all scripts share, and a signal that makes each server of a cluster call <code>OnSyncAsync</code>.</dd>
+                <dt><code>Host.Trace(message)</code>, <code>Host.ScriptName</code>, <code>Host.NodeName</code></dt>
+                <dd>A diagnostic line for the page <a href="tools/trace">Tools → Script trace</a>, and the names of the script and of the server.</dd>
+            </dl>
+        </section>
+
+        <section>
+            <h3>Rules</h3>
+            <ul class="note-lines">
+                <li>Do not keep <code>request</code>, <code>response</code> or their spans after the method returns. The server uses the objects again for the next request.</li>
+                <li>An exception in a script does not stop the server. The server counts it, shows it in the script list, and writes it to the script trace.</li>
+                <li>A script that is saved is loaded at once. All scripts start again then: fields lose their values.</li>
+                <li>The built-in scripts are the best examples. Open one to read it.</li>
+            </ul>
+        </section>
+    </div>
+</details>

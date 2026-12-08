@@ -1,0 +1,27 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Tedd.DNS.Client/Tedd.DNS.Client.csproj" />
+    <Project Path="src/Tedd.DNS.Client.Doh/Tedd.DNS.Client.Doh.csproj" />
+    <Project Path="src/Tedd.DNS.Core/Tedd.DNS.Core.csproj" />
+    <Project Path="src/Tedd.DNS.ModularServer/Tedd.DNS.ModularServer.csproj" />
+    <Project Path="src/Tedd.DNS.ModularServer.Abstractions/Tedd.DNS.ModularServer.Abstractions.csproj" />
+    <Project Path="src/Tedd.DNS.ModularServer.Host/Tedd.DNS.ModularServer.Host.csproj" />
+    <Project Path="src/Tedd.DNS.Modules.FileSystem/Tedd.DNS.Modules.FileSystem.csproj" />
+    <Project Path="src/Tedd.DNS.Modules.MySql/Tedd.DNS.Modules.MySql.csproj" />
+    <Project Path="src/Tedd.DNS.Modules.PostgreSql/Tedd.DNS.Modules.PostgreSql.csproj" />
+    <Project Path="src/Tedd.DNS.Modules.Sql/Tedd.DNS.Modules.Sql.csproj" />
+    <Project Path="src/Tedd.DNS.Modules.SqlServer/Tedd.DNS.Modules.SqlServer.csproj" />
+    <Project Path="src/Tedd.DNS.Modules.Sqlite/Tedd.DNS.Modules.Sqlite.csproj" />
+    <Project Path="src/Tedd.DNS.Server/Tedd.DNS.Server.csproj" />
+    <Project Path="src/Tedd.DNS.Server.Doh/Tedd.DNS.Server.Doh.csproj" />
+    <Project Path="src/Tedd.DNS.SimpleDnsServer/Tedd.DNS.SimpleDnsServer.csproj" />
+    <Project Path="src/Tedd.DNS.Web/Tedd.DNS.Web.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Tedd.DNS.Core.Tests/Tedd.DNS.Core.Tests.csproj" />
+    <Project Path="tests/Tedd.DNS.ModularServer.Tests/Tedd.DNS.ModularServer.Tests.csproj" />
+    <Project Path="tests/Tedd.DNS.Modules.Tests/Tedd.DNS.Modules.Tests.csproj" />
+    <Project Path="tests/Tedd.DNS.Network.Tests/Tedd.DNS.Network.Tests.csproj" />
+    <Project Path="tests/Tedd.DNS.Web.Tests/Tedd.DNS.Web.Tests.csproj" />
+  </Folder>
+</Solution>

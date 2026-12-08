@@ -1,0 +1,787 @@
+@page "/records"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@implements IDisposable
+
+@using System.Net
+@using System.Net.Sockets
+@using System.Text
+
+@inject DnsData Data
+@inject ScriptService ScriptStore
+@inject StoreWatcher Watcher
+@inject ToastService Toasts
+@inject IJSRuntime JS
+
+<PageTitle>Local DNS · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Local DNS</h1>
+        <p class="page-lead">
+            Names that this server answers itself, before it asks the upstream servers. Use them to give the devices of your home or office network a name
+            (<span class="mono">nas.home.lan</span> → <span class="mono">192.168.1.10</span>), and to make a second name for a device (a CNAME alias).
+        </p>
+    </div>
+    <div class="page-actions">
+        <button type="button" class="btn" disabled="@(records is not { Count: > 0 })" title="Save all records as a zone file" @onclick="ExportAsync"><Icon Name="download" /> Export</button>
+        <button type="button" class="btn" disabled="@(records is null)" @onclick="OpenBulk"><Icon Name="upload" /> Add many</button>
+        <button type="button" class="btn btn-primary" disabled="@(records is null)" @onclick="OpenAdd"><Icon Name="plus" /> Add record</button>
+    </div>
+</header>
+
+@if (loadError is not null)
+{
+    <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>The records could not be read: @loadError</span></div>
+}
+@if (scriptNotice is not null)
+{
+    <div class="alert alert-warn" role="status">
+        <Icon Name="alert" />
+        <span>@scriptNotice The server does not answer the records of this page. <a href="scripts?script=@LocalScript">Open the script</a></span>
+    </div>
+}
+
+<section class="card">
+    @if (records is null)
+    {
+        <div class="card-body"><div class="skeleton" style="height:8rem"></div></div>
+    }
+    else if (records.Count == 0)
+    {
+        <EmptyState Icon="home" Title="No local record yet" Text="Add a record to give a device of your network a name. All other names go to the upstream servers.">
+            <button type="button" class="btn btn-primary" @onclick="OpenAdd"><Icon Name="plus" /> Add record</button>
+        </EmptyState>
+    }
+    else
+    {
+        List<LocalRecord> filtered = Filtered();
+        <div class="card-head record-tools">
+            <div class="search grow">
+                <Icon Name="search" />
+                <input class="input" type="search" placeholder="Search name, value or type" aria-label="Search the records" value="@search" @oninput="OnSearch" />
+            </div>
+            <div class="btn-group" role="group" aria-label="View">
+                <button type="button" class="btn btn-sm @(zoneView ? "" : "active")" @onclick="() => zoneView = false">Table</button>
+                <button type="button" class="btn btn-sm @(zoneView ? "active" : "")" @onclick="() => zoneView = true">Zone file</button>
+            </div>
+        </div>
+        <div class="record-filter chips" role="group" aria-label="Record type">
+            <button type="button" class="chip @(typeFilter is null ? "on" : "")" aria-pressed="@(typeFilter is null ? "true" : "false")" @onclick="() => SetType(null)">All <span class="muted">@records.Count.ToString("N0")</span></button>
+            @foreach (IGrouping<string, LocalRecord> group in records.GroupBy(r => r.Type.ToUpperInvariant()).OrderBy(g => TypeRank(g.Key)).ThenBy(g => g.Key, StringComparer.Ordinal))
+            {
+                <button type="button" class="chip @(typeFilter == group.Key ? "on" : "")" aria-pressed="@(typeFilter == group.Key ? "true" : "false")" @onclick="() => SetType(group.Key)">@group.Key <span class="muted">@group.Count().ToString("N0")</span></button>
+            }
+        </div>
+        @if (filtered.Count == 0)
+        {
+            <EmptyState Icon="search" Title="No record matches" Text="Change the search text or the record type." />
+        }
+        else if (zoneView)
+        {
+            <div class="card-body">
+                <pre class="log-view zone-view" aria-label="The records as a zone file">@string.Join('\n', filtered.Skip(page * PageSize).Take(PageSize).Select(r => r.ToZoneLine()))</pre>
+            </div>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table class="table table-md">
+                    <thead>
+                        <tr>
+                            <th>Name</th>
+                            <th>Type</th>
+                            <th>Value</th>
+                            <th class="right">TTL</th>
+                            <th><span class="sr-only">Actions</span></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (LocalRecord record in filtered.Skip(page * PageSize).Take(PageSize))
+                        {
+                            string? problem = ProblemOf(record);
+                            <tr class="@(problem is null ? "" : "row-disabled")" title="@record.ToZoneLine()" @key="record.Id">
+                                <td class="cell-domain">@record.Name</td>
+                                <td><span class="badge @TypeBadge(record.Type)">@record.Type.ToUpperInvariant()</span></td>
+                                <td class="cell-domain">
+                                    @record.Value
+                                    @if (problem is not null)
+                                    {
+                                        <div class="field-error" title="@problem">Not served: @problem</div>
+                                    }
+                                </td>
+                                <td class="right nowrap" title="@record.Ttl seconds">@TtlText(record.Ttl)</td>
+                                <td class="actions">
+                                    <button type="button" class="btn btn-ghost btn-sm btn-icon" title="Edit" aria-label="@($"Edit the record {record.Name} {record.Type}")" @onclick="() => OpenEdit(record)"><Icon Name="edit" /></button>
+                                    <button type="button" class="btn btn-ghost btn-sm btn-icon" title="Delete" aria-label="@($"Delete the record {record.Name} {record.Type}")" @onclick="() => deleting = record"><Icon Name="trash" /></button>
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+        <div class="card-foot">
+            <span>The server answers a record only for its exact name. Changes apply at once.</span>
+            <Pager Page="page" PageSize="PageSize" Total="filtered.Count" PageChanged="value => page = value" />
+        </div>
+    }
+</section>
+
+@if (editing is not null)
+{
+    <Modal Title="@(editing.Id.Length == 0 ? "Add record" : "Edit record")" OnClose="() => editing = null" CloseOnBackdrop="false">
+        <ChildContent>
+            <form id="record-form" @onsubmit="SaveAsync">
+                <div class="field">
+                    <label for="record-name">Name</label>
+                    <input id="record-name" class="input mono" autocomplete="off" spellcheck="false" placeholder="@(editType == "PTR" ? "10.1.168.192.in-addr.arpa" : editType == "SRV" ? "_sip._tcp.home.lan" : "nas.home.lan")" value="@editName" @oninput="e => { editName = e.Value?.ToString() ?? string.Empty; Revalidate(); }" aria-describedby="record-name-hint" />
+                    <p class="field-hint" id="record-name-hint">The full name that a device asks for. Use a domain that is not on the internet, for example <code>home.lan</code> or <code>home.arpa</code>.</p>
+                </div>
+                <div class="field-row">
+                    <div class="field">
+                        <label for="record-type">Type</label>
+                        <select id="record-type" class="select" value="@editType" @onchange="e => { editType = e.Value?.ToString() ?? CommonTypes[0].Type; Revalidate(); }">
+                            <optgroup label="Common">
+                                @foreach (RecordType type in CommonTypes)
+                                {
+                                    <option value="@type.Type">@type.Label</option>
+                                }
+                            </optgroup>
+                            <optgroup label="Other">
+                                @foreach (RecordType type in OtherTypes)
+                                {
+                                    <option value="@type.Type">@type.Label</option>
+                                }
+                                @if (TypeOf(editType) is null)
+                                {
+                                    <option value="@editType">@editType</option>
+                                }
+                            </optgroup>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="record-ttl">TTL <span class="optional">seconds</span></label>
+                        <input id="record-ttl" class="input" type="number" min="0" max="@MaxTtl" step="1" value="@editTtl" @oninput="e => { editTtl = e.Value?.ToString() ?? string.Empty; Revalidate(); }" />
+                    </div>
+                </div>
+                <div class="field">
+                    <label for="record-value">Value</label>
+                    <input id="record-value" class="input mono" autocomplete="off" spellcheck="false" placeholder="@(TypeOf(editType)?.Example)" value="@editValue" @oninput="e => { editValue = e.Value?.ToString() ?? string.Empty; Revalidate(); }" aria-describedby="record-value-hint" />
+                    <p class="field-hint" id="record-value-hint">@(TypeOf(editType)?.Hint ?? "The record data in the form of a zone file.") The TTL is the time for which a device may keep the answer; 300 is a good value.</p>
+                </div>
+                @if (editing.Id.Length == 0 && editType is "A" or "AAAA")
+                {
+                    <label class="check">
+                        <input type="checkbox" checked="@editReverse" @onchange="e => { editReverse = e.Value is true; Revalidate(); }" />
+                        <span>Add the reverse record (PTR) too, so that a lookup of the address gives the name</span>
+                    </label>
+                }
+                @if (editError is not null && (submitted || (editName.Trim().Length > 0 && editValue.Trim().Length > 0)))
+                {
+                    <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>@editError</span></div>
+                }
+                else if (editPreview.Count > 0)
+                {
+                    <div class="field">
+                        <span class="label">As a zone file line</span>
+                        <pre class="log-view zone-view">@string.Join('\n', editPreview)</pre>
+                    </div>
+                }
+            </form>
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="() => editing = null">Cancel</button>
+            <button type="submit" form="record-form" class="btn btn-primary" disabled="@busy">@(editing.Id.Length == 0 ? "Add record" : "Save")</button>
+        </Footer>
+    </Modal>
+}
+
+@if (bulkOpen)
+{
+    <Modal Title="Add many records" OnClose="() => bulkOpen = false" CloseOnBackdrop="false" Wide="true">
+        <ChildContent>
+            <div class="field">
+                <label for="bulk-text">One record for each line</label>
+                <textarea id="bulk-text" class="textarea mono bulk-text" spellcheck="false" autocomplete="off" @ref="bulkInput" aria-describedby="bulk-hint"
+                          placeholder="@("192.168.1.10  nas.home.lan  files.home.lan\nprinter.home.lan  A  192.168.1.20\nmedia.home.lan  600  IN  CNAME  nas.home.lan")"></textarea>
+                <p class="field-hint" id="bulk-hint">
+                    Two forms are accepted. The form of a hosts file: <code>address name [name …]</code>. The form of a zone file: <code>name [TTL] [IN] type value</code>.
+                    Lines that start with <code>#</code> or <code>;</code> are ignored. A line without a TTL gets @DefaultTtl seconds.
+                </p>
+            </div>
+            @if (bulkError is not null)
+            {
+                <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>@bulkError</span></div>
+            }
+            @if (bulkLines is not null)
+            {
+                int add = bulkLines.Count(l => l.Record is not null), failed = bulkLines.Count(l => l.Error is not null), known = bulkLines.Count - add - failed;
+                <p role="status">
+                    <span class="badge badge-ok">@add.ToString("N0") to add</span>
+                    <span class="badge badge-muted">@known.ToString("N0") exist already</span>
+                    <span class="badge @(failed == 0 ? "badge-muted" : "badge-blocked")">@failed.ToString("N0") not valid</span>
+                    @if (bulkLines.Count == 0)
+                    {
+                        <span class="muted">The text has no record line.</span>
+                    }
+                </p>
+                @if (bulkLines.Count > 0)
+                {
+                    <div class="table-wrap bulk-result">
+                        <table class="table table-compact">
+                            <thead>
+                                <tr><th class="right">Line</th><th>Result</th><th>Record</th></tr>
+                            </thead>
+                            <tbody>
+                                @* The lines with errors first: they are what the user must act on. *@
+                                @foreach (BulkLine line in bulkLines.OrderBy(l => l.Error is null).ThenBy(l => l.Number).Take(BulkPreviewRows))
+                                {
+                                    <tr>
+                                        <td class="right muted">@line.Number</td>
+                                        <td>
+                                            @if (line.Error is not null)
+                                            {
+                                                <span class="badge badge-blocked">Not valid</span>
+                                            }
+                                            else if (line.Record is null)
+                                            {
+                                                <span class="badge badge-muted">Exists</span>
+                                            }
+                                            else
+                                            {
+                                                <span class="badge badge-ok">Add</span>
+                                            }
+                                        </td>
+                                        <td class="cell-domain">
+                                            @(line.Record?.ToZoneLine() ?? line.Text)
+                                            @if (line.Error is not null)
+                                            {
+                                                <div class="field-error">@line.Error</div>
+                                            }
+                                        </td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                    @if (bulkLines.Count > BulkPreviewRows)
+                    {
+                        <p class="field-hint">The first @BulkPreviewRows of @bulkLines.Count.ToString("N0") lines are shown.</p>
+                    }
+                }
+            }
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="() => bulkOpen = false">Cancel</button>
+            <button type="button" class="btn" disabled="@busy" @onclick="CheckBulkAsync">Check the lines</button>
+            <button type="button" class="btn btn-primary" disabled="@(busy || bulkLines is null || !bulkLines.Any(l => l.Record is not null))" @onclick="AddBulkAsync">
+                @(bulkLines?.Count(l => l.Record is not null) is > 0 and int count ? $"Add {count:N0} {(count == 1 ? "record" : "records")}" : "Add records")
+            </button>
+        </Footer>
+    </Modal>
+}
+
+<ConfirmDialog Open="@(deleting is not null)" Title="Delete the record?" ConfirmText="Delete" Danger="true" Busy="busy"
+               Message="@(deleting is null ? null : $"The server stops answering this record at once: {deleting.ToZoneLine()}")"
+               OnConfirm="DeleteAsync" OnCancel="() => deleting = null" />
+
+@code {
+    private const int PageSize = 25;
+    private const int BulkPreviewRows = 200;
+    private const uint DefaultTtl = 300;
+    private const uint MaxTtl = int.MaxValue;
+    private const long MaxBulkBytes = 2 * 1024 * 1024;
+    private const string LocalScript = BuiltInScripts.Prefix + "local";
+
+    /// <summary>A record type that the built-in script "local" answers, with the help texts for the form.</summary>
+    private sealed record RecordType(string Type, string Label, string Example, string Hint);
+
+    /// <summary>One line of the pasted text. <see cref="Record"/> and <see cref="Error"/> both null: the record exists already.</summary>
+    private sealed record BulkLine(int Number, string Text, LocalRecord? Record, string? Error);
+
+    // The script answers every type that the DNS library can read from and write to a zone file line. This list has the
+    // types that are of use for local names. Types that need a real zone (SOA, NS, DNAME, the DNSSEC types) are not in it.
+    private static readonly RecordType[] CommonTypes =
+    [
+        new("A", "A – IPv4 address", "192.168.1.10", "The IPv4 address of the device."),
+        new("AAAA", "AAAA – IPv6 address", "fd00::10", "The IPv6 address of the device."),
+        new("CNAME", "CNAME – alias for a name", "nas.home.lan", "The name that this name is an alias for. A name with a CNAME record can have no other records."),
+        new("PTR", "PTR – name for an address", "nas.home.lan", "The name of the device with this address. The record name is the address in reverse form, for example 10.1.168.192.in-addr.arpa."),
+        new("TXT", "TXT – text", "\"any text\"", "Free text. Text without quotation marks becomes one string."),
+        new("MX", "MX – mail server", "10 mail.home.lan", "The preference (the lowest number is used first) and the name of the mail server."),
+        new("SRV", "SRV – service", "0 5 5060 sip.home.lan", "Priority, weight, port, and the name of the server. The record name has the form _service._tcp.domain."),
+    ];
+
+    private static readonly RecordType[] OtherTypes =
+    [
+        new("CAA", "CAA – certificate authority", "0 issue \"letsencrypt.org\"", "Flags, tag, and value: the certificate authority that may issue certificates for the name."),
+        new("HTTPS", "HTTPS – HTTPS service", "1 . alpn=h2,h3", "Priority, target name, and parameters of an HTTPS service."),
+        new("SVCB", "SVCB – service binding", "1 svc.home.lan port=8443", "Priority, target name, and parameters of a service."),
+        new("SSHFP", "SSHFP – SSH key fingerprint", "4 2 a87f1b68…", "Algorithm, fingerprint type, and the fingerprint of the SSH host key in hexadecimal digits."),
+        new("TLSA", "TLSA – TLS certificate", "3 1 1 0d6fce3b…", "Usage, selector, matching type, and the certificate data in hexadecimal digits."),
+        new("NAPTR", "NAPTR – naming authority pointer", "100 10 \"u\" \"E2U+sip\" \"!^.*$!sip:info@home.lan!\" .", "Order, preference, flags, service, regular expression, and replacement."),
+        new("URI", "URI – address of a service", "10 1 \"https://nas.home.lan/\"", "Priority, weight, and the address in quotation marks."),
+    ];
+
+    private List<LocalRecord>? records;
+    private string? loadError, scriptNotice, typeFilter, editError, bulkError;
+    private string search = "", editName = "", editType = "A", editValue = "", editTtl = "";
+    private int page;
+    private bool zoneView, busy, submitted, editReverse, bulkOpen;
+    private LocalRecord? editing, deleting;
+    private List<string> editPreview = [];
+    private List<BulkLine>? bulkLines;
+    private ElementReference bulkInput;
+
+    protected override async Task OnInitializedAsync()
+    {
+        Watcher.Changed += OnStoreChanged;
+        await LoadAsync();
+        await ReadScriptAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        try
+        {
+            records = [.. (await Data.Records.GetAllAsync()).OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ThenBy(r => TypeRank(r.Type.ToUpperInvariant())).ThenBy(r => r.Value, StringComparer.OrdinalIgnoreCase)];
+            loadError = null;
+        }
+        catch (Exception e)
+        {
+            loadError = e.Message;
+        }
+    }
+
+    /// <summary>The records need the built-in script "local". Without it the page has no effect, and the user must know that.</summary>
+    private async Task ReadScriptAsync()
+    {
+        try
+        {
+            ScriptInfo? script = await ScriptStore.GetAsync(LocalScript);
+            scriptNotice = script is null ? $"The built-in script {LocalScript} is not in the store."
+                : !script.Source.Enabled ? $"The built-in script {LocalScript} is turned off."
+                : script.Status is { Loaded: false } ? $"The built-in script {LocalScript} did not load."
+                : null;
+        }
+        catch (Exception)
+        {
+            // The store is not available at this moment. The page works without the notice.
+            scriptNotice = null;
+        }
+    }
+
+    private void OnStoreChanged(string token)
+    {
+        if (token == DnsSyncTokens.ForKeyValue(Data.Records.StoreName)) _ = InvokeAsync(ReloadAsync);
+        else if (token == DnsSyncTokens.Scripts) _ = InvokeAsync(async () =>
+        {
+            await ReadScriptAsync();
+            StateHasChanged();
+        });
+    }
+
+    private async Task ReloadAsync()
+    {
+        // An action of this page reads the records itself when it is complete.
+        if (busy) return;
+        await LoadAsync();
+        StateHasChanged();
+    }
+
+    // ----- The list -----
+
+    private List<LocalRecord> Filtered()
+    {
+        string text = search.Trim();
+        List<LocalRecord> result = [.. records!.Where(r => (typeFilter is null || r.Type.Equals(typeFilter, StringComparison.OrdinalIgnoreCase))
+            && (text.Length == 0 || r.Name.Contains(text, StringComparison.OrdinalIgnoreCase) || r.Value.Contains(text, StringComparison.OrdinalIgnoreCase) || r.Type.Contains(text, StringComparison.OrdinalIgnoreCase)))];
+        // A delete or a filter can make the current page empty.
+        page = Math.Clamp(page, 0, Math.Max(0, (result.Count - 1) / PageSize));
+        return result;
+    }
+
+    private void OnSearch(ChangeEventArgs e)
+    {
+        search = e.Value?.ToString() ?? "";
+        page = 0;
+    }
+
+    private void SetType(string? type)
+    {
+        typeFilter = type;
+        page = 0;
+    }
+
+    private static RecordType? TypeOf(string type) => CommonTypes.FirstOrDefault(t => t.Type == type) ?? OtherTypes.FirstOrDefault(t => t.Type == type);
+
+    /// <summary>The position of a type in the lists, so that the common types come first.</summary>
+    private static int TypeRank(string type)
+    {
+        int index = Array.FindIndex(CommonTypes, t => t.Type == type);
+        if (index >= 0) return index;
+        index = Array.FindIndex(OtherTypes, t => t.Type == type);
+        return index >= 0 ? CommonTypes.Length + index : int.MaxValue;
+    }
+
+    private static string TypeBadge(string type) => type.ToUpperInvariant() switch
+    {
+        "A" or "AAAA" => "badge-accent",
+        "CNAME" => "badge-violet",
+        "PTR" => "badge-cached",
+        "TXT" => "badge-local",
+        _ => "badge-muted",
+    };
+
+    private static string TtlText(uint ttl) => ttl switch
+    {
+        0 => "0 s",
+        _ when ttl % 86_400 == 0 => $"{ttl / 86_400} d",
+        _ when ttl % 3600 == 0 => $"{ttl / 3600} h",
+        _ when ttl % 60 == 0 => $"{ttl / 60} min",
+        _ => $"{ttl} s",
+    };
+
+    /// <summary>The reason why the server does not answer a stored record, or null.</summary>
+    private string? ProblemOf(LocalRecord record)
+    {
+        if (DnsData.ValidateRecord(record) is { } error) return error;
+        bool isAlias = record.Type.Equals("CNAME", StringComparison.OrdinalIgnoreCase);
+        return !isAlias && records!.Any(r => r.Type.Equals("CNAME", StringComparison.OrdinalIgnoreCase) && SameName(r.Name, record.Name))
+            ? "the name has a CNAME record, and the server answers only that." : null;
+    }
+
+    private static bool SameName(string a, string b) => a.AsSpan().TrimEnd('.').Equals(b.AsSpan().TrimEnd('.'), StringComparison.OrdinalIgnoreCase);
+
+    // ----- Validation -----
+
+    /// <summary>Checks the input and gives the record in the form in which it is stored, or null with the reason.</summary>
+    /// <param name="keepType">A type that is accepted although it is not in the lists: the type that a stored record has already.</param>
+    private static LocalRecord? Normalize(string name, string type, string value, uint ttl, string? keepType, out string? error)
+    {
+        name = name.Trim();
+        type = type.Trim().ToUpperInvariant();
+        value = value.Trim();
+        if (name.Length == 0)
+        {
+            error = "Enter a name such as nas.home.lan.";
+            return null;
+        }
+        if (name.Contains('*'))
+        {
+            error = "A name with * does not work: the server answers a record only for its exact name.";
+            return null;
+        }
+        if (DnsData.ToHostName(name) is not { } host)
+        {
+            error = "Enter a host name such as nas.home.lan: letters, digits, '-' and '_', with periods between the parts.";
+            return null;
+        }
+        if (TypeOf(type) is null && type != keepType)
+        {
+            error = $"The type '{type}' is not supported for local records.";
+            return null;
+        }
+        if (value.Length == 0)
+        {
+            error = "Enter a value.";
+            return null;
+        }
+        // Text without quotation marks would become one string for each word.
+        if (type == "TXT" && !value.StartsWith('"')) value = '"' + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + '"';
+        var record = new LocalRecord { Name = host.ToLowerInvariant(), Type = type, Value = value, Ttl = ttl };
+        error = DnsData.ValidateRecord(record);
+        if (error is not null) return null;
+        // The form that the DNS library writes, so that the same record is found when it is written in another way.
+        if (DnsMnemonics.TryParseRecordType(type, out DnsRecordType parsed)) record.Value = DnsRecordData.Parse(parsed, value).ToString();
+        return record;
+    }
+
+    /// <summary>The reason why the record can not be added to the list, or null. <paramref name="exists"/> is true if the list has the same record.</summary>
+    private static string? Conflict(LocalRecord record, IEnumerable<LocalRecord> list, out bool exists)
+    {
+        exists = false;
+        bool isAlias = record.Type == "CNAME";
+        foreach (LocalRecord other in list)
+        {
+            if (other.Id.Length > 0 && other.Id == record.Id || !SameName(other.Name, record.Name)) continue;
+            bool otherIsAlias = other.Type.Equals("CNAME", StringComparison.OrdinalIgnoreCase);
+            if (other.Type.Equals(record.Type, StringComparison.OrdinalIgnoreCase) && other.Value.Equals(record.Value, StringComparison.OrdinalIgnoreCase))
+            {
+                exists = true;
+                return "This record exists already.";
+            }
+            if (isAlias && otherIsAlias) return $"The name {record.Name} is an alias for {other.Value.TrimEnd('.')} already. A name can have one CNAME record only.";
+            if (isAlias) return $"The name {record.Name} has a record of the type {other.Type.ToUpperInvariant()}. A name with a CNAME record can have no other records: the server would answer only the CNAME. Delete the other records first.";
+            if (otherIsAlias) return $"The name {record.Name} is an alias (CNAME) for {other.Value.TrimEnd('.')}. The server would not answer this record. Delete the CNAME record first.";
+        }
+        return null;
+    }
+
+    private static string ReverseName(IPAddress address)
+    {
+        byte[] bytes = address.GetAddressBytes();
+        if (bytes.Length == 4) return $"{bytes[3]}.{bytes[2]}.{bytes[1]}.{bytes[0]}.in-addr.arpa";
+        var name = new StringBuilder(72);
+        for (int i = bytes.Length - 1; i >= 0; i--) name.Append("0123456789abcdef"[bytes[i] & 15]).Append('.').Append("0123456789abcdef"[bytes[i] >> 4]).Append('.');
+        return name.Append("ip6.arpa").ToString();
+    }
+
+    /// <summary>The PTR record that belongs to an A or AAAA record, or null if the list has a PTR record for the address already.</summary>
+    private LocalRecord? ReverseOf(LocalRecord record)
+    {
+        if (record.Type is not ("A" or "AAAA") || !IPAddress.TryParse(record.Value, out IPAddress? address)) return null;
+        string name = ReverseName(address);
+        return records!.Any(r => r.Type.Equals("PTR", StringComparison.OrdinalIgnoreCase) && SameName(r.Name, name))
+            ? null : new LocalRecord { Name = name, Type = "PTR", Value = record.Name + ".", Ttl = record.Ttl };
+    }
+
+    // ----- Add and edit -----
+
+    private void OpenAdd()
+    {
+        editing = new LocalRecord();
+        (editName, editType, editValue, editTtl, editReverse) = ("", typeFilter is not null && TypeOf(typeFilter) is not null ? typeFilter : "A", "", DefaultTtl.ToString(), false);
+        submitted = false;
+        Revalidate();
+    }
+
+    private void OpenEdit(LocalRecord record)
+    {
+        editing = record;
+        (editName, editType, editValue, editTtl, editReverse) = (record.Name, record.Type.ToUpperInvariant(), record.Value, record.Ttl.ToString(), false);
+        submitted = false;
+        Revalidate();
+    }
+
+    /// <summary>Checks the form and makes the preview. Returns the records to store: the record of the form, and the reverse record if it is wanted.</summary>
+    private List<LocalRecord> Revalidate()
+    {
+        editPreview = [];
+        var result = new List<LocalRecord>();
+        if (editing is null || records is null) return result;
+        if (!uint.TryParse(editTtl.Trim(), out uint ttl) || ttl > MaxTtl)
+        {
+            editError = $"The TTL must be a number of seconds from 0 to {MaxTtl}.";
+            return result;
+        }
+        string? keepType = editing.Id.Length == 0 ? null : editing.Type.ToUpperInvariant();
+        LocalRecord? record = Normalize(editName, editType, editValue, ttl, keepType, out editError);
+        if (record is null) return result;
+        record.Id = editing.Id;
+        editError = Conflict(record, records, out _);
+        if (editError is not null) return result;
+        result.Add(record);
+        if (editing.Id.Length == 0 && editReverse && ReverseOf(record) is { } reverse) result.Add(reverse);
+        editPreview = [.. result.Select(r => r.ToZoneLine())];
+        return result;
+    }
+
+    private async Task SaveAsync()
+    {
+        if (editing is null || busy) return;
+        submitted = true;
+        List<LocalRecord> changed = Revalidate();
+        if (changed.Count == 0) return;
+        bool isNew = editing.Id.Length == 0;
+        busy = true;
+        try
+        {
+            foreach (LocalRecord record in changed) await Data.Records.SaveAsync(record);
+            await Data.RebuildRuntimeAsync();
+            editing = null;
+            Toasts.Show(changed.Count > 1 ? $"Added {changed[0].Name} and its reverse record." : isNew ? $"Added {changed[0].Name}." : $"Saved {changed[0].Name}.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The record was not saved: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+        await LoadAsync();
+    }
+
+    private async Task DeleteAsync()
+    {
+        if (deleting is not { } record || busy) return;
+        busy = true;
+        try
+        {
+            await Data.Records.DeleteAsync(record.Id);
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show($"Deleted {record.Name} {record.Type.ToUpperInvariant()}.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The record was not deleted: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+            deleting = null;
+        }
+        await LoadAsync();
+    }
+
+    private async Task ExportAsync()
+    {
+        if (records is null) return;
+        string text = string.Concat(records.Where(r => DnsData.ValidateRecord(r) is null).Select(r => r.ToZoneLine() + "\n"));
+        try
+        {
+            await JS.InvokeVoidAsync("teddDns.download", "local-records.zone", text, "text/plain");
+        }
+        catch (Exception e) when (e is JSException or JSDisconnectedException or OperationCanceledException)
+        {
+            Toasts.Error("The file could not be made: " + e.Message);
+        }
+    }
+
+    // ----- Add many -----
+
+    private void OpenBulk()
+    {
+        bulkOpen = true;
+        bulkLines = null;
+        bulkError = null;
+    }
+
+    private async Task CheckBulkAsync()
+    {
+        if (records is null || busy) return;
+        bulkLines = null;
+        bulkLines = await ReadBulkAsync();
+    }
+
+    /// <summary>Reads the text field and checks each line against the records of this moment. Returns null, with <see cref="bulkError"/> set, if the text could not be read.</summary>
+    private async Task<List<BulkLine>?> ReadBulkAsync()
+    {
+        bulkError = null;
+        try
+        {
+            // The text comes as a stream: one message of the connection can not carry a long text.
+            IJSStreamReference reference = await JS.InvokeAsync<IJSStreamReference>("teddScripts.readField", bulkInput);
+            await using (reference)
+            {
+                await using Stream stream = await reference.OpenReadStreamAsync(MaxBulkBytes);
+                using var reader = new StreamReader(stream, Encoding.UTF8);
+                return ParseBulk(await reader.ReadToEndAsync(), records ?? []);
+            }
+        }
+        catch (Exception e) when (e is JSException or JSDisconnectedException or OperationCanceledException or IOException)
+        {
+            bulkError = "The text could not be read: " + e.Message;
+            return null;
+        }
+    }
+
+    /// <summary>True for an IPv4 address with four parts and for an IPv6 address. <see cref="IPAddress.TryParse(string, out IPAddress)"/> alone accepts a number such as "10" too.</summary>
+    private static bool IsAddress(string text, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IPAddress? address) =>
+        IPAddress.TryParse(text, out address)
+        && (address.AddressFamily == AddressFamily.InterNetworkV6 ? text.Contains(':') : address.AddressFamily == AddressFamily.InterNetwork && text.Count(c => c == '.') == 3);
+
+    private static List<BulkLine> ParseBulk(string text, List<LocalRecord> existing)
+    {
+        var result = new List<BulkLine>();
+        // The records that the list will have, so that a line is checked against the lines before it too.
+        var all = new List<LocalRecord>(existing);
+        int number = 0;
+        foreach (string raw in text.ReplaceLineEndings("\n").Split('\n'))
+        {
+            number++;
+            string line = raw.Trim();
+            if (line.Length == 0 || line[0] is '#' or ';') continue;
+
+            var found = new List<(LocalRecord? Record, string? Error)>();
+            string[] parts = line.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+            if (IsAddress(parts[0], out IPAddress? address))
+            {
+                // The form of a hosts file: an address, then one or more names, then an optional comment.
+                string type = address.AddressFamily == AddressFamily.InterNetwork ? "A" : "AAAA";
+                foreach (string name in parts.Skip(1).TakeWhile(p => p[0] is not ('#' or ';')))
+                    found.Add((Normalize(name, type, address.ToString(), DefaultTtl, null, out string? error), error));
+                if (found.Count == 0) found.Add((null, "A name is missing after the address."));
+            }
+            else
+            {
+                try
+                {
+                    DnsRecord parsed = DnsRecord.Parse(line, DefaultTtl);
+                    if (parsed.Class != DnsClass.IN) found.Add((null, "Only the class IN is supported."));
+                    else found.Add((Normalize(parsed.Name.ToString(false), parsed.Type.ToMnemonic(), parsed.Data.ToString(), parsed.Ttl, null, out string? error), error));
+                }
+                catch (Exception e) when (e is FormatException or DnsFormatException or ArgumentException or OverflowException)
+                {
+                    found.Add((null, e.Message));
+                }
+            }
+
+            foreach ((LocalRecord? record, string? error) in found)
+            {
+                if (record is null)
+                {
+                    result.Add(new BulkLine(number, line, null, error));
+                    continue;
+                }
+                string? conflict = Conflict(record, all, out bool exists);
+                if (conflict is null) all.Add(record);
+                result.Add(new BulkLine(number, line, conflict is null ? record : null, exists ? null : conflict));
+            }
+        }
+        return result;
+    }
+
+    private async Task AddBulkAsync()
+    {
+        if (bulkLines is not { } shown || busy) return;
+        busy = true;
+        int stored = 0;
+        List<LocalRecord> add = [];
+        try
+        {
+            // The text or the records can have changed after the check. The user must see what is added.
+            if (await ReadBulkAsync() is not { } current) return;
+            bulkLines = current;
+            if (!current.Select(BulkKey).SequenceEqual(shown.Select(BulkKey)))
+            {
+                bulkError = "The text or the records changed after the check. Nothing was added. This is the new result: look at it, then add the records.";
+                return;
+            }
+            add = [.. current.Where(l => l.Record is not null).Select(l => l.Record!)];
+            if (add.Count == 0) return;
+            foreach (LocalRecord record in add)
+            {
+                await Data.Records.SaveAsync(record);
+                stored++;
+            }
+            bulkOpen = false;
+            Toasts.Show($"Added {stored:N0} {(stored == 1 ? "record" : "records")}.");
+        }
+        catch (Exception e)
+        {
+            bulkLines = null;
+            bulkError = $"{stored:N0} of {add.Count:N0} records were added, then the store failed: {e.Message}";
+        }
+        finally
+        {
+            busy = false;
+        }
+        if (stored == 0) return;
+        try
+        {
+            // One build of the runtime data for all records, also for the records that were stored before an error.
+            await Data.RebuildRuntimeAsync();
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The records are stored, but the server could not load them: " + e.Message);
+        }
+        await LoadAsync();
+    }
+
+    private static (int Number, string? Line, string? Error) BulkKey(BulkLine line) => (line.Number, line.Record?.ToZoneLine(), line.Error);
+
+    public void Dispose() => Watcher.Changed -= OnStoreChanged;
+}

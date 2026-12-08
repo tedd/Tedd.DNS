@@ -1,0 +1,539 @@
+using System.Globalization;
+
+namespace Tedd.DNS.Web.Tests;
+
+/// <summary>The built-in scripts of the web interface, with the runtime stores that <see cref="DnsData"/> writes for them.</summary>
+[TestClass]
+public sealed class BuiltInScriptTests
+{
+    private const string Upstream = "10.5.5.5";
+
+    [TestMethod]
+    public void EachBuiltInScriptCompilesWithoutMessages()
+    {
+        Assert.HasCount(5, BuiltInScripts.All);
+        foreach (DnsScriptSource script in BuiltInScripts.All)
+        {
+            ScriptCompilation result = ScriptCompiler.Compile(script.Name, script.Code);
+            Assert.IsTrue(result.Success, $"{script.Name}: {string.Join("; ", result.Diagnostics)}");
+            Assert.IsEmpty(result.Diagnostics, $"{script.Name}: {string.Join("; ", result.Diagnostics)}");
+            Assert.IsTrue(script.ReadOnly);
+            Assert.IsTrue(BuiltInScripts.IsBuiltIn(script.Name));
+        }
+        CollectionAssert.AreEqual(new[] { "builtin.ratelimit", "builtin.local", "builtin.blocking", "builtin.forward", "builtin.log" }, BuiltInScripts.All.Select(s => s.Name).ToArray());
+    }
+
+    [TestMethod]
+    public void TheScriptTemplateCompiles()
+    {
+        ScriptCompilation result = ScriptCompiler.Compile("template", ScriptService.Template);
+        Assert.IsTrue(result.Success, string.Join("; ", result.Diagnostics));
+    }
+
+    [TestMethod]
+    public async Task ANameWithoutARuleGoesUpstream()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        Assert.AreEqual(Upstream, await host.AddressAsync("www.example.org"));
+        Assert.AreEqual(1, host.UpstreamRequests);
+    }
+
+    [TestMethod]
+    public async Task ExactDenyRuleBlocksOnlyThatName()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        await host.AddRuleAsync("Ads.Example.com.");
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.example.com"));
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("ADS.example.COM"), "The match ignores case.");
+        Assert.AreEqual("::", await host.AddressAsync("ads.example.com", DnsRecordType.AAAA));
+        DnsMessage? mx = await host.AskAsync("ads.example.com", DnsRecordType.MX);
+        Assert.AreEqual(DnsResponseCode.NoError, mx!.ResponseCode);
+        Assert.IsEmpty(mx.Answers);
+        Assert.AreEqual(Upstream, await host.AddressAsync("sub.ads.example.com"), "An exact rule does not match subdomains.");
+        Assert.AreEqual(Upstream, await host.AddressAsync("example.com"));
+        Assert.AreEqual(2, host.UpstreamRequests);
+    }
+
+    [TestMethod]
+    public async Task RegexRuleAndSubdomainExpressionBlock()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        await host.AddRuleAsync(@"^track(er)?\d*\.", DomainKind.Deny, DomainMatch.Regex);
+        await host.AddRuleAsync(DnsData.SubdomainExpression("Doubleclick.net."), DomainKind.Deny, DomainMatch.Regex);
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("tracker12.example.org"));
+        Assert.AreEqual(Upstream, await host.AddressAsync("notrack.example.org"));
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("doubleclick.net"));
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("a.b.doubleclick.net"));
+        Assert.AreEqual(Upstream, await host.AddressAsync("notdoubleclick.net"));
+    }
+
+    [TestMethod]
+    public async Task SubscribedListBlocksDomainAndSubdomainsAndAllowRuleWins()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        var list = new SubscribedList { Address = "memory", Kind = ListKind.Block };
+        await host.Data.Lists.SaveAsync(list);
+        await host.Io.ReplaceListAsync(list.StoreName, ["ads.example.net", "metrics.example"]);
+        await host.Data.RebuildRuntimeAsync();
+
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.example.net"));
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("cdn.ads.example.net"), "A list entry covers its subdomains.");
+        Assert.AreEqual(Upstream, await host.AddressAsync("example.net"));
+
+        await host.AddRuleAsync("cdn.ads.example.net", DomainKind.Allow);
+        Assert.AreEqual(Upstream, await host.AddressAsync("cdn.ads.example.net"), "An allow rule wins over a list.");
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.example.net"));
+
+        // A list that is turned off has no effect, and its domains leave the store.
+        list.Enabled = false;
+        await host.Data.Lists.SaveAsync(list);
+        await host.Data.RebuildRuntimeAsync();
+        Assert.AreEqual(Upstream, await host.AddressAsync("ads.example.net"));
+        Assert.DoesNotContain(list.StoreName, await host.Io.GetListStoresAsync());
+    }
+
+    [TestMethod]
+    public async Task GroupsSelectTheRulesOfAClient()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        var kids = new DnsGroup { Name = "Kids" };
+        var open = new DnsGroup { Name = "Open" };
+        await host.Data.Groups.SaveAsync(kids);
+        await host.Data.Groups.SaveAsync(open);
+        await host.Data.Clients.SaveAsync(new DnsClientEntry { Address = "192.168.1.50", GroupIds = [kids.Id] });
+        await host.Data.Clients.SaveAsync(new DnsClientEntry { Address = "192.168.2.0/24", GroupIds = [open.Id] });
+        await host.Data.Clients.SaveAsync(new DnsClientEntry { Address = "192.168.2.77", GroupIds = [DnsGroup.DefaultId, kids.Id] });
+        await host.Data.Clients.SaveAsync(new DnsClientEntry { Address = "fd00::/64", GroupIds = [] });
+        await host.AddRuleAsync("games.example", DomainKind.Deny, DomainMatch.Exact, kids.Id);
+        await host.AddRuleAsync("ads.example");
+
+        // A client that is not listed is in the default group.
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.example", client: "10.0.0.1"));
+        Assert.AreEqual(Upstream, await host.AddressAsync("games.example", client: "10.0.0.1"));
+        // The client of the group "Kids" has only the rules of that group.
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("games.example", client: "192.168.1.50"));
+        Assert.AreEqual(Upstream, await host.AddressAsync("ads.example", client: "192.168.1.50"));
+        // A network, and a host inside it with its own entry: the host entry wins.
+        Assert.AreEqual(Upstream, await host.AddressAsync("ads.example", client: "192.168.2.5"));
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.example", client: "192.168.2.77"));
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("games.example", client: "192.168.2.77"));
+        // A client without a group has no rules.
+        Assert.AreEqual(Upstream, await host.AddressAsync("ads.example", client: "fd00::5"));
+
+        // A group that is turned off gives its clients no rules.
+        kids.Enabled = false;
+        await host.Data.Groups.SaveAsync(kids);
+        await host.Data.RebuildRuntimeAsync();
+        Assert.AreEqual(Upstream, await host.AddressAsync("games.example", client: "192.168.1.50"));
+
+        // A deleted group leaves no list behind.
+        await host.Data.Groups.DeleteAsync(kids.Id);
+        await host.Data.RebuildRuntimeAsync();
+        Assert.IsFalse((await host.Io.GetListStoresAsync()).Any(s => s.StartsWith($"rt.g.{kids.Id}.", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task BlockingModesGiveTheConfiguredAnswer()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        await host.AddRuleAsync("ads.example");
+
+        await host.Settings.SetAsync(UiConfigKeys.BlockingMode, "nxdomain");
+        await host.Host.NotifyChangedAsync();
+        Assert.AreEqual(DnsResponseCode.NameError, (await host.AskAsync("ads.example"))!.ResponseCode);
+
+        await host.Settings.SetAsync(UiConfigKeys.BlockingMode, "nodata");
+        await host.Host.NotifyChangedAsync();
+        DnsMessage? empty = await host.AskAsync("ads.example");
+        Assert.AreEqual(DnsResponseCode.NoError, empty!.ResponseCode);
+        Assert.IsEmpty(empty.Answers);
+
+        await host.Settings.SetAsync(UiConfigKeys.BlockingMode, "ip");
+        await host.Settings.SetAsync(UiConfigKeys.BlockingIPv4, "192.168.1.2");
+        await host.Settings.SetAsync(UiConfigKeys.BlockingIPv6, "fd00::2");
+        await host.Host.NotifyChangedAsync();
+        Assert.AreEqual("192.168.1.2", await host.AddressAsync("ads.example"));
+        Assert.AreEqual("fd00::2", await host.AddressAsync("ads.example", DnsRecordType.AAAA));
+    }
+
+    [TestMethod]
+    public async Task BlockingCanBeTurnedOffAndResumesAfterTheTime()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        await host.AddRuleAsync("ads.example");
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.example"));
+
+        await host.Settings.SetBlockingAsync(false);
+        await host.Host.NotifyChangedAsync();
+        Assert.IsFalse(host.Settings.IsBlockingActive);
+        Assert.AreEqual(Upstream, await host.AddressAsync("ads.example"));
+
+        await host.Settings.SetBlockingAsync(true);
+        await host.Host.NotifyChangedAsync();
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.example"));
+
+        // Off for some seconds: the script turns blocking on again by itself, with no configuration change.
+        await host.Settings.SetBlockingAsync(false, TimeSpan.FromSeconds(6));
+        await host.Host.NotifyChangedAsync();
+        Assert.IsNotNull(host.Settings.BlockingResumesAt);
+        Assert.AreEqual(Upstream, await host.AddressAsync("ads.example"));
+        long end = Environment.TickCount64 + 30_000;
+        while (await host.AddressAsync("ads.example") != "0.0.0.0")
+        {
+            Assert.IsLessThan(end, Environment.TickCount64, "Blocking did not resume.");
+            await Task.Delay(100);
+        }
+        Assert.IsTrue(host.Settings.IsBlockingActive);
+    }
+
+    [TestMethod]
+    public async Task LocalRecordsAnswerBeforeBlockingAndFollowAliases()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = "nas.home.lan", Type = "A", Value = "192.168.1.10", Ttl = 60 });
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = "nas.home.lan", Type = "AAAA", Value = "fd00::10" });
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = "files.home.lan", Type = "CNAME", Value = "nas.home.lan." });
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = "www.home.lan", Type = "CNAME", Value = "outside.example.org." });
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = "home.lan", Type = "TXT", Value = "\"hello world\"" });
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = "bad.home.lan", Type = "A", Value = "not an address" });
+        await host.Data.RebuildRuntimeAsync();
+        await host.AddRuleAsync("nas.home.lan");
+
+        Assert.AreEqual("192.168.1.10", await host.AddressAsync("NAS.home.lan"), "A local record wins over a deny rule.");
+        Assert.AreEqual("fd00::10", await host.AddressAsync("nas.home.lan", DnsRecordType.AAAA));
+        DnsMessage? alias = await host.AskAsync("files.home.lan");
+        Assert.HasCount(2, alias!.Answers);
+        Assert.AreEqual(DnsRecordType.CNAME, alias.Answers[0].Type);
+        Assert.AreEqual("192.168.1.10", ((ARecordData)alias.Answers[1].Data).Address.ToString());
+        DnsMessage? outside = await host.AskAsync("www.home.lan");
+        Assert.AreEqual(Upstream, ((ARecordData)outside!.Answers[^1].Data).Address.ToString(), "An alias to a name that is not local is completed upstream.");
+        DnsMessage? text = await host.AskAsync("home.lan", DnsRecordType.TXT);
+        Assert.HasCount(1, text!.Answers);
+        // The name exists, but not with this type: no records, and no request upstream.
+        int before = host.UpstreamRequests;
+        DnsMessage? none = await host.AskAsync("home.lan", DnsRecordType.MX);
+        Assert.AreEqual(DnsResponseCode.NoError, none!.ResponseCode);
+        Assert.IsEmpty(none.Answers);
+        Assert.AreEqual(before, host.UpstreamRequests);
+        Assert.AreEqual(Upstream, await host.AddressAsync("bad.home.lan"), "A record that is not valid is not stored for the script.");
+        Assert.IsNotNull(DnsData.ValidateRecord(new LocalRecord { Name = "bad.home.lan", Type = "A", Value = "not an address" }));
+    }
+
+    [TestMethod]
+    public async Task ConditionalForwardingSelectsTheServerByDomain()
+    {
+        var lan = new DnsServer(new DelegateDnsHandler(request =>
+        {
+            DnsMessage response = DnsMessage.CreateResponse(request);
+            response.AddAnswer(System.Net.IPAddress.Parse("192.168.1.99"), 60);
+            return response;
+        }), new DnsListenEndpoint(System.Net.IPAddress.Loopback, 0, DnsListenProtocols.Udp));
+        lan.Start();
+        await using (lan)
+        {
+            await using WebTestHost host = await WebTestHost.StartAsync();
+            await host.Settings.SetAsync(UiConfigKeys.ConditionalForwarding, $"# the router\nhome.lan = {lan.LocalEndPoints[0]}\nnot a rule\n");
+            await host.Host.NotifyChangedAsync();
+            Assert.AreEqual("192.168.1.99", await host.AddressAsync("printer.home.lan"));
+            Assert.AreEqual("192.168.1.99", await host.AddressAsync("home.lan"));
+            Assert.AreEqual(Upstream, await host.AddressAsync("nothome.lan"));
+            Assert.AreEqual(Upstream, await host.AddressAsync("www.example.org"));
+        }
+    }
+
+    [TestMethod]
+    public async Task RateLimitRefusesAClientAboveTheCount()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync((UiConfigKeys.RateLimitCount, "3"), (UiConfigKeys.RateLimitSeconds, "3600"));
+        for (int i = 0; i < 3; i++) Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync($"n{i}.example.org", client: "10.1.1.1"))!.ResponseCode);
+        Assert.AreEqual(DnsResponseCode.Refused, (await host.AskAsync("n4.example.org", client: "10.1.1.1"))!.ResponseCode);
+        Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("n5.example.org", client: "10.1.1.2"))!.ResponseCode, "Each client has its own count.");
+
+        await host.Settings.SetAsync(UiConfigKeys.RateLimitCount, 0);
+        await host.Host.NotifyChangedAsync();
+        Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("n6.example.org", client: "10.1.1.1"))!.ResponseCode);
+    }
+
+    [TestMethod]
+    public async Task QueryLogIndexShowsTheRequestsWithStatusAndScope()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync((UiConfigKeys.RateLimitCount, "100"));
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = "nas.home.lan", Type = "A", Value = "192.168.1.10" });
+        await host.AddRuleAsync("ads.example");
+        await host.AddRuleAsync(@"^tracker\.", DomainKind.Deny, DomainMatch.Regex);
+        var list = new SubscribedList { Address = "memory", Kind = ListKind.Block };
+        await host.Data.Lists.SaveAsync(list);
+        await host.Io.ReplaceListAsync(list.StoreName, ["listed.example"]);
+        await host.Data.RebuildRuntimeAsync();
+
+        // The log time has a resolution of one millisecond; the pauses give each request a different time.
+        await host.AskAsync("www.example.org", client: "192.168.1.20");
+        await Task.Delay(20);
+        await host.AskAsync("www.example.org", DnsRecordType.AAAA, client: "192.168.1.20");
+        await Task.Delay(20);
+        await host.AskAsync("ads.example", client: "192.168.1.20");
+        await Task.Delay(20);
+        await host.AskAsync("tracker.example", client: "192.168.1.21");
+        await Task.Delay(20);
+        await host.AskAsync("x.listed.example", client: "192.168.1.21");
+        await Task.Delay(20);
+        await host.AskAsync("nas.home.lan", client: "fd00::21");
+
+        await host.Log.RefreshAsync(flush: true);
+        Assert.AreEqual(6, host.Log.Count);
+        UserScope all = UserScope.For(new ApplicationUser { Role = AppRoles.Admin }, null);
+        List<QueryEntry> entries = host.Log.Query(all, new QueryFilter(), 0, 100, out int total);
+        Assert.AreEqual(6, total);
+        Assert.AreEqual("nas.home.lan", entries[0].Domain, "The newest record is first.");
+        CollectionAssert.AreEqual(
+            new[] { DnsQueryStatus.Local, DnsQueryStatus.BlockedList, DnsQueryStatus.BlockedRegex, DnsQueryStatus.BlockedExact, DnsQueryStatus.Forwarded, DnsQueryStatus.Forwarded },
+            entries.Select(e => e.Status).ToArray());
+        Assert.AreEqual("fd00::21", entries[0].Client.ToString());
+        Assert.AreEqual(DnsRecordType.AAAA, entries[4].Type);
+        Assert.AreEqual(DnsResponseCode.NoError, entries[5].ResponseCode);
+
+        // Filters and pages.
+        Assert.HasCount(2, host.Log.Query(all, new QueryFilter(Domain: "WWW.example"), 0, 100, out _));
+        Assert.HasCount(3, host.Log.Query(all, new QueryFilter(Status: [DnsQueryStatus.BlockedExact, DnsQueryStatus.BlockedList, DnsQueryStatus.BlockedRegex]), 0, 100, out _));
+        Assert.HasCount(2, host.Log.Query(all, new QueryFilter(Client: "192.168.1.21"), 0, 100, out _));
+        Assert.HasCount(5, host.Log.Query(all, new QueryFilter(Client: "192.168.1."), 0, 100, out _), "Text that is not a full address is the start of an address.");
+        Assert.IsEmpty(host.Log.Query(all, new QueryFilter(Client: "192.168.1.2"), 0, 100, out _), "A full address selects that client only, not 192.168.1.20.");
+        Assert.HasCount(1, host.Log.Query(all, new QueryFilter(Client: "FD00:0::21"), 0, 100, out _));
+        Assert.HasCount(1, host.Log.Query(all, new QueryFilter(Type: DnsRecordType.AAAA), 0, 100, out _));
+        List<QueryEntry> page = host.Log.Query(all, new QueryFilter(), 2, 2, out total);
+        Assert.AreEqual(6, total);
+        CollectionAssert.AreEqual(new[] { "tracker.example", "ads.example" }, page.Select(e => e.Domain).ToArray());
+        Assert.IsEmpty(host.Log.Query(all, new QueryFilter(To: DateTimeOffset.UtcNow.AddHours(-1)), 0, 100, out _));
+
+        // The dashboard.
+        DashboardData dashboard = host.Log.GetDashboard(all);
+        Assert.AreEqual(6, dashboard.Total);
+        Assert.AreEqual(3, dashboard.Blocked);
+        Assert.AreEqual(2, dashboard.Forwarded);
+        Assert.AreEqual(1, dashboard.Local);
+        Assert.AreEqual(50.0, dashboard.BlockedPercent);
+        Assert.AreEqual(5, dashboard.UniqueDomains);
+        Assert.AreEqual(3, dashboard.UniqueClients);
+        Assert.HasCount(144, dashboard.Timeline);
+        Assert.AreEqual(3, dashboard.Timeline.Sum(b => b.Blocked));
+        Assert.AreEqual(3, dashboard.Timeline.Sum(b => b.Permitted));
+        Assert.AreEqual(new NameCount("www.example.org", 2), dashboard.TopPermitted[0]);
+        Assert.HasCount(3, dashboard.TopBlocked);
+        Assert.AreEqual(new NameCount("192.168.1.20", 3), dashboard.TopClients[0]);
+
+        // The clients.
+        List<ClientActivity> clients = host.Log.GetClients(all);
+        CollectionAssert.AreEqual(new[] { "192.168.1.20", "192.168.1.21", "fd00::21" }, clients.Select(c => c.Client.ToString()).ToArray());
+        Assert.AreEqual((3L, 1L), (clients[0].Queries, clients[0].Blocked));
+        Assert.AreEqual((2L, 2L), (clients[1].Queries, clients[1].Blocked));
+        Assert.IsLessThan(TimeSpan.FromMinutes(1), DateTimeOffset.UtcNow - clients[2].LastSeen);
+
+        // A restricted user sees only the own addresses; the address of the browser can count as one.
+        var user = new ApplicationUser { Role = AppRoles.User, RestrictToOwnData = true, OwnAddresses = ["192.168.1.21"], IncludeBrowserAddress = false };
+        UserScope own = UserScope.For(user, "fd00::21");
+        Assert.HasCount(2, host.Log.Query(own, new QueryFilter(), 0, 100, out total));
+        Assert.AreEqual(2, total);
+        Assert.AreEqual(2, host.Log.GetDashboard(own).Total);
+        Assert.AreEqual("192.168.1.21", host.Log.GetClients(own).Single().Client.ToString());
+        user.IncludeBrowserAddress = true;
+        Assert.HasCount(3, host.Log.Query(UserScope.For(user, "fd00::21"), new QueryFilter(), 0, 100, out _));
+        user.OwnAddresses = ["192.168.1.0/24"];
+        Assert.HasCount(5, host.Log.Query(UserScope.For(user, null), new QueryFilter(), 0, 100, out _));
+        Assert.IsEmpty(host.Log.Query(UserScope.None, new QueryFilter(), 0, 100, out _));
+
+        // A second read adds nothing, and new requests arrive one time.
+        await Task.Delay(1100);
+        await host.Log.RefreshAsync(flush: true);
+        Assert.AreEqual(6, host.Log.Count);
+        await host.AskAsync("later.example.org");
+        await host.Log.RefreshAsync(flush: false);
+        await host.Server.FlushLogAsync();
+        await host.Log.RefreshAsync(flush: false);
+        await host.Log.RefreshAsync(flush: false);
+        Assert.AreEqual(7, host.Log.Count);
+        Assert.AreEqual("later.example.org", host.Log.Query(all, new QueryFilter(), 0, 1, out _)[0].Domain);
+    }
+
+    [TestMethod]
+    public async Task QueryLogIndexPutsBlocksThatAreNotInTimeOrderIntoTimeOrder()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        UserScope all = UserScope.For(new ApplicationUser { Role = AppRoles.Admin }, null);
+
+        // Two blocks as two buffer stripes write them: each in time order, but the times of the two interleave.
+        await AppendAsync(now - 5000, ("a1.example", now - 9000), ("a2.example", now - 7000), ("a3.example", now - 5000));
+        await AppendAsync(now - 4999, ("b1.example", now - 8000), ("b2.example", now - 6000), ("b3.example", now - 5000));
+        await host.Log.RefreshAsync();
+        CollectionAssert.AreEqual(new[] { "b3.example", "a3.example", "b2.example", "a2.example", "b1.example", "a1.example" }, Names(),
+            "Newest first; records of the same millisecond stay in the order of arrival.");
+
+        // A block of another node arrives later with older records: they go to their place in time.
+        await AppendAsync(now - 4000, ("c1.example", now - 8500), ("c2.example", now - 5500), ("c3.example", now - 4000));
+        await host.Log.RefreshAsync();
+        CollectionAssert.AreEqual(new[] { "c3.example", "b3.example", "a3.example", "c2.example", "b2.example", "a2.example", "b1.example", "c1.example", "a1.example" }, Names());
+        Assert.AreEqual(now - 8500, host.Log.Query(all, new QueryFilter(Domain: "c1.example"), 0, 1, out _)[0].UnixMilliseconds);
+
+        string[] Names() => host.Log.Query(all, new QueryFilter(), 0, 100, out _).Select(e => e.Domain).ToArray();
+
+        async Task AppendAsync(long writtenAt, params (string Name, long Time)[] records)
+        {
+            byte[] buffer = new byte[4096];
+            int length = 0;
+            foreach ((string name, long time) in records)
+            {
+                int written = DnsQueryLogFormat.Write(buffer.AsSpan(length), time, 0, NetAddress.Parse("192.0.2.1"), DnsTransportProtocol.Udp, DnsQueryStatus.Forwarded, 0,
+                    DnsRecordType.A, DnsName.Parse(name).Wire, default);
+                Assert.AreNotEqual(0, written);
+                length += written;
+            }
+            await host.Io.AppendQueryLogAsync(writtenAt, records.Length, buffer.AsMemory(0, length).ToArray());
+        }
+    }
+
+    [TestMethod]
+    public async Task BuiltInScriptsAreReadOnlyCanBeTurnedOffAndCloned()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        await host.AddRuleAsync("ads.example");
+        List<ScriptInfo> scripts = await host.Scripts.GetAllAsync();
+        Assert.HasCount(5, scripts);
+        Assert.IsTrue(scripts.All(s => s.IsBuiltIn && s.Status is { Loaded: true }));
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => host.Scripts.SaveAsync("builtin.blocking", "// changed", true, 20));
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => host.Scripts.DeleteAsync("builtin.blocking"));
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => host.Scripts.SaveAsync("builtin.new", "// new", true, 20));
+        Assert.IsNotNull(ScriptService.ValidateName("has space"));
+        Assert.IsNull(ScriptService.ValidateName("my-script.v2"));
+
+        // Off: the name is not blocked any more. The state survives the next start of the web interface.
+        await host.Scripts.SetEnabledAsync("builtin.blocking", false);
+        Assert.AreEqual(Upstream, await host.AddressAsync("ads.example"));
+        Assert.AreEqual(0, await BuiltInScripts.InstallAsync(host.Io));
+        Assert.IsFalse((await host.Scripts.GetAsync("builtin.blocking"))!.Source.Enabled);
+
+        // A clone is a user script: off at first, and free to change.
+        DnsScriptSource clone = await host.Scripts.CloneAsync("builtin.blocking", "my-blocking");
+        Assert.IsFalse(clone.Enabled);
+        Assert.IsFalse(clone.ReadOnly);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => host.Scripts.CloneAsync("builtin.blocking", "my-blocking"));
+        await host.Scripts.SaveAsync("my-blocking", clone.Code.Replace("DnsQueryStatus.BlockedExact", "DnsQueryStatus.Custom1", StringComparison.Ordinal), true, clone.Order);
+        ScriptInfo? info = await host.Scripts.GetAsync("my-blocking");
+        Assert.IsTrue(info!.Status is { Loaded: true }, string.Join("; ", info.Status?.Diagnostics ?? []));
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.example"));
+        await host.Log.RefreshAsync(flush: true);
+        Assert.AreEqual(DnsQueryStatus.Custom1, host.Log.Query(UserScope.For(new ApplicationUser { Role = AppRoles.Admin }, null), new QueryFilter(Domain: "ads.example"), 0, 1, out _)[0].Status);
+
+        await host.Scripts.DeleteAsync("my-blocking");
+        Assert.IsNull(await host.Scripts.GetAsync("my-blocking"));
+        Assert.AreEqual(Upstream, await host.AddressAsync("ads.example"));
+
+        // A changed built-in script in the store is written again at the next start.
+        DnsScriptSource stored = (await host.Io.GetScriptsAsync()).First(s => s.Name == "builtin.log");
+        await host.Io.SaveScriptAsync(stored with { Code = "// tampered" });
+        Assert.AreEqual(1, await BuiltInScripts.InstallAsync(host.Io));
+        Assert.AreEqual(BuiltInScripts.All.First(s => s.Name == "builtin.log").Code, (await host.Io.GetScriptsAsync()).First(s => s.Name == "builtin.log").Code);
+    }
+
+    [TestMethod]
+    public async Task SubscribedListUpdatesFromAFile()
+    {
+        string directory = Path.Combine(Environment.GetEnvironmentVariable("TEDD_DNS_TEST_ROOT") is { Length: > 0 } root ? root : Path.Combine(Path.GetTempPath(), "tedd-dns-tests"), "web", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string file = Path.Combine(directory, "list.txt");
+            await File.WriteAllTextAsync(file, "# a hosts file\n0.0.0.0 ads.filelist.example\n127.0.0.1 localhost\n||filter.example^\nplain.example\nplain.example\nhttp://not/a/domain\n");
+            await using WebTestHost host = await WebTestHost.StartAsync();
+            var gravity = new GravityService(host.Io, host.Data, host.Settings, null!, Microsoft.Extensions.Logging.Abstractions.NullLogger<GravityService>.Instance);
+            var good = new SubscribedList { Address = file };
+            var missing = new SubscribedList { Address = Path.Combine(directory, "missing.txt") };
+            await host.Data.Lists.SaveAsync(good);
+            await host.Data.Lists.SaveAsync(missing);
+
+            var messages = new List<GravityProgress>();
+            Assert.IsTrue(await gravity.UpdateAsync(null, new SynchronousProgress(messages.Add)));
+            SubscribedList updated = (await host.Data.Lists.GetAsync(good.Id))!;
+            Assert.AreEqual(3, updated.EntryCount);
+            Assert.AreEqual(1, updated.InvalidCount);
+            Assert.AreEqual("", updated.Status);
+            Assert.IsNotNull(updated.LastUpdated);
+            Assert.AreNotEqual("", (await host.Data.Lists.GetAsync(missing.Id))!.Status);
+            Assert.HasCount(4, messages);
+            Assert.AreEqual(1, messages.Count(m => m.IsError));
+
+            Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.filelist.example"));
+            Assert.AreEqual("0.0.0.0", await host.AddressAsync("www.filter.example"));
+            Assert.AreEqual(Upstream, await host.AddressAsync("localhost.example"));
+
+            List<(SubscribedList List, string Match)> found = await gravity.SearchAsync("a.b.Plain.Example.");
+            Assert.HasCount(1, found);
+            Assert.AreEqual("plain.example", found[0].Match);
+            Assert.IsEmpty(await gravity.SearchAsync("example"));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private sealed class SynchronousProgress(Action<GravityProgress> action) : IProgress<GravityProgress>
+    {
+        public void Report(GravityProgress value) => action(value);
+    }
+
+    [TestMethod]
+    [DataRow("0.0.0.0 ads.example.com", "ads.example.com", false)]
+    [DataRow("127.0.0.1\tTracker.Example.COM  # comment", "tracker.example.com", false)]
+    [DataRow("::1 ip6.example.com", "ip6.example.com", false)]
+    [DataRow("plain.example.com", "plain.example.com", false)]
+    [DataRow("plain.example.com.", "plain.example.com", false)]
+    [DataRow("||filter.example.com^", "filter.example.com", false)]
+    [DataRow("||filter.example.com^$third-party", "filter.example.com", false)]
+    [DataRow("@@||allowed.example.com^", "allowed.example.com", false)]
+    [DataRow("# comment", null, false)]
+    [DataRow("! comment", null, false)]
+    [DataRow("[Adblock Plus 2.0]", null, false)]
+    [DataRow("", null, false)]
+    [DataRow("127.0.0.1 localhost", null, false)]
+    [DataRow("0.0.0.0 0.0.0.0", null, false)]
+    [DataRow("||example.com^path", null, true)]
+    [DataRow("||ads.*.example.com^", null, true)]
+    [DataRow("http://example.com/list", null, true)]
+    [DataRow("not_an_address host.example.com", null, true)]
+    [DataRow("singlelabel", null, true)]
+    [DataRow("<html>", null, true)]
+    [DataRow("bücher.example", "xn--bcher-kva.example", false)]
+    public void ListLinesAreParsed(string line, string? expected, bool invalid)
+    {
+        Assert.AreEqual(expected, GravityService.ParseLine(line, out bool bad), line);
+        Assert.AreEqual(invalid, bad, line);
+    }
+
+    [TestMethod]
+    public void ClientAddressesAndDomainRulesAreNormalized()
+    {
+        Assert.AreEqual("192.168.1.20", DnsData.NormalizeClientAddress(" 192.168.1.20 ", out _));
+        Assert.AreEqual("192.168.1.0/24", DnsData.NormalizeClientAddress("192.168.1.0/24", out _));
+        Assert.AreEqual("192.168.1.7", DnsData.NormalizeClientAddress("192.168.1.7/32", out _));
+        Assert.AreEqual("192.168.1.7", DnsData.NormalizeClientAddress("::ffff:192.168.1.7", out _));
+        Assert.AreEqual("fd00::/64", DnsData.NormalizeClientAddress("FD00:0:0:0::/64", out _));
+        foreach (string bad in new[] { "", "host", "192.168.1.0/33", "fd00::/129", "192.168.1.0/x", "fe80::1%eth0" })
+        {
+            Assert.IsNull(DnsData.NormalizeClientAddress(bad, out string? error), bad);
+            Assert.IsNotNull(error);
+        }
+        Assert.AreEqual("ads.example.com", DnsData.NormalizeDomainRule(" Ads.Example.COM. ", DomainMatch.Exact, out _));
+        Assert.IsNull(DnsData.NormalizeDomainRule("bad domain", DomainMatch.Exact, out _));
+        Assert.IsNull(DnsData.NormalizeDomainRule("a..b", DomainMatch.Exact, out _));
+        Assert.AreEqual("xn--bcher-kva.example", DnsData.NormalizeDomainRule("Bücher.example", DomainMatch.Exact, out _));
+        Assert.AreEqual("_dmarc.example.com", DnsData.NormalizeDomainRule("_dmarc.example.com", DomainMatch.Exact, out _));
+        Assert.IsNull(DnsData.NormalizeDomainRule("(", DomainMatch.Regex, out string? regexError));
+        Assert.IsNotNull(regexError);
+        Assert.AreEqual(@"^a\.", DnsData.NormalizeDomainRule(@"^a\.", DomainMatch.Regex, out _));
+        Assert.AreEqual("rt.g.x.denyrx", DnsData.GroupList("x", DomainKind.Deny, DomainMatch.Regex));
+        Assert.AreEqual("rt.g.x.allow", DnsData.GroupList("x", DomainKind.Allow, DomainMatch.Exact));
+        Assert.AreEqual("nas.home.lan. 60 IN A 192.168.1.10", new LocalRecord { Name = "nas.home.lan.", Type = "a", Value = "192.168.1.10", Ttl = 60 }.ToZoneLine());
+        Assert.AreEqual("60", 60.ToString(CultureInfo.InvariantCulture));
+    }
+}

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Tedd.DNS.Server.Doh</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+    <PackageId>Tedd.DNS.Server.Doh</PackageId>
+    <Description>DNS over HTTPS (RFC 8484) server endpoint for ASP.NET Core and a standalone Kestrel host, for Tedd.DNS.Server handlers.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="..\Tedd.DNS.Server\Tedd.DNS.Server.csproj" />
+  </ItemGroup>
+</Project>

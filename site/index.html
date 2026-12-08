@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7faf9">
+  <meta name="description" content="Tedd.DNS is two things for .NET 10: DNS client and server libraries on NuGet, and a complete DNS server with a web interface, block lists, and C# scripts.">
+  <meta property="og:title" content="Tedd.DNS — DNS libraries and a DNS server for .NET">
+  <meta property="og:description" content="NuGet libraries for DNS lookups and your own DNS server in C#. And a ready DNS server for your network, with a web interface, block lists, and C# scripts.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://tedd.no/Tedd.DNS/assets/screenshots/dashboard-dark.png">
+  <title>Tedd.DNS — DNS libraries and a DNS server for .NET</title>
+  <link rel="canonical" href="https://tedd.no/Tedd.DNS/">
+  <link rel="icon" href="assets/dns-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <a class="brand" href="#top" aria-label="Tedd.DNS home"><img src="assets/dns-icon.svg" width="34" height="34" alt=""><span>TEDD<span class="brand-slash">/</span>DNS</span></a>
+    <nav aria-label="Primary navigation"><a href="#two-parts">Two parts</a><a href="#library">1 · Library</a><a href="#server">2 · Server</a><a href="#install">Install the server</a><a class="nav-cta" href="https://github.com/tedd/Tedd.DNS">Source ↗</a></nav>
+  </header>
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="hero-grid" aria-hidden="true"></div>
+      <div class="hero-copy">
+        <p class="eyebrow"><span></span> DNS for .NET 10</p>
+        <h1>Resolve names.<br><em>Or run the server.</em></h1>
+        <p class="lede">Tedd.DNS is two things. A set of <strong>libraries</strong> for DNS lookups and DNS serving in your own C# program. And a complete <strong>DNS server</strong> for your network, with a web interface, block lists, and C# scripts.</p>
+        <div class="hero-badges">
+          <a href="https://www.nuget.org/packages/Tedd.DNS.Client"><img src="https://img.shields.io/nuget/v/Tedd.DNS.Client?logo=nuget&amp;label=Tedd.DNS.Client" alt="NuGet version of Tedd.DNS.Client" height="20"></a>
+          <a href="https://www.nuget.org/packages/Tedd.DNS.Server"><img src="https://img.shields.io/nuget/v/Tedd.DNS.Server?logo=nuget&amp;label=Tedd.DNS.Server" alt="NuGet version of Tedd.DNS.Server" height="20"></a>
+          <a href="https://github.com/tedd/Tedd.DNS/actions/workflows/nuget-publish.yml"><img src="https://github.com/tedd/Tedd.DNS/actions/workflows/nuget-publish.yml/badge.svg?branch=main" alt="Build and test status" height="20"></a>
+        </div>
+        <div class="hero-actions"><a class="button primary" href="#library">Use the library ↓</a><a class="button secondary" href="#server">Run the server ↓</a></div>
+        <ul class="hero-checks"><li>.NET 10</li><li>Windows + Linux</li><li>IPv4 + IPv6</li><li>UDP · TCP · TLS · HTTPS</li></ul>
+      </div>
+      <figure class="index-figure">
+        <div class="window-bar" aria-hidden="true"><span></span><span></span><span></span><b>One repository · two products</b><i>RFC 1035</i></div>
+        <div class="diagram-panel">
+          <div class="diagram-heading"><span>WHO ASKS</span><strong>Your code, your devices, your tools</strong></div>
+          <div class="endpoints"><div><b>C#</b><code>DnsClient</code></div><div><b>Devices</b><code>port 53</code></div><div><b>Tools</b><code>dig · nslookup</code></div></div>
+          <div class="connection"><span>↓</span><p>UDP · TCP · DNS over TLS · DNS over HTTPS</p><span>↓</span></div>
+          <div class="two-boxes">
+            <div class="server-box"><span>1 · LIBRARY</span><strong>DnsServer</strong><code>your handler in your program</code></div>
+            <div class="server-box alt"><span>2 · SERVER</span><strong>Tedd.DNS</strong><code>scripts · lists · web interface</code></div>
+          </div>
+          <div class="diagram-result"><span>SAME ENGINE</span><strong>Pooled buffers · no allocation on the request path</strong></div>
+        </div>
+        <figcaption>The server product is built on the libraries. You can use each one without the other.</figcaption>
+      </figure>
+    </section>
+
+    <section class="fact-strip" aria-label="Characteristics">
+      <p><strong>Zero-copy path</strong><span>Bring your own buffer, or let the library rent one</span></p>
+      <p><strong>All record types</strong><span>The IANA registry, EDNS(0), and DNSSEC validation</span></p>
+      <p><strong>Four transports</strong><span>UDP, TCP, DNS over TLS, DNS over HTTPS</span></p>
+      <p><strong>Only .NET</strong><span>The libraries have no other dependencies</span></p>
+    </section>
+
+    <section class="section-shell duo-section" id="two-parts">
+      <div class="section-intro"><div><p class="eyebrow">Which one do you need?</p><h2>Two distinct things.</h2></div><p>They share a repository and a name, and no more than that. Read the part that fits your task. You do not need the server to use the libraries, and you write no code to use the server.</p></div>
+      <div class="duo">
+        <article class="duo-card">
+          <p class="step">Part 1 · for developers</p>
+          <h3>The libraries</h3>
+          <p>NuGet packages that you add to your own .NET program.</p>
+          <ul>
+            <li>Look up any DNS record from C#.</li>
+            <li>Answer DNS requests in your own process.</li>
+            <li>Client and server with the same interfaces for all transports.</li>
+          </ul>
+          <div class="duo-get"><span>You get it with</span><code>dotnet add package Tedd.DNS.Client</code></div>
+          <a class="button primary" href="#library">Go to the library ↓</a>
+        </article>
+        <article class="duo-card server">
+          <p class="step">Part 2 · for administrators</p>
+          <h3>The server</h3>
+          <p>A finished DNS server that you install and operate in a browser.</p>
+          <ul>
+            <li>Blocks advertising and tracking names for your network.</li>
+            <li>Dashboard, query log, local records, users.</li>
+            <li>Its logic is C# scripts that you can read and change.</li>
+          </ul>
+          <div class="duo-get"><span>You get it with</span><code>docker run … tedd-dns</code></div>
+          <a class="button primary" href="#server">Go to the server ↓</a>
+        </article>
+      </div>
+      <p class="model-note"><strong>A note on names.</strong> <code>Tedd.DNS.Server</code> is a library package of part 1: the building block for a DNS server in your code. “The Tedd.DNS server” is the product of part 2.</p>
+    </section>
+
+    <div class="part-band" id="library"><div><span>Part 1</span><strong>The libraries</strong></div><p>For your own .NET programs · from NuGet</p></div>
+
+    <section class="section-shell examples-section">
+      <div class="section-intro"><div><p class="eyebrow">Client · C# examples</p><h2>Ask a question.<br>Get the records.</h2></div><p>Install the client package in a .NET 10 project. The examples use the namespaces <code>Tedd.DNS</code> and <code>Tedd.DNS.Client</code>. The packages appear on NuGet with the first release.</p></div>
+      <div class="install-command"><code id="install-client">dotnet add package Tedd.DNS.Client</code><button type="button" data-copy-target="install-client">Copy</button></div>
+      <div class="example-grid">
+        <div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>Give me the data</b><button type="button" data-copy-target="ex-lookup">Copy</button></div><pre><code id="ex-lookup">using System.Net;
+using Tedd.DNS;
+using Tedd.DNS.Client;
+
+await using var client = new DnsClient("1.1.1.1", "8.8.8.8");
+
+// Addresses of a host: A and AAAA in parallel,
+// CNAME records followed.
+IPAddress[] addresses = await client.ResolveAsync("example.com");
+foreach (IPAddress address in addresses)
+    Console.WriteLine(address);
+
+// Any record type, with all sections of the response.
+DnsMessage response = await client.QueryAsync(
+    "example.com", DnsRecordType.MX);
+Console.WriteLine(response.ResponseCode);
+foreach (DnsRecord record in response.Answers)
+    Console.WriteLine(record);</code></pre></div>
+        <div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>Bring your own buffer</b><button type="button" data-copy-target="ex-buffers">Copy</button></div><pre><code id="ex-buffers">// You own both buffers. The call allocates nothing
+// in the steady state.
+byte[] query = new byte[DnsQuery.MaxLength];
+byte[] response = new byte[4096];
+
+int queryLength = DnsQuery.Write(query,
+    DnsName.Parse("example.com"), DnsRecordType.A);
+int length = await client.QueryAsync(
+    query.AsMemory(0, queryLength), response);
+PrintAddresses(response.AsSpan(0, length));
+
+// Or rent the response from the shared array pool.
+using DnsResponseLease lease = await client.QueryLeasedAsync(
+    query.AsMemory(0, queryLength));
+PrintAddresses(lease.Span);
+
+static void PrintAddresses(ReadOnlySpan&lt;byte&gt; message)
+{
+    if (!DnsMessageReader.TryCreate(message, out var reader))
+        return;
+    while (reader.TryReadRecord(out DnsRecordView record))
+    {
+        if (record.Section == DnsSection.Answer
+            &amp;&amp; record.TryGetIPv4(out ReadOnlySpan&lt;byte&gt; address))
+            Console.WriteLine(new IPAddress(address));
+    }
+}</code></pre></div>
+        <div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>DNS over TLS, DNS over HTTPS, cache, DNSSEC</b><button type="button" data-copy-target="ex-transports">Copy</button></div><pre><code id="ex-transports">using Tedd.DNS.Client.Doh;   // package Tedd.DNS.Client.Doh
+
+// DNS over TLS first, DNS over HTTPS as the fallback,
+// and a response cache in front of both.
+await using var client = new CachingDnsClient(new FailoverDnsClient(
+    new DnsClient("tls://1.1.1.1#cloudflare-dns.com"),
+    new DohDnsClient("https://cloudflare-dns.com/dns-query")));
+
+DnsMessage answer = await client.QueryAsync(
+    "example.com", DnsRecordType.AAAA);
+
+// Validate the chain of trust from the root zone.
+var validator = new DnssecValidator(client);
+DnssecResult result = await validator.QueryAsync(
+    "ietf.org", DnsRecordType.A);
+Console.WriteLine(result.Status);
+// Secure, Insecure, Indeterminate, or Bogus</code></pre></div>
+      </div>
+      <p class="model-note">All clients implement <code>IDnsClient</code>, which has one method: a query buffer in, a response buffer out. The object API (<code>ResolveAsync</code>, <code>QueryAsync</code> with a name) is a set of extension methods on that interface, so it works with every transport and with your own implementations.</p>
+    </section>
+
+    <section class="section-shell providers-section" id="library-server">
+      <div class="section-intro"><div><p class="eyebrow">Server library · C# examples</p><h2>Answer requests<br>in your own process.</h2></div><p><code>Tedd.DNS.Server</code> is a library, not a program. You supply a handler; the library supplies the listeners for UDP, TCP, and DNS over TLS on one or many addresses.</p></div>
+      <div class="install-command"><code id="install-server">dotnet add package Tedd.DNS.Server</code><button type="button" data-copy-target="install-server">Copy</button></div>
+      <div class="example-grid">
+        <div class="provider-example"><p class="example-description">The object model: a delegate gets the parsed request and returns the response.</p><div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>A small DNS server</b><button type="button" data-copy-target="ex-server">Copy</button></div><pre><code id="ex-server">using System.Net;
+using Tedd.DNS;
+using Tedd.DNS.Server;
+
+var handler = new DelegateDnsHandler(request =&gt;
+{
+    DnsMessage response = DnsMessage.CreateResponse(request);
+    DnsQuestion question = request.Questions[0];
+    if (question.Name == "hello.test"
+        &amp;&amp; question.Type == DnsRecordType.A)
+        response.AddAnswer(IPAddress.Parse("192.0.2.10"), ttl: 60);
+    else
+        response.ResponseCode = DnsResponseCode.NameError;
+    return response;
+});
+
+// UDP and TCP on 127.0.0.1 and ::1.
+await using var server = new DnsServer(
+    handler, DnsListenEndpoint.Loopback(5335));
+server.Start();</code></pre></div></div>
+        <div class="provider-example"><p class="example-description">The buffer level: request and response are <code>Memory&lt;byte&gt;</code> of the server. This forwarder copies nothing.</p><div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>A forwarding server with DNS over TLS</b><button type="button" data-copy-target="ex-forwarder">Copy</button></div><pre><code id="ex-forwarder">sealed class Forwarder(IDnsClient upstream) : IDnsRequestHandler
+{
+    public async ValueTask&lt;int&gt; HandleAsync(
+        DnsRequestContext context, Memory&lt;byte&gt; request,
+        Memory&lt;byte&gt; response, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await upstream.ForwardAsync(
+                request, response, cancellationToken);
+        }
+        catch (DnsClientException)
+        {
+            return DnsResponses.WriteEmpty(request.Span,
+                response.Span, DnsResponseCode.ServerFailure);
+        }
+    }
+}
+
+await using var upstream = new CachingDnsClient(
+    new DnsClient("1.1.1.1", "8.8.8.8"));
+var certificate = DnsCertificate.LoadOrCreate(
+    "dns.pfx", password: null, subjectName: "dns.example.net");
+
+var options = new DnsServerOptions();
+options.Endpoints.AddRange(DnsListenEndpoint.Parse("*:53"));
+options.Endpoints.AddRange(
+    DnsListenEndpoint.Parse("tls://*:853", certificate));
+
+await using var server = new DnsServer(
+    new Forwarder(upstream), options);
+server.Start();</code></pre></div></div>
+      </div>
+      <div class="provider-details">
+        <p><strong>DNS over HTTPS.</strong> With the package <code>Tedd.DNS.Server.Doh</code>, the same handler serves RFC 8484 in an ASP.NET Core application: <code>app.MapDnsOverHttps("/dns-query", handler);</code>. The class <code>DohServer</code> is a small standalone host for the same endpoint.</p>
+        <p><strong>Listen endpoints as text.</strong> <code>"*:53"</code>, <code>"192.0.2.1"</code>, <code>"[::1]:5335"</code>, <code>"if:eth0"</code> for all addresses of one interface, and <code>"tls://*:853"</code>. <code>DnsCertificate</code> creates a self-signed certificate or loads PKCS #12 and PEM files with their chain.</p>
+      </div>
+      <div class="package-table" role="table" aria-label="NuGet packages">
+        <div role="row"><code role="cell">Tedd.DNS.Client</code><span role="cell">Client for UDP, TCP, and DNS over TLS. Failover, cache, DNSSEC validation.</span></div>
+        <div role="row"><code role="cell">Tedd.DNS.Client.Doh</code><span role="cell">DNS over HTTPS transport for the client.</span></div>
+        <div role="row"><code role="cell">Tedd.DNS.Server</code><span role="cell">Server for UDP, TCP, and DNS over TLS on one or many addresses.</span></div>
+        <div role="row"><code role="cell">Tedd.DNS.Server.Doh</code><span role="cell">DNS over HTTPS endpoint for ASP.NET Core, and a standalone host.</span></div>
+        <div role="row"><code role="cell">Tedd.DNS.Core</code><span role="cell">The wire format. The other packages bring it in.</span></div>
+      </div>
+      <p class="model-note">A complete sample that uses only the libraries: <a href="https://github.com/tedd/Tedd.DNS/tree/main/src/Tedd.DNS.SimpleDnsServer">Tedd.DNS.SimpleDnsServer</a>, a forwarding server with a cache and local records. Limits: the target framework is .NET 10, and DNSSEC validation supports the RSA and ECDSA algorithms, not Ed25519 and Ed448.</p>
+    </section>
+
+    <div class="part-band server" id="server"><div><span>Part 2</span><strong>The server</strong></div><p>For your network · Windows, Docker, Kubernetes</p></div>
+
+    <section class="section-shell host-section">
+      <div class="section-intro"><div><p class="eyebrow">The Tedd.DNS server</p><h2>See your network.<br>Decide what resolves.</h2></div><p>A DNS server in the style of Pi-hole. Your devices send it their DNS requests. It answers local names itself, blocks the names on your lists, forwards the others, and shows you what happens. You operate it in a browser.</p></div>
+      <figure class="shot hero-shot">
+        <img src="assets/screenshots/dashboard-dark.png" width="1440" height="900" alt="The dashboard of the Tedd.DNS server: total queries, blocked queries, a chart of queries over time, and charts of answer sources and query types.">
+        <figcaption>The dashboard. All numbers come from the query log of the server.</figcaption>
+      </figure>
+      <div class="capability-grid six">
+        <article><span class="step">01 / Blocking</span><h3>Lists, rules, groups</h3><p>Block lists and allow lists from the internet or from files, exact and regular-expression rules, groups of clients with their own rules, and a pause switch.</p></article>
+        <article><span class="step">02 / Local DNS</span><h3>Names for your devices</h3><p>Records that the server answers itself, such as <code>nas.home.lan</code>. Add many at once in zone-file form, and export them again.</p></article>
+        <article><span class="step">03 / Insight</span><h3>Dashboard and query log</h3><p>Live statistics and a searchable log. Allow or block a name directly from its log line.</p></article>
+        <article><span class="step">04 / Scripts</span><h3>The logic is C#</h3><p>Each request runs through C# scripts with a request and a response object. The built-in scripts are visible; you can turn them off, clone them, and add your own.</p></article>
+        <article><span class="step">05 / Access</span><h3>Users and sign-in</h3><p>Administrators and users. Password, authenticator app, passkey, Google, or Microsoft Entra ID. A user can be restricted to the data of given client addresses.</p></article>
+        <article><span class="step">06 / Storage</span><h3>One module, any size</h3><p>SQLite by default. Files, SQL Server, MySQL, or PostgreSQL as alternatives. Several servers on one database make a cluster.</p></article>
+      </div>
+    </section>
+
+    <section class="section-shell gallery-section" id="screenshots">
+      <div class="section-intro"><div><p class="eyebrow">Screenshots</p><h2>The web interface.</h2></div><p>These pictures are from a test server with synthetic data. The interface has a dark and a light theme.</p></div>
+      <div class="gallery">
+        <figure class="shot"><img loading="lazy" src="assets/screenshots/query-log-dark.png" width="1440" height="900" alt="The query log: one line for each DNS request with time, type, domain, client, status, and buttons to block or allow."><figcaption><strong>Query log.</strong> Each request, with one-click block and allow.</figcaption></figure>
+        <figure class="shot"><img loading="lazy" src="assets/screenshots/scripts-dark.png" width="1440" height="900" alt="The script page: the run order of five built-in scripts and a code editor with the C# source of the rate limit script."><figcaption><strong>Scripts.</strong> The run order and the editor. Built-in scripts are read-only and can be cloned.</figcaption></figure>
+        <figure class="shot"><img loading="lazy" src="assets/screenshots/local-dns-dark.png" width="1440" height="900" alt="The local DNS page: a table of A, CNAME, and SRV records for names in home.lan."><figcaption><strong>Local DNS.</strong> Records for the devices of your network.</figcaption></figure>
+        <figure class="shot"><img loading="lazy" src="assets/screenshots/settings-blocking-dark.png" width="1440" height="900" alt="The blocking settings: the blocking state with pause buttons and the choice of the answer for a blocked name."><figcaption><strong>Settings.</strong> Each setting explains its effect and shows its key.</figcaption></figure>
+        <figure class="shot wide"><img loading="lazy" src="assets/screenshots/dashboard-light.png" width="1440" height="900" alt="The dashboard in the light theme."><figcaption><strong>Light theme.</strong> The same dashboard.</figcaption></figure>
+      </div>
+    </section>
+
+    <section class="section-shell providers-section" id="scripts">
+      <div class="section-intro"><div><p class="eyebrow">Server scripts</p><h2>Change the rules<br>in C#.</h2></div><p>The model follows Varnish VCL: scripts run in order for each request until one gives the answer. A script has start-up, request, response, timer, and synchronization events, and it gets a DNS client, cached key-value tables, and lists from its host.</p></div>
+      <div class="example-grid">
+        <div class="provider-example"><p class="example-description">A complete script. Paste it into <strong>Scripts &gt; New script</strong>; the server compiles it and uses it at once.</p><div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>Answer *.dev.test with the loopback address</b><button type="button" data-copy-target="ex-script">Copy</button></div><pre><code id="ex-script">// @order 15
+// Answers each name below "dev.test" with the loopback
+// address. It runs before the forwarder.
+public sealed class DevNames : DnsScript
+{
+    public override ValueTask OnRequestAsync(
+        DnsScriptRequest request, DnsScriptResponse response,
+        CancellationToken cancellationToken)
+    {
+        if (!request.HasQuestion || !request.QuestionName.EndsWith(
+                ".dev.test", StringComparison.OrdinalIgnoreCase))
+            return default;   // The next script gets the request.
+
+        if (request.QuestionType == DnsRecordType.A)
+            response.SetAddress(IPAddress.Loopback, ttl: 30);
+        else if (request.QuestionType == DnsRecordType.AAAA)
+            response.SetAddress(IPAddress.IPv6Loopback, ttl: 30);
+        else
+            response.SetEmpty(DnsResponseCode.NoError);
+        return default;
+    }
+}</code></pre></div></div>
+        <div class="provider-example"><p class="example-description">The default script of a new store. It forwards each request to the upstream resolvers and writes the query log.</p><div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>The built-in forwarder</b><button type="button" data-copy-target="ex-forward">Copy</button></div><pre><code id="ex-forward">public sealed class Forward : DnsScript
+{
+    public override async ValueTask OnRequestAsync(
+        DnsScriptRequest request, DnsScriptResponse response,
+        CancellationToken cancellationToken)
+    {
+        if (request.Header.OpCode != DnsOpCode.Query
+            || !request.HasQuestion)
+        {
+            response.SetEmpty(DnsResponseCode.NotImplemented,
+                DnsQueryStatus.Refused);
+            return;
+        }
+        await response.ForwardAsync(Host.Client,
+            cancellationToken: cancellationToken);
+    }
+
+    public override ValueTask OnResponseAsync(
+        DnsScriptRequest request, DnsScriptResponse response,
+        CancellationToken cancellationToken)
+    {
+        Host.Log.Write(request, response);
+        return default;
+    }
+}</code></pre></div></div>
+      </div>
+      <p class="model-note">A script runs inside the server process with full rights. Only administrators can see and change scripts. Do not save code that you do not understand.</p>
+    </section>
+
+    <section class="section-shell mount-section" id="install">
+      <div class="section-intro"><div><p class="eyebrow">Install the server</p><h2>Three ways<br>to run it.</h2></div><p>The short form for each platform. The complete instructions, with the configuration reference and the solutions for a busy port 53, are in <a class="inline-link" href="https://github.com/tedd/Tedd.DNS/blob/main/INSTALL.md">INSTALL.md</a>. No binary download and no published image exist yet: you build from the source.</p></div>
+      <div class="example-grid three">
+        <article class="mount-card"><h3>Docker</h3><p>Docker builds the image directly from the repository. The data is on a named volume, and the process is not root.</p><div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>Shell</b><button type="button" data-copy-target="in-docker">Copy</button></div><pre><code id="in-docker">docker build -t tedd-dns \
+  https://github.com/tedd/Tedd.DNS.git#main
+
+docker run -d --name tedd-dns \
+  --restart unless-stopped \
+  -p 53:53/udp -p 53:53/tcp \
+  -p 5380:5380 -p 5381:5381 \
+  -v tedd-dns-data:/data tedd-dns
+
+# The log shows the setup key.
+docker logs tedd-dns</code></pre></div><p><a class="inline-link" href="https://github.com/tedd/Tedd.DNS/blob/main/INSTALL.md#docker">Docker instructions ↗</a></p></article>
+        <article class="mount-card"><h3>Windows</h3><p>Publish with the .NET 10 SDK, do the first start in a console, then register the program as a Windows service.</p><div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>PowerShell · as administrator</b><button type="button" data-copy-target="in-windows">Copy</button></div><pre><code id="in-windows">git clone https://github.com/tedd/Tedd.DNS.git
+dotnet publish Tedd.DNS/src/Tedd.DNS.Web `
+  -c Release -o C:\Tedd.DNS
+
+# First start: the console shows the setup key.
+cd C:\Tedd.DNS
+.\Tedd.DNS.Web.exe
+
+# Then, as a service:
+New-Service -Name "Tedd.DNS" `
+  -BinaryPathName "C:\Tedd.DNS\Tedd.DNS.Web.exe" `
+  -StartupType Automatic
+Start-Service "Tedd.DNS"</code></pre></div><p><a class="inline-link" href="https://github.com/tedd/Tedd.DNS/blob/main/INSTALL.md#windows">Windows instructions ↗</a></p></article>
+        <article class="mount-card"><h3>Kubernetes</h3><p>One manifest: a Deployment with a volume, a LoadBalancer Service for DNS, and a Service for the web interface.</p><div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>Shell</b><button type="button" data-copy-target="in-k8s">Copy</button></div><pre><code id="in-k8s"># Build and push the image to your registry,
+# then set "image:" in the manifest.
+kubectl create namespace tedd-dns
+kubectl -n tedd-dns create secret generic \
+  tedd-dns-setup \
+  --from-literal=key="$(openssl rand -hex 16)"
+kubectl apply -f deploy/kubernetes/tedd-dns.yaml
+
+kubectl -n tedd-dns port-forward \
+  service/tedd-dns-web 5380:5380</code></pre></div><p><a class="inline-link" href="https://github.com/tedd/Tedd.DNS/blob/main/INSTALL.md#kubernetes">Kubernetes instructions ↗</a></p></article>
+      </div>
+      <ol class="after-install">
+        <li><span>1</span><p>Open <code>http://&lt;server&gt;:5380</code>. The server sends you to the first-time setup.</p></li>
+        <li><span>2</span><p>Enter the setup key from the log and create the first administrator.</p></li>
+        <li><span>3</span><p>Add block lists, then set the DNS server in your router to the address of this server.</p></li>
+      </ol>
+    </section>
+
+    <section class="section-shell scope-section" id="scope">
+      <div class="section-intro"><div><p class="eyebrow">Status &amp; limits</p><h2>Version 0.1.0.</h2></div><p>The first version. These are the facts that you must know before you depend on it.</p></div>
+      <div class="scope-note"><h3>Libraries</h3><p>Target framework .NET 10. DNSSEC validation supports RSA and ECDSA, not Ed25519 and Ed448. The client is a stub resolver: it asks the resolvers that you name and does not walk the DNS tree itself.</p></div>
+      <div class="scope-note"><h3>Server</h3><p>The server forwards to upstream resolvers; it is not a recursive resolver and not an authoritative server for public zones. Scripts run with the full rights of the server process. The MySQL and PostgreSQL storage modules are not yet tested against a database server. The database modules and the script editor use third-party packages (MySqlConnector, Npgsql, BlazorMonaco); the libraries do not.</p></div>
+    </section>
+  </main>
+  <footer><a class="brand" href="#top">TEDD<span class="brand-slash">/</span>DNS</a><span>DNS libraries and a DNS server for .NET 10 · Apache License 2.0</span><div><a href="https://github.com/tedd/Tedd.DNS">GitHub ↗</a><a href="https://www.nuget.org/packages/Tedd.DNS.Client">NuGet ↗</a><a href="https://github.com/tedd/Tedd.DNS/blob/main/INSTALL.md">Install ↗</a></div></footer>
+  <p class="sr-only" id="copy-status" role="status" aria-live="polite"></p>
+</body>
+</html>

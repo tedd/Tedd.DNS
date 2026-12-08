@@ -1,0 +1,357 @@
+@page "/clients"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@implements IDisposable
+
+@inject DnsData Data
+@inject QueryLogIndex Log
+@inject UserContext CurrentUser
+@inject StoreWatcher Watcher
+@inject BrowserClock Clock
+@inject ToastService Toasts
+
+<PageTitle>Clients · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Clients</h1>
+        <p class="page-lead">A client is a device or a network that sends DNS requests. Add a client here to give it other groups than the Default group.</p>
+    </div>
+    <div class="page-actions">
+        <button type="button" class="btn btn-primary" @onclick="() => OpenAdd(null)"><Icon Name="plus" /> Add client</button>
+    </div>
+</header>
+
+@if (loadError is not null)
+{
+    <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>The clients could not be read: @loadError</span></div>
+}
+
+<div class="stack">
+    <div class="alert" style="margin-bottom:0">
+        <Icon Name="info" />
+        <div>
+            <strong>How the server finds the groups of a device</strong>
+            <ul class="note-list">
+                <li>A device that is not in this list uses the group <strong>Default</strong>.</li>
+                <li>A client in this list with <strong>no group</strong> (or only groups that are off) gets no blocking at all.</li>
+                <li>An entry for one address wins over an entry for a network. Of two networks, the smaller one (the longer prefix) wins.</li>
+            </ul>
+        </div>
+    </div>
+
+    <section class="card">
+        @if (clients is null)
+        {
+            <div class="card-body"><div class="skeleton" style="height:8rem"></div></div>
+        }
+        else if (clients.Count == 0)
+        {
+            <EmptyState Icon="clients" Title="No client is defined" Text="All devices use the Default group. Add a client if a device or a network needs other rules.">
+                <button type="button" class="btn btn-primary" @onclick="() => OpenAdd(null)"><Icon Name="plus" /> Add client</button>
+            </EmptyState>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table class="table table-md">
+                    <thead>
+                        <tr>
+                            <th>Address</th>
+                            <th>Comment</th>
+                            <th>Groups</th>
+                            <th class="num">Queries</th>
+                            <th>Last seen</th>
+                            <th><span class="sr-only">Actions</span></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (DnsClientEntry client in clients)
+                        {
+                            DataClientSeen? seen = SeenOf(client);
+                            <tr class="@(HasActiveGroup(client) ? "" : "row-warn")" @key="client.Id">
+                                <td class="mono nowrap">
+                                    @client.Address
+                                    @if (client.Address.Contains('/'))
+                                    {
+                                        <span class="badge badge-muted">network</span>
+                                    }
+                                </td>
+                                <td class="muted">@client.Comment</td>
+                                <td><DataGroupBadges Groups="groups" Ids="client.GroupIds" EmptyTitle="The server blocks nothing for this client." /></td>
+                                <td class="num">@(seen is null ? "–" : seen.Queries.ToString("N0"))</td>
+                                <td class="nowrap">
+                                    @if (seen is not null)
+                                    {
+                                        <a href="@("queries?client=" + Uri.EscapeDataString(seen.Address))" title="@Clock.Format(seen.LastSeen)">@BrowserClock.Relative(seen.LastSeen)</a>
+                                    }
+                                    else
+                                    {
+                                        <span class="muted">–</span>
+                                    }
+                                </td>
+                                <td class="actions">
+                                    <button type="button" class="btn btn-ghost btn-sm btn-icon" title="Edit" aria-label="@($"Edit the client {client.Address}")" @onclick="() => OpenEdit(client)"><Icon Name="edit" /></button>
+                                    <button type="button" class="btn btn-ghost btn-sm btn-icon" title="Delete" aria-label="@($"Delete the client {client.Address}")" @onclick="() => deleting = client"><Icon Name="trash" /></button>
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+            <div class="card-foot">
+                <span>@clients.Count.ToString("N0") @(clients.Count == 1 ? "client" : "clients"). The numbers of queries are for one address; a network has none.</span>
+            </div>
+        }
+    </section>
+
+    @if (clients is not null && suggestions.Count > 0)
+    {
+        <section class="card">
+            <div class="card-head">
+                <h2>Seen in the query log</h2>
+                <span class="card-sub">Devices that sent requests and have no entry of their own.</span>
+            </div>
+            <div class="suggest-list">
+                @foreach (Suggestion item in showAllSuggestions ? suggestions : suggestions.Take(SuggestionLimit))
+                {
+                    <div class="suggest-row" @key="item.Seen.Address">
+                        <span class="mono">@item.Seen.Address</span>
+                        <span class="muted">
+                            @item.Seen.Queries.ToString("N0") queries · <span title="@Clock.Format(item.Seen.LastSeen)">@BrowserClock.Relative(item.Seen.LastSeen)</span>
+                            @if (item.Network is not null)
+                            {
+                                <span> · in the network @item.Network.Address</span>
+                            }
+                        </span>
+                        <button type="button" class="btn btn-sm" aria-label="@($"Add the client {item.Seen.Address}")" @onclick="() => OpenAdd(item.Seen.Address)"><Icon Name="plus" /> Add</button>
+                    </div>
+                }
+            </div>
+            @if (suggestions.Count > SuggestionLimit)
+            {
+                <div class="card-foot">
+                    <button type="button" class="btn btn-ghost btn-sm" @onclick="() => showAllSuggestions = !showAllSuggestions">@(showAllSuggestions ? "Show fewer" : $"Show all {suggestions.Count:N0}")</button>
+                </div>
+            }
+        </section>
+    }
+</div>
+
+@if (editing is not null)
+{
+    <Modal Title="@(editing.Id.Length == 0 ? "Add client" : "Edit client")" OnClose="CloseEdit" CloseOnBackdrop="false">
+        <ChildContent>
+            <form id="client-form" @onsubmit="SaveAsync">
+                <div class="field">
+                    <label for="client-address">Address or network</label>
+                    <input id="client-address" class="input mono @(addressError is null ? "" : "invalid")" autocomplete="off" spellcheck="false" placeholder="192.168.1.20" @ref="addressInput" @bind="editAddress" @bind:event="oninput" aria-describedby="client-address-hint" />
+                    @if (addressError is not null)
+                    {
+                        <span class="field-error" role="alert">@addressError</span>
+                    }
+                    <p class="field-hint" id="client-address-hint">One address such as <code>192.168.1.20</code> or <code>fd00::20</code>, or a network such as <code>192.168.1.0/24</code>.</p>
+                </div>
+                <div class="field">
+                    <label for="client-comment">Comment <span class="optional">optional</span></label>
+                    <input id="client-comment" class="input" maxlength="200" autocomplete="off" placeholder="For example: tablet of the children" @bind="editComment" />
+                </div>
+                <div class="field" style="margin-bottom:0">
+                    <span class="label">Groups</span>
+                    <DataGroupPicker Groups="groups" @bind-Selected="editGroups" Label="Groups of the client" />
+                    @if (editGroups.Count == 0)
+                    {
+                        <div class="alert alert-warn" style="margin:.5rem 0 0"><Icon Name="alert" /><span>No group is selected. The server will block nothing for this client; it does not use the Default group.</span></div>
+                    }
+                    else
+                    {
+                        <p class="field-hint">The rules and lists of all selected groups apply. An allow rule in one group wins over a block in another.</p>
+                    }
+                </div>
+            </form>
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="CloseEdit">Cancel</button>
+            <button type="submit" form="client-form" class="btn btn-primary" disabled="@busy">@(editing.Id.Length == 0 ? "Add client" : "Save")</button>
+        </Footer>
+    </Modal>
+}
+
+<ConfirmDialog Open="deleting is not null" Title="Delete client" ConfirmText="Delete" Danger="true" Busy="busy" OnConfirm="DeleteAsync" OnCancel="() => deleting = null"
+               Message="@(deleting is null ? null : $"Delete the client {deleting.Address}? Its devices then use the Default group, or a network entry that has them.")" />
+
+@code {
+    private const int SuggestionLimit = 8;
+
+    private sealed record Suggestion(DataClientSeen Seen, DnsClientEntry? Network);
+
+    private static readonly string[] Tokens = [DnsSyncTokens.ForKeyValue("ui.groups"), DnsSyncTokens.ForKeyValue("ui.clients")];
+
+    private List<DnsClientEntry>? clients;
+    private IReadOnlyList<DnsGroup> groups = [];
+    private Dictionary<string, DataClientSeen> seenByAddress = [];
+    private List<Suggestion> suggestions = [];
+    private string? loadError;
+    private bool showAllSuggestions, busy, focusPending;
+    private DnsClientEntry? editing, deleting;
+    private string editAddress = "", editComment = "";
+    private List<string> editGroups = [];
+    private string? addressError;
+    private string? appliedQueryAddress;
+    private ElementReference addressInput;
+
+    /// <summary>An address for the dialog "Add client", from a link on the network page.</summary>
+    [SupplyParameterFromQuery(Name = "address")]
+    public string? QueryAddress { get; set; }
+
+    protected override async Task OnInitializedAsync()
+    {
+        Watcher.Changed += OnStoreChanged;
+        Clock.Changed += OnClockChanged;
+        await LoadAsync();
+    }
+
+    protected override void OnParametersSet()
+    {
+        if (QueryAddress == appliedQueryAddress) return;
+        appliedQueryAddress = QueryAddress;
+        if (!string.IsNullOrWhiteSpace(QueryAddress)) OpenAdd(QueryAddress);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!focusPending) return;
+        focusPending = false;
+        try
+        {
+            await addressInput.FocusAsync();
+        }
+        catch (Exception e) when (e is JSException or JSDisconnectedException or InvalidOperationException or OperationCanceledException)
+        {
+            // The dialog works without the focus.
+        }
+    }
+
+    private async Task LoadAsync()
+    {
+        try
+        {
+            groups = await Data.GetGroupsAsync();
+            List<DnsClientEntry> all = await Data.Clients.GetAllAsync();
+            UserScope scope = await CurrentUser.GetScopeAsync();
+            // The read of the log is work for a processor; it must not hold up the page.
+            DataClientSummary summary = await Task.Run(() => DataClientActivity.Read(Log, scope));
+            seenByAddress = summary.Clients.ToDictionary(c => c.Address, StringComparer.Ordinal);
+            clients = [.. all.OrderBy(c => c.Address.Contains('/')).ThenBy(c => c.Address, StringComparer.OrdinalIgnoreCase)];
+            var hosts = clients.Where(c => !c.Address.Contains('/')).Select(c => c.Address).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            suggestions = [.. summary.Clients.Where(c => !hosts.Contains(c.Address)).Select(c => new Suggestion(c, DataClientActivity.FindEntry(clients, c.Client)))];
+            loadError = null;
+        }
+        catch (Exception e)
+        {
+            loadError = e.Message;
+        }
+    }
+
+    private void OnStoreChanged(string token)
+    {
+        if (Array.IndexOf(Tokens, token) < 0) return;
+        _ = InvokeAsync(async () =>
+        {
+            await LoadAsync();
+            StateHasChanged();
+        });
+    }
+
+    private void OnClockChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private DataClientSeen? SeenOf(DnsClientEntry client) => seenByAddress.GetValueOrDefault(client.Address);
+
+    private bool HasActiveGroup(DnsClientEntry client) => groups.Any(g => g.Enabled && client.GroupIds.Contains(g.Id));
+
+    private void OpenAdd(string? address)
+    {
+        editing = new DnsClientEntry();
+        editAddress = address ?? "";
+        editComment = "";
+        editGroups = [DnsGroup.DefaultId];
+        addressError = null;
+        focusPending = true;
+    }
+
+    private void OpenEdit(DnsClientEntry client)
+    {
+        editing = client;
+        editAddress = client.Address;
+        editComment = client.Comment;
+        editGroups = [.. groups.Select(g => g.Id).Where(client.GroupIds.Contains)];
+        addressError = null;
+        focusPending = true;
+    }
+
+    private void CloseEdit() => editing = null;
+
+    private async Task SaveAsync()
+    {
+        if (editing is null || busy || clients is null) return;
+        string? address = DnsData.NormalizeClientAddress(editAddress, out addressError);
+        if (address is null) return;
+        // The runtime store has one entry for each address, so a second entry would replace the first without a message.
+        if (clients.Any(c => c.Id != editing.Id && string.Equals(DnsData.NormalizeClientAddress(c.Address, out _), address, StringComparison.OrdinalIgnoreCase)))
+        {
+            addressError = "This address is in the list already.";
+            return;
+        }
+
+        busy = true;
+        try
+        {
+            bool isNew = editing.Id.Length == 0;
+            DnsClientEntry client = isNew ? new DnsClientEntry() : await Data.Clients.GetAsync(editing.Id) ?? new DnsClientEntry { Id = editing.Id };
+            client.Address = address;
+            client.Comment = editComment.Trim();
+            client.GroupIds = [.. editGroups];
+            await Data.Clients.SaveAsync(client);
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show(isNew ? $"The client {address} was added." : $"The client {address} was saved.");
+            editing = null;
+            await LoadAsync();
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The client was not saved: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private async Task DeleteAsync()
+    {
+        if (deleting is null || busy) return;
+        busy = true;
+        string address = deleting.Address;
+        try
+        {
+            await Data.Clients.DeleteAsync(deleting.Id);
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show($"The client {address} was deleted.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The client was not deleted: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+            deleting = null;
+        }
+        await LoadAsync();
+    }
+
+    public void Dispose()
+    {
+        Watcher.Changed -= OnStoreChanged;
+        Clock.Changed -= OnClockChanged;
+    }
+}

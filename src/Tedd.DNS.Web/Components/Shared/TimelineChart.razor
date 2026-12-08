@@ -1,0 +1,82 @@
+@using System.Globalization
+@using Tedd.DNS.Web.Services
+
+@implements IDisposable
+@inject BrowserClock Clock
+
+<svg class="chart" viewBox="0 0 @Width @Height" preserveAspectRatio="none" style="height:@(Height)px" role="img" aria-label="Queries over time">
+    @for (int i = 0; i <= 4; i++)
+    {
+        double y = Top + PlotHeight - PlotHeight * i / 4.0;
+        <line class="axis" x1="@Left" x2="@(Width - Right)" y1="@F(y)" y2="@F(y)" stroke-dasharray="@(i == 0 ? "0" : "3 5")" />
+        @Text(Left - 8, y + 4, "end", (max * i / 4).ToString("N0"))
+    }
+    @for (int i = 0; i < Buckets.Count; i++)
+    {
+        TimeBucket bucket = Buckets[i];
+        double x = Left + i * step;
+        double permitted = Scale(bucket.Permitted), cached = Scale(bucket.Cached), blocked = Scale(bucket.Blocked);
+        double y = Top + PlotHeight;
+        @if (permitted > 0)
+        {
+            <rect class="bar-permitted" x="@F(x + gap)" y="@F(y - permitted)" width="@F(barWidth)" height="@F(permitted)" rx="1.5" />
+        }
+        @if (cached > 0)
+        {
+            <rect class="bar-cached" x="@F(x + gap)" y="@F(y - permitted - cached)" width="@F(barWidth)" height="@F(cached)" rx="1.5" />
+        }
+        @if (blocked > 0)
+        {
+            <rect class="bar-blocked" x="@F(x + gap)" y="@F(y - permitted - cached - blocked)" width="@F(barWidth)" height="@F(blocked)" rx="1.5" />
+        }
+        <rect class="hit" x="@F(x)" y="@Top" width="@F(step)" height="@PlotHeight">
+            <title>@Clock.Format(bucket.Start, "HH:mm") – @bucket.Permitted.ToString("N0") forwarded or local, @bucket.Cached.ToString("N0") from cache, @bucket.Blocked.ToString("N0") blocked</title>
+        </rect>
+        @if (i % labelEvery == 0)
+        {
+            @Text(x + step / 2, Height - 6, "middle", Clock.Format(bucket.Start, "HH:mm"))
+        }
+    }
+</svg>
+
+@code {
+    private const int Width = 1000, Left = 52, Right = 8, Top = 10, Bottom = 26;
+    private double step, barWidth, gap;
+    private int max = 4, labelEvery = 1;
+
+    [Parameter, EditorRequired] public IReadOnlyList<TimeBucket> Buckets { get; set; } = [];
+    [Parameter] public int Height { get; set; } = 250;
+
+    private int PlotHeight => Height - Top - Bottom;
+
+    protected override void OnInitialized() => Clock.Changed += OnClockChanged;
+
+    private void OnClockChanged() => _ = InvokeAsync(StateHasChanged);
+
+    protected override void OnParametersSet()
+    {
+        int count = Math.Max(1, Buckets.Count);
+        step = (Width - Left - Right) / (double)count;
+        gap = Math.Min(2, step * 0.14);
+        barWidth = Math.Max(1, step - 2 * gap);
+        int highest = Buckets.Count == 0 ? 0 : Buckets.Max(b => b.Permitted + b.Cached + b.Blocked);
+        // A round upper limit that divides by four, so that the axis labels are whole numbers.
+        int magnitude = (int)Math.Pow(10, Math.Floor(Math.Log10(Math.Max(4, highest))));
+        max = 4;
+        foreach (int factor in new[] { 1, 2, 4, 8, 12, 20 })
+        {
+            max = Math.Max(4, magnitude * factor);
+            if (max >= highest) break;
+        }
+        labelEvery = Math.Max(1, (int)Math.Ceiling(count / 12.0));
+    }
+
+    private double Scale(int value) => value <= 0 ? 0 : Math.Max(1.5, value * (double)PlotHeight / max);
+    private static string F(double value) => value.ToString("0.##", CultureInfo.InvariantCulture);
+
+    // Razor reads a "text" element at the start of a code block as its own directive, so the SVG element is made here.
+    private static MarkupString Text(double x, double y, string anchor, string content) =>
+        new($"<text x=\"{F(x)}\" y=\"{F(y)}\" text-anchor=\"{anchor}\">{System.Net.WebUtility.HtmlEncode(content)}</text>");
+
+    public void Dispose() => Clock.Changed -= OnClockChanged;
+}

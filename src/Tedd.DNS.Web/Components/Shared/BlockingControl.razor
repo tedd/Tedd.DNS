@@ -1,0 +1,106 @@
+@using Tedd.DNS.Web.Services
+@implements IDisposable
+@inject SettingsService Settings
+@inject DnsServerHost Host
+@inject ToastService Toasts
+
+<div class="dropdown">
+    <button type="button" class="blocking-pill @(active ? "" : "off")" @onclick="Toggle" disabled="@(!CanChange)" title="@(CanChange ? "Turn blocking on or off" : "Blocking state")" aria-haspopup="menu" aria-expanded="@open">
+        <span class="status-dot"></span>
+        @if (active)
+        {
+            <span>Blocking on</span>
+        }
+        else if (resumesAt is { } time)
+        {
+            <span>Off · @BrowserClock.Duration(time - DateTimeOffset.UtcNow)</span>
+        }
+        else
+        {
+            <span>Blocking off</span>
+        }
+        @if (CanChange)
+        {
+            <Icon Name="chevron-down" />
+        }
+    </button>
+    @if (open)
+    {
+        <div class="sidebar-scrim" style="background:transparent;z-index:55" @onclick="() => open = false"></div>
+        <div class="dropdown-menu" role="menu">
+            @if (active)
+            {
+                <div class="dropdown-label">Turn blocking off</div>
+                <button type="button" class="dropdown-item" role="menuitem" @onclick="() => SetAsync(false, TimeSpan.FromSeconds(30))"><Icon Name="clock" /> For 30 seconds</button>
+                <button type="button" class="dropdown-item" role="menuitem" @onclick="() => SetAsync(false, TimeSpan.FromMinutes(5))"><Icon Name="clock" /> For 5 minutes</button>
+                <button type="button" class="dropdown-item" role="menuitem" @onclick="() => SetAsync(false, TimeSpan.FromHours(1))"><Icon Name="clock" /> For 1 hour</button>
+                <div class="dropdown-sep"></div>
+                <button type="button" class="dropdown-item danger" role="menuitem" @onclick="() => SetAsync(false, null)"><Icon Name="shield-off" /> Until I turn it on</button>
+            }
+            else
+            {
+                <div class="dropdown-label">@(resumesAt is null ? "Blocking is off" : "Blocking is paused")</div>
+                <button type="button" class="dropdown-item" role="menuitem" @onclick="() => SetAsync(true, null)"><Icon Name="shield-check" /> Turn blocking on now</button>
+            }
+        </div>
+    }
+</div>
+
+@code {
+    private bool active = true, open;
+    private DateTimeOffset? resumesAt;
+    private Timer? timer;
+
+    /// <summary>False: the control shows the state only. Use this for users without the administrator role.</summary>
+    [Parameter] public bool CanChange { get; set; }
+
+    protected override void OnInitialized()
+    {
+        Read();
+        Settings.Changed += OnChanged;
+        // A timed pause ends without a change of a setting, so the clock is read each second.
+        timer = new Timer(_ => OnChanged(), null, 1000, 1000);
+    }
+
+    private void Read()
+    {
+        active = Settings.IsBlockingActive;
+        resumesAt = Settings.BlockingResumesAt;
+    }
+
+    private void OnChanged()
+    {
+        bool wasActive = active;
+        DateTimeOffset? before = resumesAt;
+        Read();
+        // Render each second only while a countdown shows.
+        if (wasActive != active || before != resumesAt || resumesAt is not null) _ = InvokeAsync(StateHasChanged);
+    }
+
+    private void Toggle()
+    {
+        if (CanChange) open = !open;
+    }
+
+    private async Task SetAsync(bool enabled, TimeSpan? duration)
+    {
+        open = false;
+        try
+        {
+            await Settings.SetBlockingAsync(enabled, duration);
+            await Host.NotifyChangedAsync();
+            Read();
+            Toasts.Show(enabled ? "Blocking is on." : duration is { } time ? $"Blocking is off for {BrowserClock.Duration(time)}." : "Blocking is off until you turn it on.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The blocking state did not change: " + e.Message);
+        }
+    }
+
+    public void Dispose()
+    {
+        Settings.Changed -= OnChanged;
+        timer?.Dispose();
+    }
+}

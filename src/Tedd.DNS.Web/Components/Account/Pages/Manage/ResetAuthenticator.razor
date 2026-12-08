@@ -1,0 +1,56 @@
+﻿@page "/Account/Manage/ResetAuthenticator"
+
+@using Microsoft.AspNetCore.Identity
+@using Tedd.DNS.Web.Data
+
+@inject UserManager<ApplicationUser> UserManager
+@inject SignInManager<ApplicationUser> SignInManager
+@inject IdentityRedirectManager RedirectManager
+@inject ILogger<ResetAuthenticator> Logger
+
+<PageTitle>Reset the authenticator key · Tedd.DNS</PageTitle>
+
+<h2>Reset the authenticator key</h2>
+<StatusMessage />
+<p>Do this when you lost the device with your authenticator app, or when another person may know the key.</p>
+
+<div class="alert alert-warn" role="alert">
+    <Icon Name="alert" />
+    <span>
+        <strong>The authenticator app that you use now stops working for this account.</strong>
+        Two-factor authentication is turned off until you set up an app with the new key. The next page shows the new key.
+    </span>
+</div>
+
+<form @formname="reset-authenticator" @onsubmit="OnSubmitAsync" method="post" class="row">
+    <AntiforgeryToken />
+    <button class="btn btn-danger" type="submit">Reset the authenticator key</button>
+    <a class="btn btn-ghost" href="Account/Manage/TwoFactorAuthentication">Cancel</a>
+</form>
+
+@code {
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    private async Task OnSubmitAsync()
+    {
+        var user = await UserManager.GetUserAsync(HttpContext.User);
+        if (user is null)
+        {
+            RedirectManager.RedirectToInvalidUser(UserManager, HttpContext);
+            return;
+        }
+
+        await UserManager.SetTwoFactorEnabledAsync(user, false);
+        await UserManager.ResetAuthenticatorKeyAsync(user);
+        var userId = await UserManager.GetUserIdAsync(user);
+        Logger.LogInformation("User with ID '{UserId}' has reset their authentication app key.", userId);
+
+        await SignInManager.RefreshSignInAsync(user);
+
+        RedirectManager.RedirectToWithStatus(
+            "Account/Manage/EnableAuthenticator",
+            "Your authenticator app key has been reset, you will need to configure your authenticator app using the new key.",
+            HttpContext);
+    }
+}

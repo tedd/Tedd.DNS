@@ -1,0 +1,73 @@
+@using System.Globalization
+@using Tedd.DNS.Web.Services
+
+@if (total == 0)
+{
+    <div class="empty-state" style="padding:2rem 1rem"><p>No data in this time range.</p></div>
+}
+else
+{
+    <div class="donut-wrap">
+        <svg class="chart donut" viewBox="0 0 120 120" role="img" aria-label="@Label">
+            <circle cx="60" cy="60" r="@Radius" fill="none" stroke="var(--surface-3)" stroke-width="14" />
+            @{
+                double offset = 0;
+            }
+            @foreach ((NameCount item, int index) in shown.Select((item, index) => (item, index)))
+            {
+                double length = item.Count * Circumference / total;
+                <circle cx="60" cy="60" r="@Radius" fill="none" stroke="@Color(item.Name, index)" stroke-width="14"
+                        stroke-dasharray="@F(Math.Max(0, length - 1.2)) @F(Circumference - Math.Max(0, length - 1.2))" stroke-dashoffset="@F(-offset)" transform="rotate(-90 60 60)">
+                    <title>@item.Name: @item.Count.ToString("N0") (@((item.Count * 100.0 / total).ToString("0.#"))%)</title>
+                </circle>
+                offset += length;
+            }
+            <text class="donut-center" x="60" y="60" text-anchor="middle" dominant-baseline="central">@Short(total)</text>
+        </svg>
+        <div class="donut-list">
+            @foreach ((NameCount item, int index) in shown.Select((item, index) => (item, index)))
+            {
+                <div class="legend-item">
+                    <span class="legend-name"><span class="legend-swatch" style="background:@Color(item.Name, index)"></span>@item.Name</span>
+                    <span class="legend-value">@((item.Count * 100.0 / total).ToString("0.#"))%</span>
+                </div>
+            }
+        </div>
+    </div>
+}
+
+@code {
+    private const double Radius = 46;
+    private const double Circumference = 2 * Math.PI * Radius;
+    private static readonly string[] Palette = ["var(--accent)", "var(--cached)", "var(--violet)", "var(--local)", "var(--blocked)", "var(--ok)", "var(--muted)"];
+
+    private List<NameCount> shown = [];
+    private long total;
+
+    [Parameter, EditorRequired] public IReadOnlyList<NameCount> Items { get; set; } = [];
+    [Parameter] public string Label { get; set; } = "Chart";
+    /// <summary>The largest number of segments. The remaining items become one segment "Other".</summary>
+    [Parameter] public int MaxSegments { get; set; } = 6;
+    /// <summary>Gives the color of a named segment, or null for a color from the palette.</summary>
+    [Parameter] public Func<string, string?>? ColorOf { get; set; }
+
+    protected override void OnParametersSet()
+    {
+        total = Items.Sum(i => i.Count);
+        shown = [.. Items.OrderByDescending(i => i.Count).Take(MaxSegments)];
+        long rest = total - shown.Sum(i => i.Count);
+        if (rest > 0) shown.Add(new NameCount("Other", rest));
+    }
+
+    private string Color(string name, int index) => ColorOf?.Invoke(name) ?? Palette[index % Palette.Length];
+    private static string F(double value) => value.ToString("0.###", CultureInfo.InvariantCulture);
+
+    private static string Short(long value) => value switch
+    {
+        >= 10_000_000 => (value / 1_000_000.0).ToString("0", CultureInfo.InvariantCulture) + "M",
+        >= 1_000_000 => (value / 1_000_000.0).ToString("0.#", CultureInfo.InvariantCulture) + "M",
+        >= 10_000 => (value / 1000.0).ToString("0", CultureInfo.InvariantCulture) + "k",
+        >= 1000 => (value / 1000.0).ToString("0.#", CultureInfo.InvariantCulture) + "k",
+        _ => value.ToString(CultureInfo.InvariantCulture),
+    };
+}

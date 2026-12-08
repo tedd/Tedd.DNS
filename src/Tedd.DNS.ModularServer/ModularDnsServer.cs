@@ -1,0 +1,666 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography.X509Certificates;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Tedd.DNS.Client;
+using Tedd.DNS.Client.Doh;
+using Tedd.DNS.Server;
+using Tedd.DNS.Server.Doh;
+
+namespace Tedd.DNS.Modular;
+
+/// <summary>Options for <see cref="ModularDnsServer"/> that do not belong in the shared store because they differ for each process.</summary>
+public sealed class ModularDnsServerOptions
+{
+    /// <summary>The name of this server in a cluster. The default is the machine name.</summary>
+    public string NodeName { get; set; } = Environment.MachineName;
+
+    /// <summary>Receives the server's log output. Null disables it.</summary>
+    public ILoggerFactory? LoggerFactory { get; set; }
+
+    /// <summary>False: the server opens no sockets. Requests then arrive only through <see cref="ModularDnsServer.HandleAsync"/>.</summary>
+    public bool StartListeners { get; set; } = true;
+
+    /// <summary>Replaces the configuration value <see cref="DnsConfigKeys.Listen"/> for this process.</summary>
+    public string? ListenOverride { get; set; }
+
+    /// <summary>Replaces the configuration value <see cref="DnsConfigKeys.DohListen"/> for this process.</summary>
+    public string? DohListenOverride { get; set; }
+
+    /// <summary>Replaces the interval of the synchronization token poll for this process. For tests.</summary>
+    public TimeSpan? SyncIntervalOverride { get; set; }
+
+    /// <summary>True: <see cref="ModularDnsServer.DisposeAsync"/> also disposes the storage module.</summary>
+    public bool OwnsIoModule { get; set; }
+}
+
+/// <summary>A snapshot of the counters of a <see cref="ModularDnsServer"/>.</summary>
+public sealed record ModularServerStatistics(DateTimeOffset StartedAt, long Requests, IReadOnlyList<long> ByStatus, long ScriptErrors,
+    long LogRecordsWritten, long LogRecordsDropped, int CacheEntries, long CacheHits, long CacheMisses, int OpenTcpConnections, long SyncPolls, long ScriptReloads)
+{
+    public long this[DnsQueryStatus status] => ByStatus[(int)status];
+    public long Blocked => this[DnsQueryStatus.BlockedList] + this[DnsQueryStatus.BlockedExact] + this[DnsQueryStatus.BlockedRegex];
+}
+
+/// <summary>
+/// The modular DNS server. It needs one storage module; everything else (listen addresses, upstream servers, scripts,
+/// data) comes from that module. C# scripts decide what happens to each request.
+/// </summary>
+public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
+{
+    private sealed class RequestState
+    {
+        public readonly DnsScriptRequest Request = new();
+        public readonly DnsScriptResponse Response = new();
+    }
+
+    private const int UnhandledRefused = 0, UnhandledServerFailure = 1, UnhandledDrop = 2;
+    private const int MaxTraceEntries = 500;
+    private static readonly char[] ListSeparators = [',', ';', ' ', '\t', '\r', '\n'];
+
+    private readonly ModularDnsServerOptions _options;
+    private readonly ILogger _logger;
+    private readonly ServerConfig _config;
+    private readonly QueryLogWriter _log;
+    private readonly CancellationTokenSource _stop = new();
+    private readonly SemaphoreSlim _pollLock = new(1, 1);
+    private readonly SemaphoreSlim _pollSignal = new(0);
+    private readonly ConcurrentQueue<RequestState> _statePool = new();
+    private readonly ConcurrentDictionary<string, Lazy<Task<CachedKeyValueStore>>> _stores = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Lazy<Task<CachedValueList>>> _lists = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, IDnsClient> _clients = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _knownTokens = new(StringComparer.Ordinal);
+    private readonly ConcurrentQueue<ScriptTraceEntry> _trace = new();
+    private readonly long[] _byStatus = new long[16];
+
+    private volatile ScriptGeneration _generation;
+    private volatile IDnsClient _client;
+    private CachingDnsClient? _cache;
+    private string _clientKey = "";
+    private string _listenKey = "";
+    private DnsServer? _dns;
+    private DohServer? _doh;
+    private Task? _pollLoop;
+    private int _unhandled;
+    private int _started;
+    private long _requests, _polls, _reloads;
+    private long _lastPurge;
+
+    public ModularDnsServer(IDnsIoModule io, ModularDnsServerOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(io);
+        Io = io;
+        _options = options ?? new ModularDnsServerOptions();
+        _logger = _options.LoggerFactory?.CreateLogger("Tedd.DNS.ModularServer") ?? NullLogger.Instance;
+        _config = new ServerConfig(io);
+        _log = new QueryLogWriter(io, _logger);
+        _generation = ScriptGeneration.Empty(this);
+        _client = new DnsClient(DnsConfigKeys.DefaultUpstreams.Split(ListSeparators, StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    /// <summary>The storage module.</summary>
+    public IDnsIoModule Io { get; }
+    public string NodeName => _options.NodeName;
+    /// <summary>The configuration values with the local copy that the server uses.</summary>
+    public IDnsScriptConfig Config => _config;
+    /// <summary>The DNS client for the configured upstream servers.</summary>
+    public IDnsClient Client => _client;
+    public DateTimeOffset StartedAt { get; private set; }
+    public bool IsRunning => Volatile.Read(ref _started) == 1 && !_stop.IsCancellationRequested;
+    /// <summary>The bound DNS endpoints. Empty if the listeners are off or failed to start.</summary>
+    public IReadOnlyList<IPEndPoint> LocalEndPoints => _dns?.LocalEndPoints ?? [];
+    /// <summary>The bound DNS-over-HTTPS URLs.</summary>
+    public IReadOnlyCollection<string> DohUrls => _doh is null ? [] : [.. _doh.Urls];
+    /// <summary>The reason of the last listener failure, or null. A failed listener does not stop the server: the scripts, the timers, and the synchronization still run.</summary>
+    public string? ListenerError { get; private set; }
+
+    internal ServerConfig ConfigStore => _config;
+    internal QueryLogWriter QueryLog => _log;
+    internal CancellationToken StopToken => _stop.Token;
+
+    /// <summary>The embedded default script: forward each request to the upstream servers and log it.</summary>
+    public static string DefaultForwardScript { get; } = ReadResource("forward.cs");
+
+    private static string ReadResource(string fileName)
+    {
+        Assembly assembly = typeof(ModularDnsServer).Assembly;
+        string name = assembly.GetManifestResourceNames().First(n => n.EndsWith("." + fileName, StringComparison.Ordinal));
+        using var reader = new StreamReader(assembly.GetManifestResourceStream(name)!);
+        return reader.ReadToEnd();
+    }
+
+    /// <summary>Stores <see cref="DefaultForwardScript"/> as "forward" if the store has no script, so that a new store gives a working resolver.</summary>
+    /// <returns>True if the script was stored.</returns>
+    public static async ValueTask<bool> InstallDefaultScriptAsync(IDnsIoModule io, CancellationToken cancellationToken = default)
+    {
+        if ((await io.GetScriptsAsync(cancellationToken).ConfigureAwait(false)).Count != 0) return false;
+        await io.SaveScriptAsync(new DnsScriptSource("forward", DefaultForwardScript, Enabled: true, Order: 1000), cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    // ----- Start and stop -----
+
+    /// <summary>Loads the configuration and the scripts, runs the startup events, and opens the listeners.</summary>
+    public async Task StartAsync(CancellationToken cancellationToken = default)
+    {
+        if (Interlocked.Exchange(ref _started, 1) != 0) throw new InvalidOperationException("The server was already started.");
+        StartedAt = DateTimeOffset.UtcNow;
+        await _config.ReloadAsync(cancellationToken).ConfigureAwait(false);
+        await ApplyConfigAsync(startListeners: false, cancellationToken).ConfigureAwait(false);
+
+        foreach (SyncToken token in await Io.GetSyncTokensAsync(cancellationToken).ConfigureAwait(false)) _knownTokens[token.Name] = token.Version;
+        await ReloadScriptsAsync(cancellationToken).ConfigureAwait(false);
+
+        if (_options.StartListeners) await StartListenersAsync(cancellationToken).ConfigureAwait(false);
+        _pollLoop = Task.Run(PollLoopAsync, CancellationToken.None);
+        _logger.LogInformation("The modular DNS server '{Node}' started with {Scripts} script classes on storage module '{Module}'.", NodeName, _generation.All.Length, Io.Name);
+    }
+
+    /// <summary>Closes the listeners, stops the scripts, and stores the buffered query log.</summary>
+    public async Task StopAsync()
+    {
+        if (Volatile.Read(ref _started) == 0 || _stop.IsCancellationRequested) return;
+        await StopListenersAsync().ConfigureAwait(false);
+        _stop.Cancel();
+        if (_pollLoop is not null)
+        {
+            try
+            {
+                await _pollLoop.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+        ScriptGeneration generation = _generation;
+        _generation = ScriptGeneration.Empty(this);
+        await generation.UnloadAsync(TimeSpan.Zero).ConfigureAwait(false);
+        await _log.DisposeAsync().ConfigureAwait(false);
+        foreach (IDnsClient client in _clients.Values) await client.DisposeAsync().ConfigureAwait(false);
+        _clients.Clear();
+        await _client.DisposeAsync().ConfigureAwait(false);
+        _logger.LogInformation("The modular DNS server '{Node}' stopped.", NodeName);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+        // A server that was never started still owns the log writer and the first client.
+        await _log.DisposeAsync().ConfigureAwait(false);
+        if (_options.OwnsIoModule) await Io.DisposeAsync().ConfigureAwait(false);
+    }
+
+    // ----- Configuration -----
+
+    private static string[] SplitList(string text) => text.Split(ListSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    /// <summary>Applies the configuration values: upstream client, query log, unhandled mode, and (after a change) the listeners.</summary>
+    private async Task ApplyConfigAsync(bool startListeners, CancellationToken cancellationToken)
+    {
+        _unhandled = _config.Get(DnsConfigKeys.Unhandled, "refused").Trim().ToLowerInvariant() switch
+        {
+            "servfail" => UnhandledServerFailure,
+            "drop" => UnhandledDrop,
+            _ => UnhandledRefused,
+        };
+        _log.Configure(_config.GetBoolean(DnsConfigKeys.LogEnabled, true), _config.GetInt32(DnsConfigKeys.LogFlushSeconds, 5),
+            _config.GetInt32(DnsConfigKeys.LogBufferBytes, 262_144), _config.GetInt32(DnsConfigKeys.LogResponseBytes, 512));
+
+        string upstreams = _config.Get(DnsConfigKeys.Upstreams, DnsConfigKeys.DefaultUpstreams);
+        bool cacheEnabled = _config.GetBoolean(DnsConfigKeys.CacheEnabled, true);
+        int cacheEntries = Math.Max(16, _config.GetInt32(DnsConfigKeys.CacheMaxEntries, 100_000));
+        string clientKey = $"{upstreams}|{cacheEnabled}|{cacheEntries}";
+        if (clientKey != _clientKey)
+        {
+            IDnsClient replacement;
+            CachingDnsClient? cache = null;
+            try
+            {
+                replacement = CreateClient(upstreams);
+                if (cacheEnabled) replacement = cache = new CachingDnsClient(replacement, new DnsCacheOptions { MaxEntries = cacheEntries });
+            }
+            catch (Exception e) when (e is FormatException or ArgumentException)
+            {
+                _logger.LogError("The upstream servers '{Upstreams}' are not valid: {Reason}. The previous upstream servers stay in use.", upstreams, e.Message);
+                replacement = null!;
+            }
+            if (replacement is not null)
+            {
+                IDnsClient old = _client;
+                _client = replacement;
+                _cache = cache;
+                _clientKey = clientKey;
+                DisposeLater(old);
+            }
+        }
+
+        string listenKey = $"{_options.ListenOverride ?? _config.Get(DnsConfigKeys.Listen, DnsConfigKeys.DefaultListen)}|{_options.DohListenOverride ?? _config.Get(DnsConfigKeys.DohListen, "")}";
+        if (startListeners && _options.StartListeners && listenKey != _listenKey)
+        {
+            await StopListenersAsync().ConfigureAwait(false);
+            await StartListenersAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Disposes a replaced client after the requests that still use it have ended.</summary>
+    private void DisposeLater(IDnsClient client) => _ = Task.Run(async () =>
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(30), _stop.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        await client.DisposeAsync().ConfigureAwait(false);
+    });
+
+    /// <summary>Builds a client from a server list. Entries with an https scheme use DNS over HTTPS; several kinds are tried in order.</summary>
+    private static IDnsClient CreateClient(string servers)
+    {
+        string[] entries = SplitList(servers);
+        if (entries.Length == 0) throw new FormatException("The server list is empty.");
+        var parts = new List<IDnsClient>();
+        var plain = new DnsClientOptions();
+        foreach (string entry in entries)
+        {
+            if (entry.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) parts.Add(new DohDnsClient(entry));
+            else plain.Servers.Add(DnsServerAddress.Parse(entry));
+        }
+        if (plain.Servers.Count != 0) parts.Insert(0, new DnsClient(plain));
+        return parts.Count == 1 ? parts[0] : new FailoverDnsClient([.. parts]);
+    }
+
+    internal IDnsClient GetClient(string servers)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(servers);
+        return _clients.GetOrAdd(servers.Trim(), static (text, cached) =>
+        {
+            IDnsClient client = CreateClient(text);
+            return cached ? new CachingDnsClient(client) : client;
+        }, _cache is not null);
+    }
+
+    // ----- Listeners -----
+
+    /// <summary>The stored certificate and the intermediate certificates that were imported with it.</summary>
+    private async Task<(X509Certificate2 Certificate, X509Certificate2Collection Chain)> GetCertificateAsync(CancellationToken cancellationToken)
+    {
+        if (_config[DnsConfigKeys.Certificate] is { Length: > 0 } stored)
+        {
+            try
+            {
+                X509Certificate2 loaded = DnsCertificate.LoadPkcs12(Convert.FromBase64String(stored), null, out X509Certificate2Collection chain);
+                return (loaded, chain);
+            }
+            catch (Exception e) when (e is FormatException or System.Security.Cryptography.CryptographicException)
+            {
+                _logger.LogError("The stored TLS certificate is not readable ({Reason}). A new self-signed certificate replaces it.", e.Message);
+            }
+        }
+        X509Certificate2 certificate = DnsCertificate.CreateSelfSigned("Tedd.DNS", ["localhost", Environment.MachineName], [IPAddress.Loopback, IPAddress.IPv6Loopback]);
+        // The certificate goes into the shared configuration so that every server of a cluster presents the same one.
+        await _config.SetAsync(DnsConfigKeys.Certificate, Convert.ToBase64String(certificate.Export(X509ContentType.Pfx)), cancellationToken).ConfigureAwait(false);
+        _logger.LogInformation("Created a self-signed TLS certificate, SHA-256 {Thumbprint}.", certificate.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256));
+        return (certificate, []);
+    }
+
+    private async Task StartListenersAsync(CancellationToken cancellationToken)
+    {
+        string listen = _options.ListenOverride ?? _config.Get(DnsConfigKeys.Listen, DnsConfigKeys.DefaultListen);
+        string dohListen = _options.DohListenOverride ?? _config.Get(DnsConfigKeys.DohListen, "");
+        _listenKey = $"{listen}|{dohListen}";
+        ListenerError = null;
+        try
+        {
+            string[] specs = SplitList(listen);
+            string[] dohSpecs = SplitList(dohListen);
+            bool needsCertificate = dohSpecs.Length != 0 || specs.Any(s => s.StartsWith("tls://", StringComparison.OrdinalIgnoreCase) || s.StartsWith("dot://", StringComparison.OrdinalIgnoreCase));
+            X509Certificate2? certificate = null;
+            X509Certificate2Collection? chain = null;
+            if (needsCertificate) (certificate, chain) = await GetCertificateAsync(cancellationToken).ConfigureAwait(false);
+
+            if (specs.Length != 0)
+            {
+                var options = new DnsServerOptions { ErrorHandler = (e, where) => _logger.LogWarning("DNS listener: {Where}: {Error}", where, e.Message) };
+                foreach (string spec in specs) options.Endpoints.AddRange(DnsListenEndpoint.Parse(spec, certificate, chain));
+                var dns = new DnsServer(this, options);
+                dns.Start();
+                _dns = dns;
+                _logger.LogInformation("DNS listeners: {Endpoints}", string.Join(", ", dns.LocalEndPoints));
+            }
+            if (dohSpecs.Length != 0)
+            {
+                var options = new DohServerOptions { Certificate = certificate, CertificateChain = chain };
+                foreach (string spec in dohSpecs)
+                {
+                    if (spec == "*" || spec.StartsWith("*:", StringComparison.Ordinal))
+                    {
+                        int port = spec.Length > 2 ? int.Parse(spec[2..]) : 443;
+                        options.Endpoints.Add(new IPEndPoint(IPAddress.Any, port));
+                        options.Endpoints.Add(new IPEndPoint(IPAddress.IPv6Any, port));
+                    }
+                    else
+                    {
+                        IPEndPoint endPoint = IPEndPoint.Parse(spec);
+                        options.Endpoints.Add(endPoint.Port == 0 ? new IPEndPoint(endPoint.Address, 443) : endPoint);
+                    }
+                }
+                var doh = new DohServer(this, options);
+                await doh.StartAsync(cancellationToken).ConfigureAwait(false);
+                _doh = doh;
+                _logger.LogInformation("DNS over HTTPS listeners: {Urls}", string.Join(", ", doh.Urls));
+            }
+        }
+        catch (Exception e) when (e is DnsBindException or FormatException or IOException or System.Net.Sockets.SocketException or ArgumentException)
+        {
+            ListenerError = e.Message;
+            _logger.LogError("The listeners did not start: {Reason}", e.Message);
+            await StopListenersAsync().ConfigureAwait(false);
+            ListenerError = e.Message;
+        }
+    }
+
+    private async Task StopListenersAsync()
+    {
+        DnsServer? dns = Interlocked.Exchange(ref _dns, null);
+        DohServer? doh = Interlocked.Exchange(ref _doh, null);
+        if (dns is not null) await dns.DisposeAsync().ConfigureAwait(false);
+        if (doh is not null)
+        {
+            try
+            {
+                await doh.StopAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                await doh.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    // ----- Stores -----
+
+    internal async ValueTask<IKeyValueStore> GetStoreAsync(string store, CancellationToken cancellationToken)
+    {
+        DnsStoreNames.Validate(store);
+        Lazy<Task<CachedKeyValueStore>> entry = _stores.GetOrAdd(store, name => new Lazy<Task<CachedKeyValueStore>>(async () =>
+        {
+            var cached = new CachedKeyValueStore(Io, name);
+            await cached.ReloadAsync(_stop.Token).ConfigureAwait(false);
+            return cached;
+        }));
+        try
+        {
+            return await entry.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch when (entry.Value.IsFaulted)
+        {
+            // A failed first load must not stay in the cache for ever.
+            _stores.TryRemove(new KeyValuePair<string, Lazy<Task<CachedKeyValueStore>>>(store, entry));
+            throw;
+        }
+    }
+
+    internal async ValueTask<IValueList> GetListAsync(string store, CancellationToken cancellationToken)
+    {
+        DnsStoreNames.Validate(store);
+        Lazy<Task<CachedValueList>> entry = _lists.GetOrAdd(store, name => new Lazy<Task<CachedValueList>>(async () =>
+        {
+            var cached = new CachedValueList(Io, name);
+            await cached.ReloadAsync(_stop.Token).ConfigureAwait(false);
+            return cached;
+        }));
+        try
+        {
+            return await entry.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch when (entry.Value.IsFaulted)
+        {
+            _lists.TryRemove(new KeyValuePair<string, Lazy<Task<CachedValueList>>>(store, entry));
+            throw;
+        }
+    }
+
+    // ----- Scripts and synchronization -----
+
+    /// <summary>The state of each stored script.</summary>
+    public IReadOnlyList<ScriptStatus> GetScriptStatus() => _generation.GetStatus();
+
+    /// <summary>The most recent diagnostic lines of the scripts, oldest first.</summary>
+    public IReadOnlyList<ScriptTraceEntry> GetTrace() => [.. _trace];
+
+    internal void AddTrace(string script, string message, bool isError)
+    {
+        _trace.Enqueue(new ScriptTraceEntry(DateTimeOffset.UtcNow, script, message, isError));
+        while (_trace.Count > MaxTraceEntries && _trace.TryDequeue(out _)) { }
+        if (isError) _logger.LogError("[{Script}] {Message}", script, message);
+        else _logger.LogInformation("[{Script}] {Message}", script, message);
+    }
+
+    /// <summary>Builds a new script generation from the store, reports each known token to it as a startup event, and puts it in service.</summary>
+    private async Task ReloadScriptsAsync(CancellationToken cancellationToken)
+    {
+        IReadOnlyList<DnsScriptSource> sources = await Io.GetScriptsAsync(cancellationToken).ConfigureAwait(false);
+        ScriptGeneration generation = await ScriptGeneration.LoadAsync(this, sources, cancellationToken).ConfigureAwait(false);
+        foreach ((string name, long version) in _knownTokens.OrderBy(t => t.Key, StringComparer.Ordinal))
+            await generation.DispatchSyncAsync(new DnsSyncEvent(name, version, IsStartup: true), cancellationToken).ConfigureAwait(false);
+        ScriptGeneration old = _generation;
+        _generation = generation;
+        Interlocked.Increment(ref _reloads);
+        if (generation.All.Length == 0)
+            _logger.LogWarning("No script class is loaded. Each request gets the '{Unhandled}' response.", _config.Get(DnsConfigKeys.Unhandled, "refused"));
+        _ = old.UnloadAsync(TimeSpan.FromSeconds(1));
+    }
+
+    private async Task PollLoopAsync()
+    {
+        CancellationToken stop = _stop.Token;
+        while (!stop.IsCancellationRequested)
+        {
+            try
+            {
+                TimeSpan interval = _options.SyncIntervalOverride ?? TimeSpan.FromSeconds(Math.Clamp(_config.GetInt32(DnsConfigKeys.SyncSeconds, 60), 1, 86_400));
+                await _pollSignal.WaitAsync(interval, stop).ConfigureAwait(false);
+                await PollAsync(stop).ConfigureAwait(false);
+                await PurgeLogAsync(stop).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception e)
+            {
+                _logger.LogError(e, "The synchronization poll failed.");
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(1), stop).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// <summary>Deletes query log data older than the retention time, at most one time each hour.</summary>
+    private async Task PurgeLogAsync(CancellationToken cancellationToken)
+    {
+        long now = Environment.TickCount64;
+        if (_lastPurge != 0 && now - _lastPurge < 3_600_000) return;
+        _lastPurge = now;
+        int days = _config.GetInt32(DnsConfigKeys.LogRetentionDays, 30);
+        if (days <= 0) return;
+        long deleted = await Io.PurgeQueryLogAsync(DateTimeOffset.UtcNow.AddDays(-days).ToUnixTimeMilliseconds(), cancellationToken).ConfigureAwait(false);
+        if (deleted > 0) _logger.LogInformation("Deleted {Count} query log batches older than {Days} days.", deleted, days);
+    }
+
+    /// <summary>
+    /// Reads the synchronization tokens now and handles each change: the server loads changed configuration, scripts,
+    /// stores, and lists again, then calls <see cref="IDnsScript.OnSyncAsync"/> of each script one time for each changed token.
+    /// The server does this by itself at the configured interval; call this method to apply a change at once.
+    /// </summary>
+    /// <returns>The number of changed tokens.</returns>
+    public async Task<int> PollAsync(CancellationToken cancellationToken = default)
+    {
+        await _pollLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Interlocked.Increment(ref _polls);
+            IReadOnlyList<SyncToken> tokens = await Io.GetSyncTokensAsync(cancellationToken).ConfigureAwait(false);
+            var changed = new List<SyncToken>();
+            foreach (SyncToken token in tokens)
+            {
+                if (_knownTokens.TryGetValue(token.Name, out long version) && version == token.Version) continue;
+                _knownTokens[token.Name] = token.Version;
+                changed.Add(token);
+            }
+            if (changed.Count == 0) return 0;
+
+            bool scriptsChanged = false;
+            foreach (SyncToken token in changed)
+            {
+                try
+                {
+                    if (token.Name == DnsSyncTokens.Config)
+                    {
+                        await _config.ReloadAsync(cancellationToken).ConfigureAwait(false);
+                        await ApplyConfigAsync(startListeners: true, cancellationToken).ConfigureAwait(false);
+                    }
+                    else if (token.Name == DnsSyncTokens.Scripts) scriptsChanged = true;
+                    else if (token.Name.StartsWith(DnsSyncTokens.KeyValuePrefix, StringComparison.Ordinal))
+                    {
+                        if (_stores.TryGetValue(token.Name[DnsSyncTokens.KeyValuePrefix.Length..], out Lazy<Task<CachedKeyValueStore>>? store))
+                            await (await store.Value.ConfigureAwait(false)).ReloadAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    else if (token.Name.StartsWith(DnsSyncTokens.ListPrefix, StringComparison.Ordinal))
+                    {
+                        if (_lists.TryGetValue(token.Name[DnsSyncTokens.ListPrefix.Length..], out Lazy<Task<CachedValueList>>? list))
+                            await (await list.Value.ConfigureAwait(false)).ReloadAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    _logger.LogError(e, "The reload for the token '{Token}' failed.", token.Name);
+                }
+            }
+
+            // A new script generation receives every token as a startup event, which includes the changes of this poll.
+            if (scriptsChanged) await ReloadScriptsAsync(cancellationToken).ConfigureAwait(false);
+            else
+            {
+                ScriptGeneration generation = _generation;
+                foreach (SyncToken token in changed)
+                    await generation.DispatchSyncAsync(new DnsSyncEvent(token.Name, token.Version, IsStartup: false), cancellationToken).ConfigureAwait(false);
+            }
+            return changed.Count;
+        }
+        finally
+        {
+            _pollLock.Release();
+        }
+    }
+
+    /// <summary>Asks the poll task to read the synchronization tokens soon, without a wait for the result.</summary>
+    public void RequestPoll()
+    {
+        if (_pollSignal.CurrentCount == 0) _pollSignal.Release();
+    }
+
+    /// <summary>Stores all buffered query log records now.</summary>
+    public ValueTask FlushLogAsync(CancellationToken cancellationToken = default) => _log.FlushAsync(cancellationToken);
+
+    public ModularServerStatistics GetStatistics()
+    {
+        long[] byStatus = new long[_byStatus.Length];
+        for (int i = 0; i < byStatus.Length; i++) byStatus[i] = Interlocked.Read(ref _byStatus[i]);
+        long scriptErrors = 0;
+        foreach (LoadedScript script in _generation.All) scriptErrors += Interlocked.Read(ref script.Errors);
+        CachingDnsClient? cache = _cache;
+        return new ModularServerStatistics(StartedAt, Interlocked.Read(ref _requests), byStatus, scriptErrors, _log.RecordsWritten, _log.RecordsDropped,
+            cache?.Count ?? 0, cache?.Hits ?? 0, cache?.Misses ?? 0, _dns?.OpenTcpConnections ?? 0, Interlocked.Read(ref _polls), Interlocked.Read(ref _reloads));
+    }
+
+    // ----- The request path -----
+
+    /// <summary>
+    /// Runs one request through the scripts: <see cref="IDnsScript.OnRequestAsync"/> of each script in order until one
+    /// handles the request, then <see cref="IDnsScript.OnResponseAsync"/> of each script.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<int> HandleAsync(DnsRequestContext context, Memory<byte> request, Memory<byte> response, CancellationToken cancellationToken)
+    {
+        if (request.Length < DnsHeader.Size) return 0;
+        Interlocked.Increment(ref _requests);
+        ScriptGeneration generation = _generation;
+        if (!_statePool.TryDequeue(out RequestState? state)) state = new RequestState();
+        DnsScriptRequest scriptRequest = state.Request;
+        DnsScriptResponse scriptResponse = state.Response;
+        try
+        {
+            scriptRequest.Initialize(context.RemoteEndPoint, context.LocalEndPoint, context.Protocol, request);
+            scriptResponse.Initialize(scriptRequest, response);
+
+            // A message with the response bit is not a request; an answer to it could start a loop between two servers.
+            if (scriptRequest.Header.IsResponse) return 0;
+
+            foreach (LoadedScript script in generation.RequestChain)
+            {
+                try
+                {
+                    await script.Instance.OnRequestAsync(scriptRequest, scriptResponse, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    script.ReportError(this, "OnRequestAsync", e);
+                    // A half-written response of a failed script must not go out.
+                    scriptResponse.Clear();
+                }
+                if (scriptResponse.Handled) break;
+            }
+
+            if (!scriptResponse.Handled)
+            {
+                switch (_unhandled)
+                {
+                    case UnhandledServerFailure: scriptResponse.SetServerFailure(); break;
+                    case UnhandledDrop: scriptResponse.Drop(); break;
+                    default: scriptResponse.SetRefused(); break;
+                }
+            }
+
+            foreach (LoadedScript script in generation.ResponseChain)
+            {
+                try
+                {
+                    await script.Instance.OnResponseAsync(scriptRequest, scriptResponse, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    script.ReportError(this, "OnResponseAsync", e);
+                }
+            }
+
+            Interlocked.Increment(ref _byStatus[(int)scriptResponse.Status & 15]);
+            return Math.Clamp(scriptResponse.Length, 0, response.Length);
+        }
+        finally
+        {
+            scriptRequest.Reset();
+            scriptResponse.Reset();
+            _statePool.Enqueue(state);
+        }
+    }
+}

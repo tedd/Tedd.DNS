@@ -1,0 +1,345 @@
+@page "/settings/signin"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@inherits SettingsPageBase
+
+@inject ExternalSignIn External
+@inject IJSRuntime JS
+
+<SettingsPage Title="Sign-in" Icon="key" Lead="The ways to sign in to this web interface: password, passkey, Google, and Microsoft Entra ID.">
+    @if (secure == false)
+    {
+        <div class="alert alert-warn" role="status">
+            <Icon Name="alert" />
+            <div>
+                <strong>This address is not a secure connection for the browser.</strong>
+                Passkeys do not work on it, and Google and Microsoft Entra ID do not accept its redirect address. Both need HTTPS with a certificate that the browser trusts, or the address <code>localhost</code> on the computer of the server.
+                A self-signed certificate that the browser warns about does not work for passkeys, also when you continue past the warning.
+                <ul style="margin:.4rem 0 0;padding-left:1.2rem">
+                    <li>Import a certificate that your browsers trust on the <a href="settings/certificate">certificate page</a>, and open the web interface with <code>https://</code>.</li>
+                    <li>Or put a reverse proxy with HTTPS in front of the web interface, and name the proxy in the start-up setting <code>Ui:TrustedProxies</code>.</li>
+                </ul>
+            </div>
+        </div>
+    }
+
+    <SettingsCard Title="Sign-in page" Icon="lock" Sub="A switch on this card applies at once.">
+        <SettingsRow Name="Show the password form" Key="@UiConfigKeys.PasswordSignIn">
+            <HelpContent>
+                Off hides the fields for user name and password on the sign-in page. It does <strong>not</strong> turn the sign-in with a password off: the address below always shows the form, and a password works there.
+                This keeps an administrator from being locked out when Google or Entra ID fails. It makes the page simpler; it is not a security control.
+            </HelpContent>
+            <ChildContent>
+                <Toggle Value="passwordForm" ValueChanged="value => SetSwitchAsync(UiConfigKeys.PasswordSignIn, value, PasswordOn, PasswordOff)" Disabled="Busy" Label="Show the password form">@(passwordForm ? "Shown" : "Hidden")</Toggle>
+                @if (!passwordForm && External.Enabled.Count == 0)
+                {
+                    <p class="field-hint">No external sign-in service is active, so the sign-in page still shows the form.</p>
+                }
+            </ChildContent>
+        </SettingsRow>
+        <SettingsRow Name="Address that always shows the password form" Help="Keep this address. It shows the password form also when the switch above is off.">
+            <SettingsCopy Value="@Address("/Account/Login?local=1")" Label="Sign-in address with the password form" />
+        </SettingsRow>
+        <SettingsRow Name="Offer passkeys" Key="@UiConfigKeys.PasskeySignIn">
+            <HelpContent>
+                Off: the sign-in page has no passkey button, and the server refuses a sign-in with a passkey. The passkeys of the users are kept.
+                A user adds a passkey on the own account page after a sign-in. Passkeys need HTTPS with a certificate that the browser trusts, or localhost.
+            </HelpContent>
+            <ChildContent>
+                <Toggle Value="passkeys" ValueChanged="value => SetSwitchAsync(UiConfigKeys.PasskeySignIn, value, PasskeyOn, PasskeyOff)" Disabled="Busy" Label="Offer passkeys">@(passkeys ? "On" : "Off")</Toggle>
+            </ChildContent>
+        </SettingsRow>
+    </SettingsCard>
+
+    <SettingsCard Title="Google" Icon="globe" Sub="Sign in with a Google account."
+                  Dirty="@(googleDraft.IsDirty || googleSecret.Length != 0)" Busy="Busy" ChangedElsewhere="googleDraft.ChangedElsewhere" OnSave="SaveGoogleAsync" OnDiscard="DiscardGoogle">
+        <Head>
+            @StateBadge(External.GoogleEnabled, googleOn.Stored == "true")
+        </Head>
+        <ChildContent>
+            <div class="settings-note">
+                <ol class="settings-steps">
+                    <li><span>In the Google Cloud console, open <em>APIs &amp; Services › Credentials</em> and create an <em>OAuth client ID</em> of the type <em>Web application</em>.</span></li>
+                    <li><span>Add the redirect address below to <em>Authorized redirect URIs</em>.</span></li>
+                    <li><span>Enter the client ID and the client secret here, turn the switch on, and save.</span></li>
+                </ol>
+            </div>
+            <SettingsRow Name="Redirect address to register" Help="The address of this web interface as your browser sees it, with the path that Google sends the sign-in to. If people open the web interface under another address, register that address too.">
+                <SettingsCopy Value="@Address(ExternalSignIn.GoogleCallbackPath)" Label="Redirect address for Google" />
+            </SettingsRow>
+            <SettingsRow Name="Client ID" For="google-id" Key="@UiConfigKeys.GoogleClientId" Error="@googleId.Error" Help="It ends with .apps.googleusercontent.com.">
+                <input id="google-id" class="input mono @(googleId.Error is null ? "" : "invalid")" autocomplete="off" spellcheck="false" @bind="googleId.Value" @bind:event="oninput" />
+            </SettingsRow>
+            <SettingsRow Name="Client secret" For="google-secret" Key="@UiConfigKeys.GoogleClientSecret" Error="@googleSecretError" Help="The secret is stored encrypted, and this page never shows it. Leave the field empty to keep the stored secret.">
+                @SecretState(UiConfigKeys.GoogleClientSecret, () => removeSecret = ExternalSignIn.Google)
+                <input id="google-secret" type="password" class="input mono @(googleSecretError is null ? "" : "invalid")" placeholder="@(HasSecret(UiConfigKeys.GoogleClientSecret) ? "Enter a new secret to replace the stored one" : "Enter the client secret")" autocomplete="new-password" spellcheck="false" @bind="googleSecret" @bind:event="oninput" />
+            </SettingsRow>
+            <SettingsRow Name="Sign in with Google" Key="@UiConfigKeys.GoogleEnabled" Error="@googleOn.Error" Help="On: the sign-in page has the button 'Continue with Google'. The button shows only when the client ID and the client secret are stored.">
+                <Toggle Value="googleOn.IsOn" ValueChanged="value => googleOn.IsOn = value" Label="Sign in with Google">@(googleOn.IsOn ? "On" : "Off")</Toggle>
+            </SettingsRow>
+        </ChildContent>
+    </SettingsCard>
+
+    <SettingsCard Title="Microsoft Entra ID" Icon="groups" Sub="Sign in with the work or school accounts of your organization."
+                  Dirty="@(entraDraft.IsDirty || entraSecret.Length != 0)" Busy="Busy" ChangedElsewhere="entraDraft.ChangedElsewhere" OnSave="SaveEntraAsync" OnDiscard="DiscardEntra">
+        <Head>
+            @StateBadge(External.EntraEnabled, entraOn.Stored == "true")
+        </Head>
+        <ChildContent>
+            <div class="settings-note">
+                <ol class="settings-steps">
+                    <li><span>In the Microsoft Entra admin center, open <em>App registrations</em> and register an application for accounts in your organization only (single tenant).</span></li>
+                    <li><span>Under <em>Authentication</em>, add the platform <em>Web</em> with the redirect address below.</span></li>
+                    <li><span>Under <em>Certificates &amp; secrets</em>, create a client secret. Enter the tenant ID, the application (client) ID and the value of the secret here, turn the switch on, and save.</span></li>
+                </ol>
+            </div>
+            <SettingsRow Name="Redirect address to register" Help="The address of this web interface as your browser sees it, with the path that Entra ID sends the sign-in to. If people open the web interface under another address, register that address too.">
+                <SettingsCopy Value="@Address(ExternalSignIn.EntraCallbackPath)" Label="Redirect address for Microsoft Entra ID" />
+            </SettingsRow>
+            <SettingsRow Name="Tenant ID" For="entra-tenant" Key="@UiConfigKeys.EntraTenantId" Error="@entraTenant.Error">
+                <HelpContent>
+                    The directory (tenant) ID, a GUID, or a domain name of the tenant such as <code>contoso.onmicrosoft.com</code>.
+                    The shared values <code>common</code>, <code>organizations</code> and <code>consumers</code> are refused: they accept the accounts of every organization, and you do not control the e-mail addresses of those accounts, so they cannot identify a user here.
+                </HelpContent>
+                <ChildContent>
+                    <input id="entra-tenant" class="input mono @(entraTenant.Error is null ? "" : "invalid")" placeholder="00000000-0000-0000-0000-000000000000" autocomplete="off" spellcheck="false" @bind="entraTenant.Value" @bind:event="oninput" />
+                </ChildContent>
+            </SettingsRow>
+            <SettingsRow Name="Application (client) ID" For="entra-id" Key="@UiConfigKeys.EntraClientId" Error="@entraId.Error" Help="The ID on the overview page of the app registration.">
+                <input id="entra-id" class="input mono @(entraId.Error is null ? "" : "invalid")" placeholder="00000000-0000-0000-0000-000000000000" autocomplete="off" spellcheck="false" @bind="entraId.Value" @bind:event="oninput" />
+            </SettingsRow>
+            <SettingsRow Name="Client secret" For="entra-secret" Key="@UiConfigKeys.EntraClientSecret" Error="@entraSecretError" Help="The value of the secret, not its ID. It is stored encrypted, and this page never shows it. Leave the field empty to keep the stored secret. A secret of Entra ID has an end date; enter the new one here before that date.">
+                @SecretState(UiConfigKeys.EntraClientSecret, () => removeSecret = ExternalSignIn.Entra)
+                <input id="entra-secret" type="password" class="input mono @(entraSecretError is null ? "" : "invalid")" placeholder="@(HasSecret(UiConfigKeys.EntraClientSecret) ? "Enter a new secret to replace the stored one" : "Enter the client secret")" autocomplete="new-password" spellcheck="false" @bind="entraSecret" @bind:event="oninput" />
+            </SettingsRow>
+            <SettingsRow Name="Sign in with Microsoft Entra ID" Key="@UiConfigKeys.EntraEnabled" Error="@entraOn.Error" Help="On: the sign-in page has the button 'Continue with Microsoft Entra ID'. The button shows only when the tenant ID, the client ID and the client secret are stored.">
+                <Toggle Value="entraOn.IsOn" ValueChanged="value => entraOn.IsOn = value" Label="Sign in with Microsoft Entra ID">@(entraOn.IsOn ? "On" : "Off")</Toggle>
+            </SettingsRow>
+        </ChildContent>
+    </SettingsCard>
+
+    <SettingsCard Title="Users of Google and Entra ID" Icon="user" Sub="Which person can sign in through an external service, and as which user."
+                  Dirty="accountDraft.IsDirty" Busy="Busy" ChangedElsewhere="accountDraft.ChangedElsewhere" OnSave="SaveAccountsAsync" OnDiscard="() => Discard(accountDraft)">
+        <div class="settings-note">
+            <p><strong>How a sign-in finds its user</strong></p>
+            <ol>
+                <li>A Google or Entra ID account that signed in before is linked to its user, and signs in as that user.</li>
+                <li>
+                    At the first sign-in, the confirmed e-mail address of the account selects the <a href="settings/users">user</a> with the same e-mail address, and the account is linked to that user. This works with the switch below off.
+                    Google must mark the address as verified. From Entra ID, the e-mail address or the sign-in name of the account in your tenant is used.
+                </li>
+                <li>If no user has the address, the sign-in is refused, unless the switch below is on and the address is permitted.</li>
+            </ol>
+        </div>
+        <SettingsRow Name="Create a user at the first sign-in" Key="@UiConfigKeys.SsoAutoCreate"
+                     Help="On: a permitted person without a user gets one at the first sign-in. The new user has the role User and sees only the own queries (Restrict to own data). An administrator can change that later.">
+            <Toggle Value="autoCreate.IsOn" ValueChanged="value => autoCreate.IsOn = value" Label="Create a user at the first sign-in">@(autoCreate.IsOn ? "On" : "Off")</Toggle>
+        </SettingsRow>
+        <SettingsRow Name="Permitted e-mail domains" For="sso-domains" Key="@UiConfigKeys.SsoAllowedDomains" Error="@allowedDomains.Error">
+            <HelpContent>
+                The part after the @@ of the addresses that can create a user, with commas between the domains.
+                <strong>Google</strong> creates a user only for these domains; with an empty list, Google never creates a user, because every person can have a Google account.
+                <strong>Entra ID</strong>: an empty list permits every account of your tenant; a list permits these domains only.
+            </HelpContent>
+            <ChildContent>
+                <input id="sso-domains" class="input mono @(allowedDomains.Error is null ? "" : "invalid")" placeholder="example.com, example.org" autocomplete="off" spellcheck="false" @bind="allowedDomains.Value" @bind:event="oninput" />
+                @if (autoCreate.IsOn)
+                {
+                    bool none = string.IsNullOrWhiteSpace(allowedDomains.Value);
+                    <p class="field-hint">
+                        With these values: Google @(none ? "creates no user" : "creates users for the domains of the list"); Entra ID @(none ? "creates a user for every account of the tenant" : "creates users for the domains of the list").
+                    </p>
+                }
+            </ChildContent>
+        </SettingsRow>
+    </SettingsCard>
+</SettingsPage>
+
+<ConfirmDialog Open="@(removeSecret is not null)" Title="Remove the client secret?" ConfirmText="Remove the secret" Danger="true" Busy="Busy"
+               Message="@($"The stored client secret of {ProviderName(removeSecret)} is deleted, and the sign-in with {ProviderName(removeSecret)} is turned off. Users of {ProviderName(removeSecret)} cannot sign in until a new secret is stored.")"
+               OnConfirm="RemoveSecretAsync" OnCancel="() => removeSecret = null" />
+
+@code {
+    private const string PasswordOn = "The sign-in page shows the password form.", PasswordOff = "The sign-in page hides the password form.";
+    private const string PasskeyOn = "The sign-in page offers passkeys.", PasskeyOff = "Sign-in with a passkey is off.";
+
+    private SettingsDraft googleDraft = default!, entraDraft = default!, accountDraft = default!;
+    private SettingsField googleOn = default!, googleId = default!, entraOn = default!, entraTenant = default!, entraId = default!, autoCreate = default!, allowedDomains = default!;
+    private string googleSecret = "", entraSecret = "";
+    private string? googleSecretError, entraSecretError, removeSecret, origin;
+    private bool? secure;
+    private bool passwordForm = true, passkeys = true;
+
+    protected override void OnInitialized()
+    {
+        base.OnInitialized();
+        // The identifiers are stored before the switch, so that a provider is never on without them.
+        googleDraft = NewDraft();
+        googleId = googleDraft.Text(UiConfigKeys.GoogleClientId);
+        googleOn = googleDraft.WebSwitch(UiConfigKeys.GoogleEnabled, false);
+        entraDraft = NewDraft();
+        entraTenant = entraDraft.Text(UiConfigKeys.EntraTenantId);
+        entraId = entraDraft.Text(UiConfigKeys.EntraClientId);
+        entraOn = entraDraft.WebSwitch(UiConfigKeys.EntraEnabled, false);
+        accountDraft = NewDraft();
+        autoCreate = accountDraft.WebSwitch(UiConfigKeys.SsoAutoCreate, false);
+        allowedDomains = accountDraft.Add(UiConfigKeys.SsoAllowedDomains, raw => string.Join(", ", SplitDomains(raw)));
+        OnStoredValuesChanged();
+    }
+
+    protected override void OnStoredValuesChanged()
+    {
+        passwordForm = Settings.GetBoolean(UiConfigKeys.PasswordSignIn, true);
+        passkeys = Settings.GetBoolean(UiConfigKeys.PasskeySignIn, true);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try
+        {
+            origin = await JS.InvokeAsync<string>("teddDns.origin");
+            secure = await JS.InvokeAsync<bool>("teddDns.isSecureContext");
+            StateHasChanged();
+        }
+        catch (Exception e) when (e is JSException or InvalidOperationException or OperationCanceledException or JSDisconnectedException)
+        {
+            // Without the answer of the browser, the page shows no addresses and no notice about the connection.
+        }
+    }
+
+    /// <summary>The address of a path of this web interface as the browser sees it. Empty until the browser gave its origin.</summary>
+    private string Address(string path) => origin is null ? "" : origin + path;
+
+    private static string ProviderName(string? scheme) => scheme == ExternalSignIn.Google ? "Google" : "Microsoft Entra ID";
+
+    // ExternalSignIn.MayAutoCreate reads the list with these separators.
+    private static string[] SplitDomains(string? text) => (text ?? "").Split([',', ';', ' ', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    private bool HasSecret(string key) => Settings.GetSecret(key).Length != 0;
+
+    private static RenderFragment StateBadge(bool active, bool switchedOn) => @<span class="badge @(active ? "badge-ok" : switchedOn ? "badge-local" : "badge-muted")">@(active ? "Active" : switchedOn ? "Not complete" : "Off")</span>;
+
+    private RenderFragment SecretState(string key, Action remove) =>
+        @<div class="settings-secret">
+            @if (HasSecret(key))
+            {
+                <span class="badge badge-ok"><Icon Name="lock" /> A secret is stored</span>
+                <button type="button" class="btn btn-sm btn-danger" disabled="@Busy" @onclick="remove"><Icon Name="trash" /> Remove</button>
+            }
+            else if (Settings.Get(key).Length != 0)
+            {
+                <span class="badge badge-blocked"><Icon Name="alert" /> The stored secret cannot be read</span>
+                <span class="field-hint">The keys of this installation changed. Enter the secret again.</span>
+            }
+            else
+            {
+                <span class="badge badge-muted">No secret is stored</span>
+            }
+        </div>;
+
+    private Task SetSwitchAsync(string key, bool value, string on, string off) =>
+        RunAsync(() => Settings.SetAsync(key, value), value ? on : off, "The setting was not saved");
+
+    // ----- Google -----
+
+    private void DiscardGoogle()
+    {
+        googleSecret = "";
+        googleSecretError = null;
+        Discard(googleDraft);
+    }
+
+    private async Task SaveGoogleAsync()
+    {
+        googleDraft.ClearErrors();
+        googleSecretError = null;
+        googleId.Value = googleId.Value.Trim();
+        string secret = googleSecret.Trim();
+        if (googleId.Value.Any(char.IsWhiteSpace)) googleId.Error = "The client ID has no spaces. Copy it again from the Google Cloud console.";
+        if (googleOn.IsOn)
+        {
+            if (googleId.Value.Length == 0) googleId.Error = "Enter the client ID, or turn the switch off.";
+            if (secret.Length == 0 && !HasSecret(UiConfigKeys.GoogleClientSecret)) googleSecretError = "Enter the client secret, or turn the switch off.";
+        }
+        if (googleDraft.HasErrors || googleSecretError is not null) return;
+        await RunAsync(async () =>
+        {
+            if (secret.Length != 0) await Settings.SetSecretAsync(UiConfigKeys.GoogleClientSecret, secret);
+            googleSecret = "";
+            await googleDraft.SaveAsync();
+        }, googleOn.IsOn ? "Sign-in with Google is on." : "The Google settings are saved. Sign-in with Google is off.", "The Google settings were not saved");
+    }
+
+    // ----- Microsoft Entra ID -----
+
+    private void DiscardEntra()
+    {
+        entraSecret = "";
+        entraSecretError = null;
+        Discard(entraDraft);
+    }
+
+    private async Task SaveEntraAsync()
+    {
+        entraDraft.ClearErrors();
+        entraSecretError = null;
+        entraTenant.Value = entraTenant.Value.Trim();
+        entraId.Value = entraId.Value.Trim();
+        string secret = entraSecret.Trim();
+        if (entraTenant.Value is { Length: > 0 } tenant && !ExternalSignIn.IsValidTenant(tenant))
+        {
+            entraTenant.Error = tenant.ToLowerInvariant() is "common" or "organizations" or "consumers"
+                ? $"'{tenant}' accepts the accounts of every organization. Their e-mail addresses are not under your control, so they cannot identify a user here. Enter the ID of your own tenant."
+                : "Enter the tenant ID (a GUID), or a domain name of the tenant such as contoso.onmicrosoft.com.";
+        }
+        if (entraId.Value.Any(char.IsWhiteSpace)) entraId.Error = "The client ID has no spaces. Copy it again from the app registration.";
+        if (entraOn.IsOn)
+        {
+            if (entraTenant.Value.Length == 0) entraTenant.Error = "Enter the tenant ID, or turn the switch off.";
+            if (entraId.Value.Length == 0) entraId.Error = "Enter the application (client) ID, or turn the switch off.";
+            if (secret.Length == 0 && !HasSecret(UiConfigKeys.EntraClientSecret)) entraSecretError = "Enter the client secret, or turn the switch off.";
+        }
+        if (entraDraft.HasErrors || entraSecretError is not null) return;
+        await RunAsync(async () =>
+        {
+            if (secret.Length != 0) await Settings.SetSecretAsync(UiConfigKeys.EntraClientSecret, secret);
+            entraSecret = "";
+            await entraDraft.SaveAsync();
+        }, entraOn.IsOn ? "Sign-in with Microsoft Entra ID is on." : "The Entra ID settings are saved. Sign-in with Entra ID is off.", "The Entra ID settings were not saved");
+    }
+
+    private async Task RemoveSecretAsync()
+    {
+        string? scheme = removeSecret;
+        if (scheme is null) return;
+        (string secretKey, string enabledKey) = scheme == ExternalSignIn.Google
+            ? (UiConfigKeys.GoogleClientSecret, UiConfigKeys.GoogleEnabled)
+            : (UiConfigKeys.EntraClientSecret, UiConfigKeys.EntraEnabled);
+        await RunAsync(async () =>
+        {
+            await Settings.SetAsync(enabledKey, false);
+            await Settings.SetSecretAsync(secretKey, null);
+        }, $"The client secret of {ProviderName(scheme)} is removed.", "The secret was not removed");
+        removeSecret = null;
+    }
+
+    // ----- Users of the external services -----
+
+    private async Task SaveAccountsAsync()
+    {
+        accountDraft.ClearErrors();
+        var domains = new List<string>();
+        foreach (string entry in SplitDomains(allowedDomains.Value))
+        {
+            if (DnsData.ToHostName(entry.TrimStart('@')) is not { } domain || !domain.Contains('.'))
+            {
+                allowedDomains.Error = $"'{entry}' is not an e-mail domain. Enter domains such as example.com, with commas between them.";
+                return;
+            }
+            domain = domain.ToLowerInvariant();
+            if (!domains.Contains(domain)) domains.Add(domain);
+        }
+        allowedDomains.Value = string.Join(", ", domains);
+        await SaveAsync(accountDraft, autoCreate.IsOn ? "A first sign-in can create a user." : "The settings are saved. Only users that an administrator made can sign in.");
+    }
+}
