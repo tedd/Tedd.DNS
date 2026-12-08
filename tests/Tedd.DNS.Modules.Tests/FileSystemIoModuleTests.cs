@@ -291,15 +291,20 @@ public sealed class FileSystemIoModuleTests : IoModuleContractTests
         await module.SetValueAsync("store", "k", "1", Cancellation);
 
         // The lock file is the lock between processes. A handle without sharing is what another process holds.
+        // The delay starts when the task runs: on a busy thread pool the task can start late, and a time that is
+        // measured in a task that started after the lock was released would be zero.
         Task<long> write;
         using (new FileStream(PathOf("locks", "kv-store.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         {
+            TaskCompletionSource writeStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
             write = Task.Run(async () =>
             {
                 long start = Environment.TickCount64;
+                writeStarted.SetResult();
                 await module.SetValueAsync("store", "k", "2", Cancellation);
                 return Environment.TickCount64 - start;
             }, Cancellation);
+            await writeStarted.Task.WaitAsync(Cancellation);
             await Task.Delay(300, Cancellation);
             Assert.IsFalse(write.IsCompleted, "The write did not wait for the lock.");
             // A read does not need the lock.
@@ -312,7 +317,13 @@ public sealed class FileSystemIoModuleTests : IoModuleContractTests
         await module.ReplaceListAsync("list", ["a", "b"], Cancellation);
         using (new FileStream(PathOf("lists", "list.txt"), FileMode.Open, FileAccess.Read, FileShare.None))
         {
-            read = Task.Run(() => module.GetListAsync("list", Cancellation).AsTask(), Cancellation);
+            TaskCompletionSource readStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            read = Task.Run(() =>
+            {
+                readStarted.SetResult();
+                return module.GetListAsync("list", Cancellation).AsTask();
+            }, Cancellation);
+            await readStarted.Task.WaitAsync(Cancellation);
             await Task.Delay(200, Cancellation);
             Assert.IsFalse(read.IsCompleted, "The read did not wait for the file.");
         }
