@@ -20,7 +20,9 @@ jobs:
   publish:
     if: github.ref == 'refs/heads/deploy'
     runs-on: ubuntu-latest
+    # Permissions of a job replace those of the workflow: without "contents" the checkout of a private repository fails.
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
