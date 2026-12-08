@@ -225,24 +225,33 @@ tells you so. `--dns-address` selects the address, `--dns-port` another port.
 Tested on Ubuntu 24.04 (WSL 2) with Docker 29 and MySQL 8.4: the three commands, the first-time setup, a local record
 that the server answers at once, and a second DNS node on the same store. The sections below do the same steps by hand.
 
-### 1. Build the image
+### 1. Get the image
 
-No published image exists yet. Docker can build directly from the repository:
+Each push to the `deploy` branch publishes four images to the GitHub Container Registry, for `linux/amd64` and
+`linux/arm64`, with the tag `latest`:
+
+| Image | Content | Target |
+|---|---|---|
+| `ghcr.io/tedd/tedd-dns` | DNS server and web interface | `web` (default) |
+| `ghcr.io/tedd/tedd-dns-ui` | Web interface only (`Dns:Enabled=false`) | `ui` |
+| `ghcr.io/tedd/tedd-dns-server` | DNS server only (`Tedd.DNS.ModularServer.Host`) | `server` |
+| `ghcr.io/tedd/tedd-dns-simple` | The sample server `Tedd.DNS.SimpleDnsServer` | `simple` |
 
 ```bash
-docker build -t tedd-dns https://github.com/tedd/Tedd.DNS.git#main
+docker pull ghcr.io/tedd/tedd-dns
 ```
 
-The Dockerfile has three targets. The default is `web`, the DNS server with the web interface.
+Most installations need only `tedd-dns`. A cluster on a database store needs one `tedd-dns-ui` container (or one
+`tedd-dns` container) and one or more `tedd-dns-server` containers. Only one web interface is necessary.
 
-| Target | Image content | Build |
-|---|---|---|
-| `web` (default) | DNS server and web interface | `docker build -t tedd-dns .` |
-| `server` | DNS server only (`Tedd.DNS.ModularServer.Host`) | `docker build -t tedd-dns-server --target server .` |
-| `simple` | The sample server `Tedd.DNS.SimpleDnsServer` | `docker build -t tedd-dns-simple --target simple .` |
+To build an image yourself, give the target. Docker can build directly from the repository:
 
-For `linux/arm64` (for example a Raspberry Pi 4 or 5 with a 64-bit system), build on the device itself, or use
-`docker buildx build --platform linux/arm64`.
+```bash
+docker build -t ghcr.io/tedd/tedd-dns https://github.com/tedd/Tedd.DNS.git#main
+docker build -t ghcr.io/tedd/tedd-dns-ui --target ui .
+```
+
+For `linux/arm64` on another computer, use `docker buildx build --platform linux/arm64`.
 
 ### 2. Start the container
 
@@ -251,7 +260,7 @@ docker run -d --name tedd-dns --restart unless-stopped \
   -p 53:53/udp -p 53:53/tcp \
   -p 5380:5380 -p 5381:5381 \
   -v tedd-dns-data:/data \
-  tedd-dns
+  ghcr.io/tedd/tedd-dns
 ```
 
 ```bash
@@ -269,8 +278,7 @@ The log shows the setup key. Continue with the [first-time setup](#first-time-se
 ```yaml
 services:
   tedd-dns:
-    image: tedd-dns
-    build: https://github.com/tedd/Tedd.DNS.git#main
+    image: ghcr.io/tedd/tedd-dns
     restart: unless-stopped
     ports:
       - "53:53/udp"
@@ -294,7 +302,7 @@ addresses. Publish on the address of the network adapter only:
 ```bash
 docker run -d --name tedd-dns --restart unless-stopped \
   -p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp \
-  -p 5380:5380 -p 5381:5381 -v tedd-dns-data:/data tedd-dns
+  -p 5380:5380 -p 5381:5381 -v tedd-dns-data:/data ghcr.io/tedd/tedd-dns
 ```
 
 Or turn the stub listener off: set `DNSStubListener=no` in `/etc/systemd/resolved.conf` and restart
@@ -307,7 +315,7 @@ functions for each client (groups, the restriction of a user to client addresses
 then see one address for all devices. On Linux, host networking gives the server the real addresses:
 
 ```bash
-docker run -d --name tedd-dns --restart unless-stopped --network host -v tedd-dns-data:/data tedd-dns
+docker run -d --name tedd-dns --restart unless-stopped --network host -v tedd-dns-data:/data ghcr.io/tedd/tedd-dns
 ```
 
 With host networking no `-p` option applies: the server uses ports 53, 5380, and 5381 of the host directly.
@@ -319,7 +327,7 @@ docker run -d --name tedd-dns --restart unless-stopped \
   -p 53:53/udp -p 53:53/tcp -p 5380:5380 -p 5381:5381 \
   -e TEDD_DNS_MODULE=postgresql \
   -e TEDD_DNS_CONFIG="Host=db.example.net;Database=tedddns;Username=tedddns;Password=<password>" \
-  tedd-dns
+  ghcr.io/tedd/tedd-dns
 ```
 
 The server creates its tables in an empty database. See the [storage modules](#storage-modules). For MySQL, the
@@ -331,16 +339,15 @@ The folder [`deploy/kubernetes`](deploy/kubernetes) contains one manifest for a 
 persistent volume. It is a starting point: it was written for this release but not applied to a cluster by the
 author, so examine it before you use it.
 
-### 1. Put the image in your registry
+### 1. Select the image
 
-No published image exists yet. Build the image and push it to a registry that your cluster can read:
+The manifest uses `ghcr.io/tedd/tedd-dns:latest`. To use your own registry, build the image, push it, and replace the
+`image:` value in `deploy/kubernetes/tedd-dns.yaml`:
 
 ```bash
 docker build -t registry.example.net/tedd-dns:0.1.0 https://github.com/tedd/Tedd.DNS.git#main
 docker push registry.example.net/tedd-dns:0.1.0
 ```
-
-Then replace the `image:` value in `deploy/kubernetes/tedd-dns.yaml`.
 
 ### 2. Apply
 

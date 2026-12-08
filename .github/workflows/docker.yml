@@ -1,16 +1,18 @@
 name: Docker image check
 
 # Builds the images of the Dockerfile and tests the default image: the web interface must answer and the DNS server
-# must resolve a name. The images are not pushed to a registry.
+# must resolve a name. The images are not pushed to a registry. On the deploy branch, docker-publish.yml calls this
+# workflow before it publishes the images.
 
 on:
   push:
-    branches: [main, deploy]
+    branches: [main]
     paths: ['src/**', 'Dockerfile', '.dockerignore', 'Directory.Build.*', 'global.json', '.github/workflows/docker.yml']
   pull_request:
     branches: [main, deploy]
     paths: ['src/**', 'Dockerfile', '.dockerignore', 'Directory.Build.*', 'global.json', '.github/workflows/docker.yml']
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -24,9 +26,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Build the three targets
+      - name: Build the four targets
         run: |
           docker build --target web -t tedd-dns:ci .
+          docker build --target ui -t tedd-dns-ui:ci .
           docker build --target server -t tedd-dns-server:ci .
           docker build --target simple -t tedd-dns-simple:ci .
       - name: Start the default image
@@ -63,3 +66,16 @@ jobs:
           sleep 5
           docker logs tedd-dns-simple
           test -n "$(dig +short +time=5 +tries=2 @127.0.0.1 -p 5301 simple.test A)"
+      - name: The web interface image answers and has no DNS server
+        run: |
+          docker run -d --name tedd-dns-ui -p 127.0.0.1:5390:5380 -p 127.0.0.1:5302:53/udp -e TEDD_DNS_SETUP_KEY=ci-setup-key tedd-dns-ui:ci
+          for attempt in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5390/setup || true)
+            if [ "$code" = "200" ]; then break; fi
+            sleep 2
+          done
+          docker logs tedd-dns-ui
+          test "$code" = "200"
+          docker logs tedd-dns-ui 2>&1 | grep -q 'DNS server of this process is off'
+          # No process in the container listens on port 53: dig gets no answer and fails.
+          if dig +time=2 +tries=1 @127.0.0.1 -p 5302 example.com A; then exit 1; fi

@@ -196,10 +196,9 @@ containers as a service, and prints the address of the web interface. See
 **Docker, by hand**
 
 ```bash
-docker build -t tedd-dns https://github.com/tedd/Tedd.DNS.git#main
 docker run -d --name tedd-dns --restart unless-stopped \
   -p 53:53/udp -p 53:53/tcp -p 5380:5380 -p 5381:5381 \
-  -v tedd-dns-data:/data tedd-dns
+  -v tedd-dns-data:/data ghcr.io/tedd/tedd-dns
 docker logs tedd-dns        # shows the setup key
 ```
 

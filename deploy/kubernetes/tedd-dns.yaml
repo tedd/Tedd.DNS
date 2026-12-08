@@ -4,7 +4,7 @@
 #   kubectl -n tedd-dns create secret generic tedd-dns-setup --from-literal=key="$(openssl rand -hex 16)"
 #   kubectl apply -f tedd-dns.yaml
 #
-# Replace the image with one in a registry that your cluster can read. See INSTALL.md, section "Kubernetes".
+# The image is the published one. To use your own registry, see INSTALL.md, section "Kubernetes".
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -44,7 +44,7 @@ spec:
         fsGroup: 1654
       containers:
         - name: tedd-dns
-          image: registry.example.net/tedd-dns:0.1.0
+          image: ghcr.io/tedd/tedd-dns:latest
           env:
             # A port above 1024 needs no special right. The Service maps port 53 to it.
             - name: Dns__Listen

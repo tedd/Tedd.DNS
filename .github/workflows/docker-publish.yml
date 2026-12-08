@@ -1,0 +1,68 @@
+name: Docker image publish
+
+# Each push to the deploy branch: test the images (docker.yml), then build them for linux/amd64 and linux/arm64 and
+# push them to the GitHub Container Registry with the tag "latest":
+#
+#   ghcr.io/<owner>/tedd-dns          DNS server and web interface (target web)
+#   ghcr.io/<owner>/tedd-dns-ui       web interface only (target ui)
+#   ghcr.io/<owner>/tedd-dns-server   DNS server only (target server)
+#   ghcr.io/<owner>/tedd-dns-simple   the sample forwarding server (target simple)
+#
+# The GITHUB_TOKEN of the run writes the packages: no stored secret. A new package is private. To make it public, change
+# its visibility once in the package settings on GitHub.
+
+on:
+  push:
+    branches: [deploy]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/docker.yml
+
+  publish:
+    needs: test
+    if: github.ref == 'refs/heads/deploy'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      # No emulation: the build stage cross-compiles on the runner, and the runtime stages run no commands.
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # One builder for the four images: the build stage compiles once for each architecture, and each target uses it.
+      - name: Build and push the four images
+        env:
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          # Registry names must be lower case; the owner name can have capitals.
+          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          for pair in web:tedd-dns ui:tedd-dns-ui server:tedd-dns-server simple:tedd-dns-simple; do
+            target="${pair%%:*}"; image="${pair#*:}"
+            echo "::group::$target -> $registry/$image:latest"
+            # The source label and annotation link the package to this repository: GHCR reads the annotation of the
+            # index of a multi-platform image.
+            docker buildx build . --target "$target" --platform linux/amd64,linux/arm64 --push \
+              --tag "$registry/$image:latest" \
+              --label "org.opencontainers.image.source=$SOURCE" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.title=$image" \
+              --label "org.opencontainers.image.licenses=Apache-2.0" \
+              --annotation "index:org.opencontainers.image.source=$SOURCE" \
+              --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
+              --annotation "index:org.opencontainers.image.licenses=Apache-2.0"
+            echo "::endgroup::"
+          done
