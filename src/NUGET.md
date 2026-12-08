@@ -12,7 +12,8 @@ product in the same repository. See the [project site](https://tedd.no/Tedd.DNS/
 | `Tedd.DNS.Client.Doh` | DNS over HTTPS (RFC 8484) transport for the client. |
 | `Tedd.DNS.Server` | Server for UDP, TCP, and DNS over TLS. Binds to one or many addresses or interfaces. |
 | `Tedd.DNS.Server.Doh` | DNS over HTTPS endpoint for ASP.NET Core, and a standalone host. |
-| `Tedd.DNS.Core` | The wire format: message reader and writer, all record types, EDNS(0), DNSSEC primitives, and a parser for zone files in BIND format. The other packages bring it in. |
+| `Tedd.DNS.ZoneFiles` | Reader for zone files in BIND format, from text or from disk, with change detection for lists of files and directories. |
+| `Tedd.DNS.Core` | The wire format: message reader and writer, all record types, EDNS(0), and DNSSEC primitives. The other packages bring it in. |
 
 The packages use only .NET and ASP.NET Core. They have no other dependencies.
 
@@ -118,6 +119,35 @@ sealed class Forwarder(IDnsClient upstream) : IDnsRequestHandler
 
 Listen endpoints accept text: `"*:53"`, `"192.0.2.1"`, `"[::1]:5335"`, `"if:eth0"`, and `"tls://*:853"` with a
 certificate. `DnsCertificate` creates a self-signed certificate or loads PKCS #12 and PEM files.
+
+## Zone files
+
+```
+dotnet add package Tedd.DNS.ZoneFiles
+```
+
+The reader knows the master file format of RFC 1035 as BIND reads it: `$ORIGIN`, `$TTL`, `$GENERATE`, `$INCLUDE`
+(for files on disk), `@`, relative names, parentheses, comments, and times such as `1h` or `2w`. An error does not
+throw: each entry with an error is reported with its line number, and the other entries are read.
+
+```csharp
+using Tedd.DNS;
+using Tedd.DNS.ZoneFiles;
+
+// One zone file. Without a zone name, the file gives it ($ORIGIN or the SOA record), else the file name "<zone>.zone".
+DnsZoneFile zone = DnsZoneFile.Load("/etc/bind/db.example.com", DnsName.Parse("example.com"));
+if (!zone.Success)
+    foreach (DnsZoneFileError error in zone.Errors) Console.WriteLine(error); // "Line 12: ..."
+foreach (DnsRecord record in zone.Records) Console.WriteLine(record);
+
+// A list of paths: files, "zone=path", and directories of *.zone files. The first file of a zone wins.
+DnsZoneFileSet set = DnsZoneFileSet.Load("/srv/zones\nexample.net=/etc/bind/db.example.net");
+// Later: a different signature means that a file was added, changed, or removed.
+if (set.ReadSignature() != set.Signature) set = DnsZoneFileSet.Load("/srv/zones\nexample.net=/etc/bind/db.example.net");
+```
+
+`DnsZoneFile.Parse` reads a text without the rules of a zone; `DnsZoneFile.ParseZone` also requires one SOA record at
+the zone name.
 
 ## Limits
 

@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Text;
 
-namespace Tedd.DNS;
+namespace Tedd.DNS.ZoneFiles;
 
 /// <summary>
 /// The zone files of a list of paths on disk, for a server that answers zones from files. The list has one entry for

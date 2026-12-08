@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Tedd.DNS.ZoneFiles</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+    <PackageId>Tedd.DNS.ZoneFiles</PackageId>
+    <Description>Reader for DNS zone files in the master file format of RFC 1035 as BIND reads it: $ORIGIN, $TTL, $GENERATE, $INCLUDE, relative names, and BIND time units. Loads zone files and directories of zone files from disk, and detects changes.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.DNS.Core\Tedd.DNS.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tedd.DNS.ZoneFiles.Tests" />
+  </ItemGroup>
+</Project>

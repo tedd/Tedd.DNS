@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Text;
 
-namespace Tedd.DNS;
+namespace Tedd.DNS.ZoneFiles;
 
 /// <summary>A part of a zone file that the parser did not accept.</summary>
 /// <param name="Line">The number of the line where the entry starts. The first line is 1.</param>
@@ -265,41 +265,11 @@ public sealed class DnsZoneFile
         return null;
     }
 
-    /// <summary>
-    /// Parses a time in seconds, with the optional units of BIND: w (weeks), d (days), h (hours), m (minutes), s (seconds).
-    /// "3600", "1h", "1H30M", and "1w2d" are valid. Case is ignored.
-    /// </summary>
-    public static bool TryParseTtl(ReadOnlySpan<char> text, out uint seconds)
-    {
-        seconds = 0;
-        if (text.IsEmpty) return false;
-        ulong total = 0, number = 0;
-        bool hasDigit = false;
-        foreach (char c in text)
-        {
-            if (char.IsAsciiDigit(c))
-            {
-                number = number * 10 + (uint)(c - '0');
-                if (number > uint.MaxValue) return false;
-                hasDigit = true;
-                continue;
-            }
-            if (!hasDigit) return false;
-            ulong unit = (c | 0x20) switch { 'w' => 604_800, 'd' => 86_400, 'h' => 3600, 'm' => 60, 's' => 1, _ => 0 };
-            if (unit == 0) return false;
-            total += number * unit;
-            if (total > uint.MaxValue) return false;
-            number = 0;
-            hasDigit = false;
-        }
-        // A number without a unit at the end is a number of seconds.
-        total += number;
-        if (total > uint.MaxValue) return false;
-        seconds = (uint)total;
-        return true;
-    }
-
     // ----- Entries -----
+
+    /// <summary>Stops the entry: <see cref="Read"/> catches the exception and reports the message with the line.</summary>
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    private static void Fail(string message) => throw new DnsFormatException(message);
 
     private bool AddError(int line, string message)
     {
@@ -401,22 +371,22 @@ public sealed class DnsZoneFile
         switch (name)
         {
             case "$ORIGIN":
-                if (tokens.Count != 2) DnsFormatException.Throw("$ORIGIN needs one domain name.");
+                if (tokens.Count != 2) Fail("$ORIGIN needs one domain name.");
                 _origin = DnsName.Parse(tokens[1].Text, _origin);
                 break;
             case "$TTL":
-                if (tokens.Count != 2 || !TryParseTtl(tokens[1].Text, out uint ttl)) DnsFormatException.Throw("$TTL needs one time, for example 3600 or 1h.");
+                if (tokens.Count != 2 || !DnsMnemonics.TryParseTtl(tokens[1].Text, out uint ttl)) Fail("$TTL needs one time, for example 3600 or 1h.");
                 else _ttlDirective = ttl;
                 break;
             case "$GENERATE":
                 Generate(tokens);
                 break;
             case "$INCLUDE":
-                if (_currentFile is null) DnsFormatException.Throw("$INCLUDE is not supported in a text: put the records of the other file into this text.");
+                if (_currentFile is null) Fail("$INCLUDE is not supported in a text: put the records of the other file into this text.");
                 else Include(tokens);
                 break;
             default:
-                DnsFormatException.Throw($"'{tokens[0].Text}' is not a known directive.");
+                Fail($"'{tokens[0].Text}' is not a known directive.");
                 break;
         }
     }
@@ -428,8 +398,8 @@ public sealed class DnsZoneFile
     /// </summary>
     private void Include(List<PresentationToken> tokens)
     {
-        if (tokens.Count is not (2 or 3)) DnsFormatException.Throw("$INCLUDE needs a file name, and optionally the origin for the file.");
-        if (_includeDepth >= MaxIncludeDepth) DnsFormatException.Throw($"$INCLUDE is nested more than {MaxIncludeDepth} levels. A file can include itself.");
+        if (tokens.Count is not (2 or 3)) Fail("$INCLUDE needs a file name, and optionally the origin for the file.");
+        if (_includeDepth >= MaxIncludeDepth) Fail($"$INCLUDE is nested more than {MaxIncludeDepth} levels. A file can include itself.");
         DnsName origin = tokens.Count == 3 ? DnsName.Parse(tokens[2].Text, _origin) : _origin;
         string path;
         try
@@ -442,7 +412,7 @@ public sealed class DnsZoneFile
         }
         string? text = ReadFile(path, out FileStamp stamp, out string? error);
         _stamps.Add(stamp);
-        if (text is null) DnsFormatException.Throw("$INCLUDE: " + error);
+        if (text is null) Fail("$INCLUDE: " + error);
 
         (DnsName savedOrigin, DnsName? savedOwner, string savedFile, int savedLine) = (_origin, _owner, _currentFile!, _includeLine);
         if (_includeDepth == 0) _includeLine = _entryLine;
@@ -463,7 +433,7 @@ public sealed class DnsZoneFile
     /// <param name="owner">The owner name, or null: the record has the owner name of the record before it.</param>
     private void ReadRecord(List<PresentationToken> tokens, int index, DnsName? owner)
     {
-        if (owner is null && _owner is null) DnsFormatException.Throw("The first record has no owner name: the line starts with white space.");
+        if (owner is null && _owner is null) Fail("The first record has no owner name: the line starts with white space.");
         DnsName name = owner ?? _owner!.Value;
         _owner = name;
 
@@ -473,12 +443,12 @@ public sealed class DnsZoneFile
         for (; index < tokens.Count && type == DnsRecordType.None; index++)
         {
             string token = tokens[index].Text;
-            if (ttl is null && TryParseTtl(token, out uint parsedTtl)) ttl = parsedTtl;
+            if (ttl is null && DnsMnemonics.TryParseTtl(token, out uint parsedTtl)) ttl = parsedTtl;
             else if (DnsMnemonics.TryParseRecordType(token, out DnsRecordType parsedType)) type = parsedType;
             else if (cls is null && DnsMnemonics.TryParseClass(token, out DnsClass parsedClass)) cls = parsedClass;
-            else DnsFormatException.Throw($"'{token}' is not a TTL, a class, or a record type.");
+            else Fail($"'{token}' is not a TTL, a class, or a record type.");
         }
-        if (type == DnsRecordType.None) DnsFormatException.Throw("The record type is missing.");
+        if (type == DnsRecordType.None) Fail("The record type is missing.");
 
         DnsRecordData data = DnsRecordData.Parse(type, tokens, index, _origin);
         if (ttl is { } explicitTtl) _lastTtl = explicitTtl;
@@ -496,7 +466,7 @@ public sealed class DnsZoneFile
     /// </summary>
     private void Generate(List<PresentationToken> tokens)
     {
-        if (tokens.Count < 5) DnsFormatException.Throw("$GENERATE needs a range, a name, a record type, and the record data.");
+        if (tokens.Count < 5) Fail("$GENERATE needs a range, a name, a record type, and the record data.");
         string range = tokens[1].Text;
         int dash = range.IndexOf('-'), slash = range.IndexOf('/');
         uint step = 1;
@@ -506,10 +476,10 @@ public sealed class DnsZoneFile
             || slash >= 0 && (!uint.TryParse(range.AsSpan(slash + 1), NumberStyles.None, CultureInfo.InvariantCulture, out step) || step == 0)
             || stop < start)
         {
-            DnsFormatException.Throw($"'{range}' is not a range. Use start-stop or start-stop/step, for example 1-254.");
+            Fail($"'{range}' is not a range. Use start-stop or start-stop/step, for example 1-254.");
             return;
         }
-        if ((ulong)(stop - start) / step >= MaxGenerate) DnsFormatException.Throw($"The range '{range}' makes more than {MaxGenerate} records.");
+        if ((ulong)(stop - start) / step >= MaxGenerate) Fail($"The range '{range}' makes more than {MaxGenerate} records.");
 
         var line = new List<PresentationToken>(tokens.Count - 2);
         var text = new StringBuilder();
@@ -548,7 +518,7 @@ public sealed class DnsZoneFile
             else if (i + 1 < template.Length && template[i + 1] == '{')
             {
                 int end = template.IndexOf('}', i);
-                if (end < 0) DnsFormatException.Throw("A '${' of $GENERATE has no '}'.");
+                if (end < 0) Fail("A '${' of $GENERATE has no '}'.");
                 string[] parts = template[(i + 2)..end].Split(',');
                 long offset = 0;
                 int width = 0;
@@ -556,9 +526,9 @@ public sealed class DnsZoneFile
                 if (parts.Length > 3 || !long.TryParse(parts[0], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out offset)
                     || parts.Length > 1 && (!int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out width) || width > 64)
                     || numberBase is not ("d" or "o" or "x" or "X"))
-                    DnsFormatException.Throw($"'{template[i..(end + 1)]}' is not valid. Use ${{offset,width,base}} with the base d, o, x, or X.");
+                    Fail($"'{template[i..(end + 1)]}' is not valid. Use ${{offset,width,base}} with the base d, o, x, or X.");
                 long number = value + offset;
-                if (number < 0) DnsFormatException.Throw($"'{template[i..(end + 1)]}' gives a number below 0.");
+                if (number < 0) Fail($"'{template[i..(end + 1)]}' gives a number below 0.");
                 string digits = numberBase switch
                 {
                     "o" => Convert.ToString(number, 8),

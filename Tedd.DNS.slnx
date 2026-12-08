@@ -16,6 +16,7 @@
     <Project Path="src/Tedd.DNS.Server.Doh/Tedd.DNS.Server.Doh.csproj" />
     <Project Path="src/Tedd.DNS.SimpleDnsServer/Tedd.DNS.SimpleDnsServer.csproj" />
     <Project Path="src/Tedd.DNS.Web/Tedd.DNS.Web.csproj" />
+    <Project Path="src/Tedd.DNS.ZoneFiles/Tedd.DNS.ZoneFiles.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Tedd.DNS.Core.Tests/Tedd.DNS.Core.Tests.csproj" />
@@ -23,5 +24,6 @@
     <Project Path="tests/Tedd.DNS.Modules.Tests/Tedd.DNS.Modules.Tests.csproj" />
     <Project Path="tests/Tedd.DNS.Network.Tests/Tedd.DNS.Network.Tests.csproj" />
     <Project Path="tests/Tedd.DNS.Web.Tests/Tedd.DNS.Web.Tests.csproj" />
+    <Project Path="tests/Tedd.DNS.ZoneFiles.Tests/Tedd.DNS.ZoneFiles.Tests.csproj" />
   </Folder>
 </Solution>

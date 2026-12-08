@@ -144,7 +144,13 @@ public abstract class DnsRecordData : IEquatable<DnsRecordData>
     /// <exception cref="DnsFormatException">The text is not valid for the type.</exception>
     public static DnsRecordData Parse(DnsRecordType type, string text, DnsName origin) => Parse(type, PresentationToken.Tokenize(text), 0, origin);
 
-    internal static DnsRecordData Parse(DnsRecordType type, List<PresentationToken> tokens, int start, DnsName? origin = null)
+    /// <summary>
+    /// Parses RDATA from the tokens of <see cref="PresentationToken.Tokenize"/>, from the token at <paramref name="start"/>
+    /// to the end of the list. With <paramref name="origin"/>, the rules of a zone file apply, as for
+    /// <see cref="Parse(DnsRecordType, string, DnsName)"/>.
+    /// </summary>
+    /// <exception cref="DnsFormatException">The tokens are not valid for the type.</exception>
+    public static DnsRecordData Parse(DnsRecordType type, List<PresentationToken> tokens, int start, DnsName? origin = null)
     {
         var cursor = new TokenCursor(tokens, start, origin);
         try
@@ -280,7 +286,9 @@ public sealed class UnknownRecordData : DnsRecordData
 /// <summary>One token of presentation-format text.</summary>
 public readonly struct PresentationToken
 {
-    internal PresentationToken(string text, bool quoted)
+    /// <summary>A token with backslash escapes intact and without enclosing quotation marks.</summary>
+    /// <param name="quoted">True if the text was in quotation marks.</param>
+    public PresentationToken(string text, bool quoted)
     {
         Text = text;
         Quoted = quoted;
@@ -553,7 +561,7 @@ internal struct TokenCursor
     {
         if (_origin is null) return NextUInt32();
         string t = Next().Text;
-        if (!DnsZoneFile.TryParseTtl(t, out uint v)) DnsFormatException.Throw($"'{t}' is not a time in seconds.");
+        if (!DnsMnemonics.TryParseTtl(t, out uint v)) DnsFormatException.Throw($"'{t}' is not a time in seconds.");
         return v;
     }
 

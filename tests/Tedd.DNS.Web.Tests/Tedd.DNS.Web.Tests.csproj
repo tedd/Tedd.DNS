@@ -19,6 +19,7 @@
     <Using Include="Tedd.DNS.Server" />
     <Using Include="Tedd.DNS.Web.Data" />
     <Using Include="Tedd.DNS.Web.Services" />
+    <Using Include="Tedd.DNS.ZoneFiles" />
   </ItemGroup>
 
 </Project>

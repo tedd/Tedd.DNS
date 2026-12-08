@@ -1,4 +1,4 @@
-namespace Tedd.DNS.Core.Tests;
+namespace Tedd.DNS.ZoneFiles.Tests;
 
 /// <summary>
 /// Zone files on disk: the rules of a complete zone, the zone name of a file, <c>$INCLUDE</c>, and the list of paths

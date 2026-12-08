@@ -106,7 +106,7 @@ public static class UiConfigKeys
     public const string ListUpdateHours = "lists.updateHours";
     /// <summary>
     /// Zone files on the disk of the server: one full path of a file or of a directory for each line, or "zone=path".
-    /// <see cref="Tedd.DNS.DnsZoneFileSet"/> gives the format. The built-in script "zones" reads the files.
+    /// <see cref="Tedd.DNS.ZoneFiles.DnsZoneFileSet"/> gives the format. The built-in script "zones" reads the files.
     /// </summary>
     public const string ZonePaths = "zones.paths";
     /// <summary>The time in seconds between two looks of the built-in script "zones" at the zone files on disk (1 to 3600). Default 5.</summary>

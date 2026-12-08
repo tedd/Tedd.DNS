@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Tedd.DNS.Modular;
+using Tedd.DNS.ZoneFiles;
 
 namespace Tedd.DNS.Web.Services;
 

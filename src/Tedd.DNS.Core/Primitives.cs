@@ -99,9 +99,43 @@ public sealed class DnsFormatException : FormatException
     internal static void Throw(string message) => throw new DnsFormatException(message);
 }
 
-/// <summary>Mnemonic conversion for record types and classes.</summary>
+/// <summary>Mnemonic conversion for record types and classes, and times with the units of BIND.</summary>
 public static class DnsMnemonics
 {
+    /// <summary>
+    /// Parses a time in seconds, with the optional units of BIND: w (weeks), d (days), h (hours), m (minutes), s (seconds).
+    /// "3600", "1h", "1H30M", and "1w2d" are valid. Case is ignored.
+    /// </summary>
+    public static bool TryParseTtl(ReadOnlySpan<char> text, out uint seconds)
+    {
+        seconds = 0;
+        if (text.IsEmpty) return false;
+        ulong total = 0, number = 0;
+        bool hasDigit = false;
+        foreach (char c in text)
+        {
+            if (char.IsAsciiDigit(c))
+            {
+                number = number * 10 + (uint)(c - '0');
+                if (number > uint.MaxValue) return false;
+                hasDigit = true;
+                continue;
+            }
+            if (!hasDigit) return false;
+            ulong unit = (c | 0x20) switch { 'w' => 604_800, 'd' => 86_400, 'h' => 3600, 'm' => 60, 's' => 1, _ => 0 };
+            if (unit == 0) return false;
+            total += number * unit;
+            if (total > uint.MaxValue) return false;
+            number = 0;
+            hasDigit = false;
+        }
+        // A number without a unit at the end is a number of seconds.
+        total += number;
+        if (total > uint.MaxValue) return false;
+        seconds = (uint)total;
+        return true;
+    }
+
     /// <summary>Returns the mnemonic (for example "AAAA"), or the RFC 3597 form "TYPE123" for an unassigned value.</summary>
     public static string ToMnemonic(this DnsRecordType type)
     {

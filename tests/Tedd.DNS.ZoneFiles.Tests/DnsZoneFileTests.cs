@@ -1,4 +1,4 @@
-namespace Tedd.DNS.Core.Tests;
+namespace Tedd.DNS.ZoneFiles.Tests;
 
 /// <summary>The zone file parser: the master file format of RFC 1035 section 5 with the additions of BIND.</summary>
 [TestClass]
@@ -132,7 +132,7 @@ public sealed class DnsZoneFileTests
     [DataRow("4294967295", 4294967295u)]
     public void TimesWithUnitsAreParsed(string text, uint expected)
     {
-        Assert.IsTrue(DnsZoneFile.TryParseTtl(text, out uint seconds), text);
+        Assert.IsTrue(DnsMnemonics.TryParseTtl(text, out uint seconds), text);
         Assert.AreEqual(expected, seconds, text);
     }
 
@@ -146,7 +146,7 @@ public sealed class DnsZoneFileTests
     [DataRow("4294967296")]
     [DataRow("7102w")]
     [DataRow("IN")]
-    public void TextThatIsNotATimeIsRefused(string text) => Assert.IsFalse(DnsZoneFile.TryParseTtl(text, out _), text);
+    public void TextThatIsNotATimeIsRefused(string text) => Assert.IsFalse(DnsMnemonics.TryParseTtl(text, out _), text);
 
     [TestMethod]
     public void TheClassAndTheTtlCanHaveEachOrder()

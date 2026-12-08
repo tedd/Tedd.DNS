@@ -12,6 +12,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Tedd.DNS.ModularServer.Abstractions\Tedd.DNS.ModularServer.Abstractions.csproj" />
     <ProjectReference Include="..\Tedd.DNS.Core\Tedd.DNS.Core.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.ZoneFiles\Tedd.DNS.ZoneFiles.csproj" />
     <ProjectReference Include="..\Tedd.DNS.Client\Tedd.DNS.Client.csproj" />
     <ProjectReference Include="..\Tedd.DNS.Client.Doh\Tedd.DNS.Client.Doh.csproj" />
     <ProjectReference Include="..\Tedd.DNS.Server\Tedd.DNS.Server.csproj" />

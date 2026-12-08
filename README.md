@@ -37,7 +37,8 @@ allocates nothing in the steady state when you supply the memory. A simple objec
 | `Tedd.DNS.Client.Doh` | DNS over HTTPS (RFC 8484) transport for the client. |
 | `Tedd.DNS.Server` | Server for UDP, TCP, and DNS over TLS. Binds to one or many addresses or interfaces. |
 | `Tedd.DNS.Server.Doh` | DNS over HTTPS endpoint for ASP.NET Core, and a standalone host. |
-| `Tedd.DNS.Core` | The wire format: reader and writer, all record types, EDNS(0), DNSSEC primitives, and a parser for zone files in BIND format. The others bring it in. |
+| `Tedd.DNS.ZoneFiles` | Reader for zone files in BIND format: `$ORIGIN`, `$TTL`, `$GENERATE`, `$INCLUDE`, and lists of files and directories on disk with change detection. |
+| `Tedd.DNS.Core` | The wire format: reader and writer, all record types, EDNS(0), and DNSSEC primitives. The others bring it in. |
 
 - IPv4 and IPv6, Windows and Linux.
 - All record types of the IANA registry, with typed data for the common ones and a generic form for the others.
