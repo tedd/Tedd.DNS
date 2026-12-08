@@ -76,6 +76,14 @@
                                     {
                                         <div class="cell-note">@list.Comment</div>
                                     }
+                                    @if (list.Enabled && !claims.ContainsKey(list.Id) && (list.GaveUp || list.Status.Length > 0))
+                                    {
+                                        @if (list.Status.Length > 0)
+                                        {
+                                            <div class="cell-error">@list.Status</div>
+                                        }
+                                        <div class="cell-note">@(list.GaveUp ? GaveUpNote(list) : FailureNote(list))</div>
+                                    }
                                 </td>
                                 <td>
                                     <span class="badge @(list.Kind == ListKind.Block ? "badge-blocked" : "badge-ok")">@(list.Kind == ListKind.Block ? "Block" : "Allow")</span>
@@ -109,14 +117,10 @@
                                     else if (list.GaveUp)
                                     {
                                         <span class="badge badge-blocked">Gave up</span>
-                                        <div class="cell-error">@list.Status</div>
-                                        <div class="cell-note">@list.FailureCount.ToString("N0") downloads failed in @list.GiveUpDays.ToString("N0") @(list.GiveUpDays == 1 ? "day" : "days"). The server tries again only when you select Update.@(list.LastUpdated is null ? "" : " The entries of the last good download stay in use.")</div>
                                     }
                                     else if (list.Status.Length > 0)
                                     {
                                         <span class="badge badge-blocked">Error</span>
-                                        <div class="cell-error">@list.Status</div>
-                                        <div class="cell-note">@FailureNote(list)</div>
                                     }
                                     else if (list.LastUpdated is null)
                                     {
@@ -403,12 +407,16 @@
 
     private string FailureNote(SubscribedList list)
     {
-        string text = list.FailureCount == 1 ? "1 download failed." : $"{list.FailureCount:N0} downloads failed.";
+        string text = list.FailureCount switch { 0 => "", 1 => "1 download failed.", _ => $"{list.FailureCount:N0} downloads failed." };
         if (ListSchedule.NextUpdate(list) is { } next) text += next <= DateTimeOffset.UtcNow ? " The next attempt starts in a moment." : $" Next attempt {BrowserClock.Relative(next)} ({Clock.Format(next, "yyyy-MM-dd HH:mm")}).";
         if (list.GiveUpDays > 0 && list.FailingSince is { } since) text += $" The server gives up on {Clock.Format(since.AddDays(list.GiveUpDays), "yyyy-MM-dd")}.";
         if (list.LastUpdated is not null) text += " The entries of the last good download stay in use.";
-        return text;
+        return text.TrimStart();
     }
+
+    private static string GaveUpNote(SubscribedList list) =>
+        $"{list.FailureCount:N0} downloads failed in {list.GiveUpDays:N0} {(list.GiveUpDays == 1 ? "day" : "days")}. The server tries again only when you select Update."
+        + (list.LastUpdated is null ? "" : " The entries of the last good download stay in use.");
 
     // ----- Update -----
 
