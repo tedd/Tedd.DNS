@@ -909,6 +909,7 @@ public sealed class DnssecTests
     [DataRow("000004010001", DisplayName = "long form, exponent longer than the key")]
     [DataRow("FF010001AABBCCDD", DisplayName = "exponent longer than the key")]
     [DataRow("0301000100000000", DisplayName = "modulus of zero")]
+    [DataRow("03000000AABBCCDD", DisplayName = "exponent of zero")]
     [DataRow("03010001AB", DisplayName = "modulus of one octet")]
     public void Verify_RsaKeyThatCannotBeDecoded_IsMalformed(string keyHex)
     {

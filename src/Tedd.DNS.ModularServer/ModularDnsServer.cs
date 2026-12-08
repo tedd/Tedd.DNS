@@ -308,6 +308,16 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         return (certificate, []);
     }
 
+    /// <summary>Tells whether an end point text ("192.0.2.1:8443", "[2001:db8::1]:8443") has a port, as opposed to an address only ("192.0.2.1", "2001:db8::1", "[2001:db8::1]").</summary>
+    private static bool HasPort(string endPoint)
+    {
+        int bracket = endPoint.LastIndexOf(']');
+        if (bracket >= 0) return bracket + 1 < endPoint.Length && endPoint[bracket + 1] == ':';
+        int colon = endPoint.IndexOf(':');
+        // One colon: an IPv4 address with a port. More than one: an IPv6 address without brackets, which cannot have a port.
+        return colon >= 0 && colon == endPoint.LastIndexOf(':');
+    }
+
     private async Task StartListenersAsync(CancellationToken cancellationToken)
     {
         string listen = _options.ListenOverride ?? _config.Get(DnsConfigKeys.Listen, DnsConfigKeys.DefaultListen);
@@ -345,8 +355,9 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
                     }
                     else
                     {
+                        // An address without a port gets port 443. The explicit port 0 lets the operating system select the port.
                         IPEndPoint endPoint = IPEndPoint.Parse(spec);
-                        options.Endpoints.Add(endPoint.Port == 0 ? new IPEndPoint(endPoint.Address, 443) : endPoint);
+                        options.Endpoints.Add(HasPort(spec) ? endPoint : new IPEndPoint(endPoint.Address, 443));
                     }
                 }
                 var doh = new DohServer(this, options);

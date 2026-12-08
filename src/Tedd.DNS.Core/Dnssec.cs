@@ -240,10 +240,15 @@ public static class Dnssec
             offset = 3;
         }
         if (exponentLength == 0 || offset + exponentLength >= key.Length) throw new CryptographicException("The RSA key is malformed.");
+        ReadOnlySpan<byte> exponent = key.AsSpan(offset, exponentLength);
+        ReadOnlySpan<byte> modulus = key.AsSpan(offset + exponentLength).TrimStart((byte)0);
+        // An exponent or a modulus of zero is not a key. The check is here because the platforms do not agree on the
+        // exception for such a key: the OpenSSL implementation of .NET fails with an IndexOutOfRangeException.
+        if (modulus.IsEmpty || exponent.TrimStart((byte)0).IsEmpty) throw new CryptographicException("The RSA key is malformed.");
         return new RSAParameters
         {
-            Exponent = key.AsSpan(offset, exponentLength).ToArray(),
-            Modulus = key.AsSpan(offset + exponentLength).TrimStart((byte)0).ToArray(),
+            Exponent = exponent.ToArray(),
+            Modulus = modulus.ToArray(),
         };
     }
 

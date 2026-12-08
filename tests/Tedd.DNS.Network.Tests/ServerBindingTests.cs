@@ -214,6 +214,37 @@ public sealed class ServerBindingTests
     }
 
     [TestMethod]
+    public async Task Restart_OnTheSamePort_WhileAnOldConnectionIsInTimeWait_Binds()
+    {
+        var endpoint = new DnsListenEndpoint(IPAddress.Loopback, 0, DnsListenProtocols.Tcp);
+        using var client = new TcpClient();
+        int port;
+        await using (TestServer first = TestServer.Start(null, null, endpoint))
+        {
+            port = first.Port;
+            await client.ConnectAsync(first.EndPoint);
+            byte[] response = await TestNet.TcpExchangeAsync(client.GetStream(), TestNet.BuildQuery("host.test", DnsRecordType.A, 7));
+            TestNet.AssertHostAnswer(DnsMessage.Parse(response));
+        }
+        // The server closed the connection first, so its side of the connection is in TIME_WAIT on the listen port.
+        using (var timeout = new CancellationTokenSource(5000))
+        {
+            try
+            {
+                Assert.AreEqual(0, await client.GetStream().ReadAsync(new byte[1], timeout.Token), "The server closed the connection.");
+            }
+            catch (IOException)
+            {
+                // The server reset the connection. Then there is no TIME_WAIT, and the restart must bind all the same.
+            }
+        }
+        client.Close();
+
+        await using TestServer second = TestServer.Start(null, null, new DnsListenEndpoint(IPAddress.Loopback, port, DnsListenProtocols.Tcp));
+        TestNet.AssertHostAnswer(await QueryTcpAsync(second.EndPoint));
+    }
+
+    [TestMethod]
     public async Task FailedStart_ReleasesTheSocketsThatWereBound()
     {
         await using TestServer first = TestServer.Start();

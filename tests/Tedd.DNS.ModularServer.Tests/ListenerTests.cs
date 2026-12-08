@@ -68,6 +68,7 @@ public sealed class ListenerTests
 
         // DNS over HTTPS.
         string url = server.DohUrls.Single().TrimEnd('/') + "/dns-query";
+        Assert.AreNotEqual(443, new Uri(url).Port, "The explicit port 0 is a port that the operating system selects, not the default port.");
         var handler = new SocketsHttpHandler { SslOptions = { RemoteCertificateValidationCallback = (_, _, _, _) => true } };
         await using (var doh = new DohDnsClient(new DohClientOptions { Endpoint = new Uri(url), Handler = handler }))
             Assert.AreEqual("10.5.5.5", AddressOf(await doh.QueryAsync("doh.example.org", DnsRecordType.A)));

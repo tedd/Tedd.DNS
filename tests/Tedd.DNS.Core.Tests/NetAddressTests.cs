@@ -746,7 +746,9 @@ public sealed class NetAddressTests
         Assert.IsFalse(NetEndPoint.TryFromSocketAddress(new SocketAddress(AddressFamily.Unix, 32), out NetEndPoint endPoint));
         Assert.AreEqual(default, endPoint);
         Assert.IsFalse(NetEndPoint.TryFromSocketAddress(new SocketAddress(AddressFamily.Unspecified, 32), out _));
-        Assert.IsFalse(NetEndPoint.TryFromSocketAddress(new SocketAddress(AddressFamily.AppleTalk, 16), out _));
+        // Unix has no socket address for this family: the constructor throws PlatformNotSupportedException there.
+        if (OperatingSystem.IsWindows())
+            Assert.IsFalse(NetEndPoint.TryFromSocketAddress(new SocketAddress(AddressFamily.AppleTalk, 16), out _));
 
         // The family is right, but the buffer does not hold the address.
         foreach (int size in new[] { 2, 4, 7 })

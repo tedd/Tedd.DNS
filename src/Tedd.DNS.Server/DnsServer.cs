@@ -306,8 +306,9 @@ public sealed class DnsServer : IAsyncDisposable
         try
         {
             if (endpoint.Address.AddressFamily == AddressFamily.InterNetworkV6) socket.DualMode = false;
-            // On Unix this permits a restart while old connections are in TIME_WAIT. On Windows the option would permit port hijacking.
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            // No ReuseAddress option. On Windows it would permit port hijacking. On Unix, .NET sets SO_REUSEPORT together
+            // with it, and then a second server can listen on the same port. A restart while old connections are in
+            // TIME_WAIT needs no option: on Unix the runtime sets SO_REUSEADDR for each TCP bind, and Windows permits it.
             socket.Bind(new IPEndPoint(endpoint.Address, port));
             socket.Listen(_options.TcpBacklog);
         }
