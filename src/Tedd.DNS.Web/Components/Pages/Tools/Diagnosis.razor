@@ -239,7 +239,7 @@
             <dl class="facts facts-tight">
                 <dt>Active lists</dt>
                 <dd>@activeLists.ToString("N0") with @listDomains.ToString("N0") domains</dd>
-                <dt>Lists with an error</dt>
+                <dt>Lists with a failed download</dt>
                 <dd>
                     @if (failedLists == 0)
                     {
@@ -257,7 +257,7 @@
                 <dt>Last full update</dt>
                 <dd>@(Gravity.IsRunning ? "runs at this time" : Gravity.LastRun is { } last ? $"{BrowserClock.Relative(last)} ({Clock.Format(last)})" : "not since the start of the web interface")</dd>
                 <dt>Automatic update</dt>
-                <dd>@(Settings.GetInt32(UiConfigKeys.ListUpdateHours, 168) is var hours and > 0 ? $"when a list is older than {hours:N0} hours" : "off")</dd>
+                <dd>each list has its own interval; see <a href="lists">Lists</a></dd>
             </dl>
         </div>
     </section>

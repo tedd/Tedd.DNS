@@ -99,7 +99,10 @@ public static class UiConfigKeys
     public const string RateLimitCount = "ratelimit.count";
     /// <summary>The length of the rate limit window in seconds. Default 60.</summary>
     public const string RateLimitSeconds = "ratelimit.seconds";
-    /// <summary>The interval of the automatic update of the subscribed lists in hours. 0 turns it off. Default 168 (one week).</summary>
+    /// <summary>
+    /// Not a setting any more: each subscribed list has its own interval. The old global interval in hours (0: off,
+    /// default 168) is read one time for the lists that an older version stored, so that they keep their schedule.
+    /// </summary>
     public const string ListUpdateHours = "lists.updateHours";
 
     public const string GoogleEnabled = "sso.google.enabled";

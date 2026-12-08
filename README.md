@@ -158,8 +158,9 @@ your lists, and shows what happens. Its logic is a set of C# scripts that you ca
 | ![Local DNS records](site/assets/screenshots/local-dns-dark.png) | ![Zone files](site/assets/screenshots/zones-dark.png) |
 | ![Blocking settings](site/assets/screenshots/settings-blocking-dark.png) | ![Dashboard, light theme](site/assets/screenshots/dashboard-light.png) |
 
-- **Blocking.** Block lists and allow lists from the internet or from files, exact and regular-expression rules, groups
-  of clients with their own rules, and a pause switch.
+- **Blocking.** Block lists and allow lists from the internet or from files, with domains, wildcard patterns, or regular
+  expressions as entries. Each list has its own download interval, and in a cluster one server downloads a list for all
+  servers. Exact and regular-expression rules, groups of clients with their own rules, and a pause switch.
 - **Local DNS.** Records for the devices of your network, with zone-file import and export.
 - **Zones.** Zone files in BIND format, which you upload or write in the browser. The server answers the names of a
   zone as its authority: records, wildcards, delegations, and the SOA record for a name that does not exist.

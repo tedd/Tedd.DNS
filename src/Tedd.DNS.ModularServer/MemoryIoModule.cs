@@ -147,6 +147,23 @@ public sealed class MemoryIoModule : IDnsIoModule
         }
     }
 
+    public ValueTask<bool> CompareAndSetValueAsync(string store, string key, string? expected, string? value, CancellationToken cancellationToken = default)
+    {
+        DnsStoreNames.Validate(store);
+        DnsStoreNames.ValidateKey(key);
+        lock (_lock)
+        {
+            string? current = _stores.TryGetValue(store, out Dictionary<string, KeyValueEntry>? map) && map.TryGetValue(key, out KeyValueEntry entry) ? entry.Value : null;
+            if (!string.Equals(current, expected, StringComparison.Ordinal)) return new(false);
+            // A change to the value that the key has is not a change.
+            if (string.Equals(current, value, StringComparison.Ordinal)) return new(true);
+            if (value is null) map!.Remove(key);
+            else SetLocked(StoreLocked(store), key, value);
+            Touch(DnsSyncTokens.ForKeyValue(store));
+            return new(true);
+        }
+    }
+
     public ValueTask DeleteKeyValueStoreAsync(string store, CancellationToken cancellationToken = default)
     {
         DnsStoreNames.Validate(store);
@@ -198,6 +215,29 @@ public sealed class MemoryIoModule : IDnsIoModule
             int removed = _lists.TryGetValue(store, out List<ListEntry>? list) ? list.RemoveAll(e => remove.Contains(e.Value)) : 0;
             if (removed > 0) Touch(DnsSyncTokens.ForList(store));
             return new(removed);
+        }
+    }
+
+    public ValueTask<ListChange> ChangeListValuesAsync(string store, IEnumerable<string> remove, IEnumerable<string> add, CancellationToken cancellationToken = default)
+    {
+        DnsStoreNames.Validate(store);
+        ArgumentNullException.ThrowIfNull(remove);
+        ArgumentNullException.ThrowIfNull(add);
+        var unwanted = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string value in remove) unwanted.Add(DnsStoreNames.ValidateListValue(value));
+        string[] added = [.. add];
+        foreach (string value in added) DnsStoreNames.ValidateListValue(value);
+        lock (_lock)
+        {
+            _lists.TryGetValue(store, out List<ListEntry>? list);
+            int removed = list is null || unwanted.Count == 0 ? 0 : list.RemoveAll(e => unwanted.Contains(e.Value));
+            if (added.Length > 0)
+            {
+                if (list is null) _lists[store] = list = [];
+                foreach (string value in added) list.Add(new ListEntry(++_nextId, value));
+            }
+            if (removed > 0 || added.Length > 0) Touch(DnsSyncTokens.ForList(store));
+            return new(new ListChange(removed, added.Length));
         }
     }
 

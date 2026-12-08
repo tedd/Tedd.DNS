@@ -308,6 +308,31 @@ public abstract class SqlIoModule : IDnsIoModule
         }, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Compares and changes the key in one transaction. The increment of the token of the store locks the token row first,
+    /// so two servers cannot both read the old value.
+    /// </summary>
+    public async ValueTask<bool> CompareAndSetValueAsync(string store, string key, string? expected, string? value, CancellationToken cancellationToken = default)
+    {
+        DnsStoreNames.Validate(store);
+        ValidateKey(key);
+        if (value is not null) ValidateText(value);
+        return await WriteAsync(DnsSyncTokens.ForKeyValue(store), async session =>
+        {
+            Parameter[] where = [new("store", SqlColumnType.Name, store), new("k", SqlColumnType.Name, key)];
+            List<string> rows = await session.QueryAsync(session.Sql.KvGet, where, r => r.GetString(0)).ConfigureAwait(false);
+            string? current = rows.Count > 0 ? rows[0] : null;
+            if (!string.Equals(current, expected, StringComparison.Ordinal)) return (false, false);
+            // A change to the value that the key has is not a change: the token keeps its version.
+            if (string.Equals(current, value, StringComparison.Ordinal)) return (false, true);
+            if (value is null) await session.ExecuteAsync(session.Sql.KvDelete, where).ConfigureAwait(false);
+            else
+                await session.ExecuteAsync(GetRowStatement(session.State, KvTable, upsert: true, 1),
+                    [new("store", SqlColumnType.Name, store), new("k0", SqlColumnType.Name, key), new("v0", SqlColumnType.Text, value)]).ConfigureAwait(false);
+            return (true, true);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>Removes all keys of the store. The synchronization token of the store remains and changes.</summary>
     public async ValueTask DeleteKeyValueStoreAsync(string store, CancellationToken cancellationToken = default)
     {
@@ -364,32 +389,56 @@ public abstract class SqlIoModule : IDnsIoModule
         List<string> list = [.. wanted];
         return await WriteAsync(DnsSyncTokens.ForList(store), async session =>
         {
-            // The database selects the candidates and this code compares them ordinal, because the equality of a database
-            // can be wider than ordinal equality (SQL Server and MySQL ignore spaces at the end).
-            List<long> ids = [];
-            int maxValues = Math.Min(500, session.State.Dialect.MaxParameters - 1);
-            foreach ((int start, int count) in Chunks(maxValues, [list]))
-            {
-                Parameter[] parameters = new Parameter[count + 1];
-                parameters[0] = new("store", SqlColumnType.Name, store);
-                for (int i = 0; i < count; i++) parameters[i + 1] = new(SqlDialect.RowParameter("v", i), SqlColumnType.BinaryText, list[start + i]);
-                string sql = GetInStatement(session.State, "SELECT [id], [v] FROM [dns_list] WHERE [store] = @store AND [v] IN ", "v", count);
-                foreach ((long id, string value) in await session.QueryAsync(sql, parameters, r => (r.GetInt64(0), r.GetString(1))).ConfigureAwait(false))
-                    if (wanted.Contains(value)) ids.Add(id);
-            }
-
-            int removed = 0;
-            int maxIds = Math.Min(1000, session.State.Dialect.MaxParameters);
-            for (int start = 0; start < ids.Count; start += maxIds)
-            {
-                int count = Math.Min(maxIds, ids.Count - start);
-                Parameter[] parameters = new Parameter[count];
-                for (int i = 0; i < count; i++) parameters[i] = new(SqlDialect.RowParameter("id", i), SqlColumnType.Int64, ids[start + i]);
-                string sql = GetInStatement(session.State, "DELETE FROM [dns_list] WHERE [id] IN ", "id", count);
-                removed += await session.ExecuteAsync(sql, parameters, BulkCommandTimeoutSeconds).ConfigureAwait(false);
-            }
+            int removed = await RemoveListRowsAsync(session, store, wanted, list).ConfigureAwait(false);
             return (removed > 0, removed);
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Removes and appends values in one transaction, with one increment of the token of the list.</summary>
+    public async ValueTask<ListChange> ChangeListValuesAsync(string store, IEnumerable<string> remove, IEnumerable<string> add, CancellationToken cancellationToken = default)
+    {
+        DnsStoreNames.Validate(store);
+        HashSet<string> unwanted = new(ValidateListValues(remove), StringComparer.Ordinal);
+        List<string> added = ValidateListValues(add);
+        if (unwanted.Count == 0 && added.Count == 0) return default;
+        List<string> removeList = [.. unwanted];
+        return await WriteAsync(DnsSyncTokens.ForList(store), async session =>
+        {
+            int removed = removeList.Count == 0 ? 0 : await RemoveListRowsAsync(session, store, unwanted, removeList).ConfigureAwait(false);
+            await InsertRowsAsync(session, ListTable, store, ListRowColumns, ListRowTypes, [added], upsert: false).ConfigureAwait(false);
+            return (removed > 0 || added.Count > 0, new ListChange(removed, added.Count));
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes the rows of the list that are equal (ordinal) to one of the values. Runs in the transaction of the caller.</summary>
+    /// <param name="list">The values of <paramref name="wanted"/> as a list.</param>
+    private async ValueTask<int> RemoveListRowsAsync(Session session, string store, HashSet<string> wanted, List<string> list)
+    {
+        // The database selects the candidates and this code compares them ordinal, because the equality of a database
+        // can be wider than ordinal equality (SQL Server and MySQL ignore spaces at the end).
+        List<long> ids = [];
+        int maxValues = Math.Min(500, session.State.Dialect.MaxParameters - 1);
+        foreach ((int start, int count) in Chunks(maxValues, [list]))
+        {
+            Parameter[] parameters = new Parameter[count + 1];
+            parameters[0] = new("store", SqlColumnType.Name, store);
+            for (int i = 0; i < count; i++) parameters[i + 1] = new(SqlDialect.RowParameter("v", i), SqlColumnType.BinaryText, list[start + i]);
+            string sql = GetInStatement(session.State, "SELECT [id], [v] FROM [dns_list] WHERE [store] = @store AND [v] IN ", "v", count);
+            foreach ((long id, string value) in await session.QueryAsync(sql, parameters, r => (r.GetInt64(0), r.GetString(1))).ConfigureAwait(false))
+                if (wanted.Contains(value)) ids.Add(id);
+        }
+
+        int removed = 0;
+        int maxIds = Math.Min(1000, session.State.Dialect.MaxParameters);
+        for (int start = 0; start < ids.Count; start += maxIds)
+        {
+            int count = Math.Min(maxIds, ids.Count - start);
+            Parameter[] parameters = new Parameter[count];
+            for (int i = 0; i < count; i++) parameters[i] = new(SqlDialect.RowParameter("id", i), SqlColumnType.Int64, ids[start + i]);
+            string sql = GetInStatement(session.State, "DELETE FROM [dns_list] WHERE [id] IN ", "id", count);
+            removed += await session.ExecuteAsync(sql, parameters, BulkCommandTimeoutSeconds).ConfigureAwait(false);
+        }
+        return removed;
     }
 
     /// <summary>Replaces the full content of the list in one transaction. The values keep their order.</summary>

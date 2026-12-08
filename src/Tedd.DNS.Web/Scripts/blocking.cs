@@ -3,6 +3,8 @@
 // and subscribed lists. For a request the script finds the groups of the client, then:
 //   1. an allow rule (exact or regular expression) or an allow list permits the name: the next script answers;
 //   2. an exact deny rule, a deny regular expression, or a block list blocks the name.
+// A subscribed list holds plain domains (an entry matches the domain and its subdomains), wildcard patterns, or
+// regular expressions.
 // The web interface compiles its data into the stores "rt.clients", "rt.groups", "rt.g.<group>.*", and "gravity.<list>".
 public sealed class Blocking : DnsScript
 {
@@ -10,6 +12,7 @@ public sealed class Blocking : DnsScript
     {
         public IValueList Deny = null!, Allow = null!, DenyRegex = null!, AllowRegex = null!;
         public IValueList[] BlockLists = [], AllowLists = [];
+        public IValueList[] BlockWildcardLists = [], AllowWildcardLists = [], BlockRegexLists = [], AllowRegexLists = [];
     }
 
     private sealed class State
@@ -88,7 +91,8 @@ public sealed class Blocking : DnsScript
                     DenyRegex = await Host.GetListAsync($"rt.g.{id}.denyrx", cancellationToken),
                     AllowRegex = await Host.GetListAsync($"rt.g.{id}.allowrx", cancellationToken),
                 };
-                // The value has the form "block=<list ids>;allow=<list ids>".
+                // The value has the form "block=<list ids>;allow=<list ids>", with the optional parts "blockwc", "allowwc"
+                // (lists of wildcard patterns) and "blockrx", "allowrx" (lists of regular expressions).
                 foreach (string part in pair.Value.Split(';', StringSplitOptions.RemoveEmptyEntries))
                 {
                     int equals = part.IndexOf('=');
@@ -96,8 +100,15 @@ public sealed class Blocking : DnsScript
                     var lists = new List<IValueList>();
                     foreach (string listId in part[(equals + 1)..].Split(',', StringSplitOptions.RemoveEmptyEntries))
                         lists.Add(await Host.GetListAsync("gravity." + listId, cancellationToken));
-                    if (part.AsSpan(0, equals).SequenceEqual("block")) group.BlockLists = [.. lists];
-                    else if (part.AsSpan(0, equals).SequenceEqual("allow")) group.AllowLists = [.. lists];
+                    switch (part[..equals])
+                    {
+                        case "block": group.BlockLists = [.. lists]; break;
+                        case "allow": group.AllowLists = [.. lists]; break;
+                        case "blockwc": group.BlockWildcardLists = [.. lists]; break;
+                        case "allowwc": group.AllowWildcardLists = [.. lists]; break;
+                        case "blockrx": group.BlockRegexLists = [.. lists]; break;
+                        case "allowrx": group.AllowRegexLists = [.. lists]; break;
+                    }
                 }
                 groups[id] = group;
             }
@@ -151,14 +162,24 @@ public sealed class Blocking : DnsScript
             if (group.Allow.Contains(name) || group.AllowRegex.IsRegexMatch(name)) return default;
             foreach (IValueList list in group.AllowLists)
                 if (list.ContainsDomain(name)) return default;
+            foreach (IValueList list in group.AllowWildcardLists)
+                if (list.IsWildcardMatch(name)) return default;
+            foreach (IValueList list in group.AllowRegexLists)
+                if (list.IsRegexMatch(name)) return default;
         }
         foreach (Group group in groups)
             if (group.Deny.Contains(name)) return Block(request, response, DnsQueryStatus.BlockedExact);
         foreach (Group group in groups)
             if (group.DenyRegex.IsRegexMatch(name)) return Block(request, response, DnsQueryStatus.BlockedRegex);
         foreach (Group group in groups)
+        {
             foreach (IValueList list in group.BlockLists)
                 if (list.ContainsDomain(name)) return Block(request, response, DnsQueryStatus.BlockedList);
+            foreach (IValueList list in group.BlockWildcardLists)
+                if (list.IsWildcardMatch(name)) return Block(request, response, DnsQueryStatus.BlockedList);
+            foreach (IValueList list in group.BlockRegexLists)
+                if (list.IsRegexMatch(name)) return Block(request, response, DnsQueryStatus.BlockedList);
+        }
         return default;
     }
 

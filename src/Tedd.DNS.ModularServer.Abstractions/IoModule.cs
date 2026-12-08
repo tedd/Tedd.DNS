@@ -19,6 +19,9 @@ public readonly record struct KeyValueEntry(long Id, string Key, string Value);
 /// <param name="Id">The row identifier. A module without stable row identifiers (filesystem) gives the position; it is valid until the next change.</param>
 public readonly record struct ListEntry(long Id, string Value);
 
+/// <summary>The result of <see cref="IDnsIoModule.ChangeListValuesAsync"/>.</summary>
+public readonly record struct ListChange(int Removed, int Added);
+
 /// <summary>A synchronization token: a named version number that changes when the named data changes.</summary>
 public readonly record struct SyncToken(string Name, long Version);
 
@@ -98,6 +101,15 @@ public interface IDnsIoModule : IAsyncDisposable
     /// <returns>False if the key does not exist.</returns>
     ValueTask<bool> DeleteValueAsync(string store, string key, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Changes a key only if its value is the expected value (ordinal). The comparison and the change are one atomic
+    /// operation for all servers of a cluster, so that this is the base for a claim that only one server can get.
+    /// </summary>
+    /// <param name="expected">The value that the key must have. Null: the key must not exist.</param>
+    /// <param name="value">The new value. Null removes the key.</param>
+    /// <returns>False if the key did not have the expected value. Nothing changes then, and the token keeps its version.</returns>
+    ValueTask<bool> CompareAndSetValueAsync(string store, string key, string? expected, string? value, CancellationToken cancellationToken = default);
+
     /// <summary>Removes all keys of the store.</summary>
     ValueTask DeleteKeyValueStoreAsync(string store, CancellationToken cancellationToken = default);
 
@@ -115,6 +127,14 @@ public interface IDnsIoModule : IAsyncDisposable
     /// <summary>Removes all rows that are equal (ordinal) to one of the values.</summary>
     /// <returns>The number of removed rows.</returns>
     ValueTask<int> RemoveListValuesAsync(string store, IEnumerable<string> values, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Removes and appends values in one atomic operation with one change of the token: another server sees the list
+    /// before the change or after it, not between. First all rows that are equal (ordinal) to a value of
+    /// <paramref name="remove"/> are removed, then the values of <paramref name="add"/> are appended.
+    /// </summary>
+    /// <returns>The number of removed rows and of added rows. If both are 0, the token keeps its version.</returns>
+    ValueTask<ListChange> ChangeListValuesAsync(string store, IEnumerable<string> remove, IEnumerable<string> add, CancellationToken cancellationToken = default);
 
     /// <summary>Replaces the full content of the list in one operation.</summary>
     ValueTask ReplaceListAsync(string store, IEnumerable<string> values, CancellationToken cancellationToken = default);

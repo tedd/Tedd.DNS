@@ -90,8 +90,8 @@ internal sealed class CachedKeyValueStore(IDnsIoModule io, string name) : IKeyVa
 }
 
 /// <summary>
-/// A value list with a local copy. The copy is an immutable snapshot; the set view and the regular expression view are
-/// built at first use, so a list that is used only one way pays only for that way.
+/// A value list with a local copy. The copy is an immutable snapshot; the set view, the regular expression view, and the
+/// wildcard view are built at first use, so a list that is used only one way pays only for that way.
 /// </summary>
 internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
 {
@@ -100,10 +100,12 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
         public readonly string[] Values = values;
         private readonly Lazy<HashSet<string>.AlternateLookup<ReadOnlySpan<char>>> _set = new(() => BuildSet(values));
         private readonly Lazy<(Regex[] Expressions, string[] Invalid)> _regex = new(() => BuildRegex(values));
+        private readonly Lazy<DnsWildcardSet> _wildcards = new(() => new DnsWildcardSet(values));
 
         public HashSet<string>.AlternateLookup<ReadOnlySpan<char>> Set => _set.Value;
         public Regex[] Expressions => _regex.Value.Expressions;
         public IReadOnlyList<string> Invalid => _regex.IsValueCreated ? _regex.Value.Invalid : [];
+        public DnsWildcardSet Wildcards => _wildcards.Value;
     }
 
     private static readonly TimeSpan BacktrackingTimeout = TimeSpan.FromMilliseconds(100);
@@ -208,6 +210,8 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
         }
         return false;
     }
+
+    public bool IsWildcardMatch(ReadOnlySpan<char> input) => _snapshot.Wildcards.IsMatch(input);
 
     public ValueTask AddAsync(string value, CancellationToken cancellationToken = default) => AddRangeAsync([value], cancellationToken);
 

@@ -65,6 +65,27 @@ public sealed partial class FileSystemIoModule
         return removed;
     }
 
+    /// <summary>
+    /// Removes all lines that are equal (ordinal) to a value of <paramref name="remove"/>, appends the values of
+    /// <paramref name="add"/>, and replaces the list file in one step. A reader sees the old file or the new file.
+    /// </summary>
+    public async ValueTask<ListChange> ChangeListValuesAsync(string store, IEnumerable<string> remove, IEnumerable<string> add, CancellationToken cancellationToken = default)
+    {
+        DnsStoreNames.Validate(store);
+        HashSet<string> unwanted = new(ValidateListValues(remove), StringComparer.Ordinal);
+        List<string> added = ValidateListValues(add);
+        if (unwanted.Count == 0 && added.Count == 0) return default;
+        string path = StorePath(ListsDirectory, store, ListExtension);
+        using FileLock fileLock = await LockAsync("list", store, cancellationToken).ConfigureAwait(false);
+        long oldTicks = FileIo.GetTicks(path);
+        List<string> lines = ParseLines(await FileIo.ReadAsync(path, cancellationToken).ConfigureAwait(false));
+        int removed = unwanted.Count == 0 ? 0 : lines.RemoveAll(unwanted.Contains);
+        if (removed == 0 && added.Count == 0) return default;
+        lines.AddRange(added);
+        await FileIo.ReplaceAsync(path, SerializeLines(lines), oldTicks, durable: true, cancellationToken).ConfigureAwait(false);
+        return new ListChange(removed, added.Count);
+    }
+
     /// <summary>Replaces the list file in one step by a file with the given values in the given order.</summary>
     public async ValueTask ReplaceListAsync(string store, IEnumerable<string> values, CancellationToken cancellationToken = default)
     {

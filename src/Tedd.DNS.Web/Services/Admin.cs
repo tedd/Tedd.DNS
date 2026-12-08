@@ -364,14 +364,8 @@ public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost h
             foreach (T item in items) await store.SaveAsync(item, cancellationToken);
         }
 
-        foreach (SubscribedList list in file.Lists)
-        {
-            // The domains are not in the file.
-            list.EntryCount = 0;
-            list.InvalidCount = 0;
-            list.LastUpdated = null;
-            list.Status = "";
-        }
+        // The entries are not in the file, and the failures of the old installation are not those of this one.
+        foreach (SubscribedList list in file.Lists) list.ResetState();
         await ReplaceAsync(data.Groups, file.Groups);
         await ReplaceAsync(data.Clients, file.Clients);
         await ReplaceAsync(data.Domains, file.Domains);

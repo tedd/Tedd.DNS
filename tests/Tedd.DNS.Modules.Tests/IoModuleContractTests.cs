@@ -650,6 +650,61 @@ public abstract class IoModuleContractTests
         }
     }
 
+    [TestMethod]
+    public async Task KeyValue_CompareAndSet_ChangesOnlyTheExpectedValue()
+    {
+        IDnsIoModule module = await OpenAsync();
+        const string store = "claims";
+        string token = DnsSyncTokens.ForKeyValue(store);
+        await module.SetValueAsync(store, "other", "kept", Cancellation);
+
+        // A key that does not exist has the expected value null.
+        await AssertChangesNothingAsync(module, async () => Assert.IsFalse(await module.CompareAndSetValueAsync(store, "k", "x", "new", Cancellation)));
+        Assert.IsNull(await module.GetValueAsync(store, "k", Cancellation));
+        await AssertChangesOnlyAsync(module, token, async () => Assert.IsTrue(await module.CompareAndSetValueAsync(store, "k", null, "one", Cancellation)));
+        Assert.AreEqual("one", await module.GetValueAsync(store, "k", Cancellation));
+
+        await AssertChangesNothingAsync(module, async () => Assert.IsFalse(await module.CompareAndSetValueAsync(store, "k", null, "two", Cancellation)));
+        await AssertChangesNothingAsync(module, async () => Assert.IsFalse(await module.CompareAndSetValueAsync(store, "k", "ONE", "two", Cancellation)));
+        await AssertChangesNothingAsync(module, async () => Assert.IsFalse(await module.CompareAndSetValueAsync(store, "k", "one ", "two", Cancellation)));
+        Assert.AreEqual("one", await module.GetValueAsync(store, "k", Cancellation));
+
+        await AssertChangesOnlyAsync(module, token, async () => Assert.IsTrue(await module.CompareAndSetValueAsync(store, "k", "one", Awkward, Cancellation)));
+        Assert.AreEqual(Awkward, await module.GetValueAsync(store, "k", Cancellation));
+        // The value that the key has already is not a change.
+        await AssertChangesNothingAsync(module, async () => Assert.IsTrue(await module.CompareAndSetValueAsync(store, "k", Awkward, Awkward, Cancellation)));
+
+        await AssertChangesNothingAsync(module, async () => Assert.IsFalse(await module.CompareAndSetValueAsync(store, "k", "one", null, Cancellation)));
+        await AssertChangesOnlyAsync(module, token, async () => Assert.IsTrue(await module.CompareAndSetValueAsync(store, "k", Awkward, null, Cancellation)));
+        Assert.IsNull(await module.GetValueAsync(store, "k", Cancellation));
+        await AssertChangesNothingAsync(module, async () => Assert.IsTrue(await module.CompareAndSetValueAsync(store, "k", null, null, Cancellation)));
+        Assert.AreEqual("kept", await module.GetValueAsync(store, "other", Cancellation));
+        Assert.HasCount(1, await module.GetKeyValuesAsync(store, Cancellation));
+
+        await ThrowsArgumentAsync(() => module.CompareAndSetValueAsync("bad name", "k", null, "v", Cancellation));
+        await ThrowsArgumentAsync(() => module.CompareAndSetValueAsync(store, "", null, "v", Cancellation));
+    }
+
+    [TestMethod]
+    public async Task KeyValue_CompareAndSet_OfTwoInstances_GivesEachRoundToOneWriter()
+    {
+        IDnsIoModule first = await OpenAsync();
+        IDnsIoModule second = await OpenAsync();
+        const int rounds = 20, contenders = 8;
+        for (int round = 0; round < rounds; round++)
+        {
+            // All contenders read the same value, as servers do that see the same expired claim.
+            string? expected = await first.GetValueAsync("claims", "lease", Cancellation);
+            int current = round;
+            bool[] won = await Task.WhenAll(Enumerable.Range(0, contenders).Select(contender => Task.Run(async () =>
+                await (contender % 2 == 0 ? first : second).CompareAndSetValueAsync("claims", "lease", expected, $"round {current} owner {contender}", Cancellation), Cancellation)));
+            Assert.AreEqual(1, won.Count(w => w), $"Round {round}: exactly one writer must get the key.");
+            string value = $"round {round} owner {Array.IndexOf(won, true)}";
+            Assert.AreEqual(value, await first.GetValueAsync("claims", "lease", Cancellation));
+            Assert.AreEqual(value, await second.GetValueAsync("claims", "lease", Cancellation));
+        }
+    }
+
     // ----- Value lists -----
 
     [TestMethod]
@@ -748,6 +803,56 @@ public abstract class IoModuleContractTests
         Assert.IsNotNull(await TokenAsync(module, DnsSyncTokens.ForList("never")));
         await module.AddListValuesAsync("list", ["again"], Cancellation);
         Assert.AreEqual("again", (await module.GetListAsync("list", Cancellation)).Single().Value);
+    }
+
+    [TestMethod]
+    public async Task List_Change_RemovesAndAddsInOneOperation()
+    {
+        IDnsIoModule module = await OpenAsync();
+        IDnsIoModule observer = await OpenAsync();
+        string token = DnsSyncTokens.ForList("list");
+        await module.ReplaceListAsync("list", ["a", "b", "a", "c", Awkward], Cancellation);
+        await module.AddListValuesAsync("other", ["a"], Cancellation);
+
+        ListChange change = default;
+        // One change of the token for the removal and the addition, also for another server.
+        await AssertChangesOnlyAsync(module, token, async () => change = await module.ChangeListValuesAsync("list", ["a", "missing", Awkward, "a", "B"], ["d", "e", "d"], Cancellation), observer);
+        Assert.AreEqual(new ListChange(3, 3), change);
+        CollectionAssert.AreEqual(new[] { "b", "c", "d", "e", "d" }, (await observer.GetListAsync("list", Cancellation)).Select(e => e.Value).ToArray());
+
+        await AssertChangesNothingAsync(module, async () => Assert.AreEqual(default, await module.ChangeListValuesAsync("list", ["missing"], [], Cancellation)));
+        await AssertChangesNothingAsync(module, async () => Assert.AreEqual(default, await module.ChangeListValuesAsync("list", [], [], Cancellation)));
+
+        await AssertChangesOnlyAsync(module, token, async () => Assert.AreEqual(new ListChange(0, 1), await module.ChangeListValuesAsync("list", [], ["x"], Cancellation)));
+        await AssertChangesOnlyAsync(module, token, async () => Assert.AreEqual(new ListChange(2, 0), await module.ChangeListValuesAsync("list", ["d"], [], Cancellation)));
+        // A value in both sets is removed first and then added: it is in the list one time, at the end.
+        Assert.AreEqual(new ListChange(1, 1), await module.ChangeListValuesAsync("list", ["b"], ["b"], Cancellation));
+        CollectionAssert.AreEqual(new[] { "c", "e", "x", "b" }, (await module.GetListAsync("list", Cancellation)).Select(e => e.Value).ToArray());
+
+        Assert.AreEqual("a", (await module.GetListAsync("other", Cancellation)).Single().Value);
+        Assert.AreEqual(new ListChange(0, 2), await module.ChangeListValuesAsync("new", ["q"], ["n1", "n2"], Cancellation));
+        Assert.AreEqual(2L, await module.GetListCountAsync("new", Cancellation));
+
+        await ThrowsArgumentAsync(() => module.ChangeListValuesAsync("bad name", ["v"], ["v"], Cancellation));
+        await ThrowsArgumentAsync(() => module.ChangeListValuesAsync("list", ["line\nbreak"], [], Cancellation));
+        await ThrowsArgumentAsync(() => module.ChangeListValuesAsync("list", [], ["line\rbreak"], Cancellation));
+        await ThrowsArgumentAsync(() => module.ChangeListValuesAsync("list", null!, [], Cancellation));
+        await ThrowsArgumentAsync(() => module.ChangeListValuesAsync("list", [], null!, Cancellation));
+        CollectionAssert.AreEqual(new[] { "c", "e", "x", "b" }, (await module.GetListAsync("list", Cancellation)).Select(e => e.Value).ToArray());
+    }
+
+    [TestMethod]
+    public async Task List_Change_20000Values()
+    {
+        IDnsIoModule module = await OpenAsync();
+        await module.ReplaceListAsync("large", Enumerable.Range(0, 20_000).Select(i => $"old-{i}.example.com"), Cancellation);
+        ListChange change = await module.ChangeListValuesAsync("large",
+            Enumerable.Range(0, 20_000).Where(i => i % 2 == 0).Select(i => $"old-{i}.example.com"), Enumerable.Range(0, 12_000).Select(i => $"new-{i}.example.com"), Cancellation);
+        Assert.AreEqual(new ListChange(10_000, 12_000), change);
+        string[] values = [.. (await module.GetListAsync("large", Cancellation)).Select(e => e.Value)];
+        Assert.HasCount(22_000, values);
+        CollectionAssert.AreEqual(
+            Enumerable.Range(0, 20_000).Where(i => i % 2 == 1).Select(i => $"old-{i}.example.com").Concat(Enumerable.Range(0, 12_000).Select(i => $"new-{i}.example.com")).ToArray(), values);
     }
 
     [TestMethod]

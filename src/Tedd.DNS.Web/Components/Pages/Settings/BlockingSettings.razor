@@ -4,7 +4,7 @@
 
 @inject DnsServerHost Host
 
-<SettingsPage Title="Blocking" Icon="shield" Lead="Turn blocking on or off, select the answer that a blocked name gets, and set how often the subscribed lists are downloaded.">
+<SettingsPage Title="Blocking" Icon="shield" Lead="Turn blocking on or off, and select the answer that a blocked name gets.">
     <SettingsScriptNotice Script="blocking" Effect="No name is blocked, and the settings of this page have no effect, until the script is on again." />
 
     <SettingsCard Title="Blocking state" Icon="shield-check" Sub="A change applies at once.">
@@ -90,27 +90,6 @@
             </div>
         </SettingsRow>
     </SettingsCard>
-
-    <SettingsCard Title="List update" Icon="refresh" Sub="The automatic download of the subscribed lists."
-                  Dirty="lists.IsDirty" Busy="Busy" ChangedElsewhere="lists.ChangedElsewhere" OnSave="SaveListsAsync" OnDiscard="() => Discard(lists)">
-        <SettingsRow Name="Update interval" For="lists-hours" Key="@UiConfigKeys.ListUpdateHours" Error="@updateHours.Error">
-            <HelpContent>
-                The web interface looks at the lists every 10 minutes, and downloads all of them when one is older than this interval. 0 turns the automatic update off; you can still <a href="tools">update the lists by hand</a>.
-            </HelpContent>
-            <ChildContent>
-                <div class="settings-inline">
-                    <input id="lists-hours" class="input @(updateHours.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="updateHours.Value" @bind:event="oninput" />
-                    <span class="settings-unit">hours (0 to 8760)</span>
-                </div>
-                <div class="chips" aria-label="Common intervals">
-                    @foreach ((string label, string hours) in Intervals)
-                    {
-                        <button type="button" class="chip @(updateHours.Value.Trim() == hours ? "on" : "")" @onclick="() => updateHours.Value = hours">@label</button>
-                    }
-                </div>
-            </ChildContent>
-        </SettingsRow>
-    </SettingsCard>
 </SettingsPage>
 
 <ConfirmDialog Open="confirmOff" Title="Turn blocking off?" ConfirmText="Turn blocking off" Danger="true" Busy="Busy"
@@ -129,10 +108,8 @@
         new("ip", "Your own address", "Answers with the addresses below, for example of a web server in your network that shows a \"blocked\" page."),
     ];
 
-    private static readonly (string Label, string Hours)[] Intervals = [("Off", "0"), ("Every day", "24"), ("Every week", "168"), ("Every 30 days", "720")];
-
-    private SettingsDraft answer = default!, lists = default!;
-    private SettingsField mode = default!, ipv4 = default!, ipv6 = default!, ttl = default!, updateHours = default!;
+    private SettingsDraft answer = default!;
+    private SettingsField mode = default!, ipv4 = default!, ipv6 = default!, ttl = default!;
     private bool active = true, confirmOff;
     private DateTimeOffset? resumesAt;
 
@@ -146,8 +123,6 @@
         ipv4 = answer.Text(UiConfigKeys.BlockingIPv4);
         ipv6 = answer.Text(UiConfigKeys.BlockingIPv6);
         ttl = answer.Number(UiConfigKeys.BlockingTtl, 2);
-        lists = NewDraft();
-        updateHours = lists.Number(UiConfigKeys.ListUpdateHours, 168);
         ReadState();
         // A timed pause ends without a change of a setting, so the page reads the clock.
         StartTimer(TimeSpan.FromSeconds(1));
@@ -207,12 +182,5 @@
         ttl.RequireNumber(0, 86_400);
         if (answer.HasErrors) return;
         await SaveAsync(answer, "The answer for blocked names is saved.");
-    }
-
-    private async Task SaveListsAsync()
-    {
-        lists.ClearErrors();
-        if (!updateHours.RequireNumber(0, 8760)) return;
-        await SaveAsync(lists, updateHours.Value == "0" ? "The automatic list update is off." : "The list update interval is saved.");
     }
 }

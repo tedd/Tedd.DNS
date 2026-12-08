@@ -20,6 +20,11 @@
 .table .cell-switch { width: 1%; white-space: nowrap; }
 .cell-address { font-family: var(--mono); font-size: .88rem; word-break: break-all; min-width: 14rem; }
 .cell-note { color: var(--muted); font-size: .82rem; margin-top: .1rem; word-break: break-word; }
+.cell-format { white-space: nowrap; word-break: normal; }
+.list-inline { display: flex; align-items: center; gap: .5rem; }
+.list-inline > .input { width: 6.5rem; flex: 0 0 auto; }
+.list-inline > .select { width: auto; flex: 0 0 auto; }
+.list-unit { color: var(--muted); font-size: .9rem; }
 .cell-error { color: var(--blocked); font-size: .82rem; margin-top: .1rem; word-break: break-word; }
 .link-btn { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; border-radius: 4px; word-break: inherit; }
 .link-btn:hover { color: var(--accent); text-decoration: underline; }

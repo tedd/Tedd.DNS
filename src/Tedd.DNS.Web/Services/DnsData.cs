@@ -66,27 +66,191 @@ public enum ListKind
     Allow,
 }
 
-/// <summary>A list of domains from a URL or a file that the server downloads at intervals.</summary>
+/// <summary>How the lines of a subscribed list are read and matched.</summary>
+public enum ListFormat
+{
+    /// <summary>Plain domains (hosts files, one domain for each line, "||domain^"). An entry matches the domain and its subdomains.</summary>
+    Domains,
+    /// <summary>Wildcard patterns with "*" and "?", for example "*.ads.example.com". A pattern matches the full name.</summary>
+    Wildcard,
+    /// <summary>Regular expressions, one for each line.</summary>
+    Regex,
+}
+
+/// <summary>The unit of the update interval of a subscribed list.</summary>
+public enum ListIntervalUnit
+{
+    Hours,
+    Days,
+    Months,
+}
+
+/// <summary>A list of domains, wildcard patterns, or regular expressions from a URL or a file that the server downloads at intervals.</summary>
 public sealed class SubscribedList : IEntity
 {
+    public const int DefaultUpdateEvery = 1;
+    public const ListIntervalUnit DefaultUpdateUnit = ListIntervalUnit.Days;
+    public const int DefaultRetryMinutes = 10;
+    public const int DefaultGiveUpDays = 7;
+
     public string Id { get; set; } = "";
     /// <summary>An http(s) URL, a file URL, or a file path.</summary>
     public string Address { get; set; } = "";
     public ListKind Kind { get; set; }
+    public ListFormat Format { get; set; }
     public bool Enabled { get; set; } = true;
     public string Comment { get; set; } = "";
     public List<string> GroupIds { get; set; } = [DnsGroup.DefaultId];
+
+    // ----- Schedule (set on the list page) -----
+
+    /// <summary>
+    /// The number of <see cref="UpdateUnit"/> between two downloads. 0: the server does not download the list by itself.
+    /// Null in a list from before this setting existed; <see cref="GravityService"/> then stores the old global interval.
+    /// </summary>
+    public int? UpdateEvery { get; set; }
+    public ListIntervalUnit UpdateUnit { get; set; } = DefaultUpdateUnit;
+    /// <summary>The wait in minutes after the first failed download. Each more failure doubles the wait, to a maximum of one day.</summary>
+    public int RetryMinutes { get; set; } = DefaultRetryMinutes;
+    /// <summary>The number of days of failures after which the server stops its attempts until a person starts an update. 0: it never stops.</summary>
+    public int GiveUpDays { get; set; } = DefaultGiveUpDays;
+
+    // ----- State (written by the update service) -----
+
     public DateTimeOffset? LastUpdated { get; set; }
-    /// <summary>The number of domains after the last update.</summary>
+    /// <summary>The number of entries after the last update.</summary>
     public int EntryCount { get; set; }
     /// <summary>The number of lines of the last download that were not understood.</summary>
     public int InvalidCount { get; set; }
     /// <summary>The result of the last update: empty for success, else the error text.</summary>
     public string Status { get; set; } = "";
+    /// <summary>The number of failed downloads since the last good one.</summary>
+    public int FailureCount { get; set; }
+    /// <summary>The time of the first failure since the last good download.</summary>
+    public DateTimeOffset? FailingSince { get; set; }
+    /// <summary>The earliest time of the next attempt after a failure.</summary>
+    public DateTimeOffset? NextAttempt { get; set; }
+    /// <summary>True: the failures lasted <see cref="GiveUpDays"/> days. No server tries again until a person starts an update or changes the list.</summary>
+    public bool GaveUp { get; set; }
 
-    /// <summary>The value list that holds the domains of this subscription.</summary>
+    /// <summary>The value list that holds the entries of this subscription. The name links each entry to its list.</summary>
     [JsonIgnore]
     public string StoreName => "gravity." + Id;
+
+    /// <summary>Removes the result of the downloads, for a list whose entries are not in the store (after an import, or a change of the format).</summary>
+    public void ResetState()
+    {
+        EntryCount = 0;
+        InvalidCount = 0;
+        LastUpdated = null;
+        Status = "";
+        ClearFailures();
+    }
+
+    /// <summary>Ends a series of failures, so that the schedule starts again.</summary>
+    public void ClearFailures()
+    {
+        FailureCount = 0;
+        FailingSince = null;
+        NextAttempt = null;
+        GaveUp = false;
+    }
+}
+
+/// <summary>The schedule of the downloads of a subscribed list: the interval, the wait after a failure, and the end of the attempts.</summary>
+public static class ListSchedule
+{
+    /// <summary>The longest wait between two attempts after a failure.</summary>
+    public static readonly TimeSpan MaxRetryDelay = TimeSpan.FromDays(1);
+
+    /// <summary>The time of the next download that the server starts by itself. Null: it starts none (list off, automatic update off, or gave up).</summary>
+    public static DateTimeOffset? NextUpdate(SubscribedList list)
+    {
+        int every = list.UpdateEvery ?? SubscribedList.DefaultUpdateEvery;
+        if (!list.Enabled || list.GaveUp || every <= 0) return null;
+        if (list.FailureCount > 0) return list.NextAttempt ?? DateTimeOffset.MinValue;
+        if (list.LastUpdated is not { } last) return DateTimeOffset.MinValue;
+        try
+        {
+            return list.UpdateUnit switch
+            {
+                ListIntervalUnit.Hours => last.AddHours(every),
+                ListIntervalUnit.Months => last.AddMonths(every),
+                _ => last.AddDays(every),
+            };
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>True if the server must download the list now.</summary>
+    public static bool IsDue(SubscribedList list, DateTimeOffset now) => NextUpdate(list) is { } next && next <= now;
+
+    /// <summary>The wait after the given number of failures in sequence: the first wait, doubled for each more failure, to a maximum of <see cref="MaxRetryDelay"/>.</summary>
+    public static TimeSpan RetryDelay(int retryMinutes, int failureCount)
+    {
+        double minutes = Math.Max(1, retryMinutes) * Math.Pow(2, Math.Clamp(failureCount - 1, 0, 30));
+        return minutes >= MaxRetryDelay.TotalMinutes ? MaxRetryDelay : TimeSpan.FromMinutes(minutes);
+    }
+
+    /// <summary>Stores a good download in the object.</summary>
+    public static void RecordSuccess(SubscribedList list, DateTimeOffset now, int entryCount, int invalidCount)
+    {
+        list.EntryCount = entryCount;
+        list.InvalidCount = invalidCount;
+        list.Status = "";
+        list.LastUpdated = now;
+        list.ClearFailures();
+    }
+
+    /// <summary>Stores a failed download in the object: the time of the next attempt, or the end of the attempts.</summary>
+    public static void RecordFailure(SubscribedList list, DateTimeOffset now, string message)
+    {
+        list.Status = message;
+        list.FailureCount++;
+        list.FailingSince ??= now;
+        if (list.GiveUpDays > 0 && now - list.FailingSince.Value >= TimeSpan.FromDays(list.GiveUpDays))
+        {
+            list.GaveUp = true;
+            list.NextAttempt = null;
+        }
+        else list.NextAttempt = now + RetryDelay(list.RetryMinutes, list.FailureCount);
+    }
+
+    /// <summary>The interval as a text, for example "day", "6 hours", "2 months".</summary>
+    public static string DescribeInterval(int every, ListIntervalUnit unit)
+    {
+        string name = unit switch { ListIntervalUnit.Hours => "hour", ListIntervalUnit.Months => "month", _ => "day" };
+        return every == 1 ? name : $"{every:N0} {name}s";
+    }
+}
+
+/// <summary>The claim of one server on the download of a list. Other servers do not start the download before the claim expires.</summary>
+/// <param name="Owner">The node name and an identifier of the process: "node#1a2b3c4d".</param>
+public sealed record ListClaim(string Owner, DateTimeOffset Expires)
+{
+    /// <summary>The node name of the server that has the claim.</summary>
+    public string Node => Owner.LastIndexOf('#') is var hash and > 0 ? Owner[..hash] : Owner;
+
+    /// <summary>The stored form: the owner, "|", and the expiry time in Unix milliseconds.</summary>
+    public override string ToString() => Owner + "|" + Expires.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture);
+
+    public static ListClaim? Parse(string? text)
+    {
+        if (text is null) return null;
+        int bar = text.LastIndexOf('|');
+        if (bar <= 0 || !long.TryParse(text.AsSpan(bar + 1), NumberStyles.None, CultureInfo.InvariantCulture, out long expires)) return null;
+        try
+        {
+            return new ListClaim(text[..bar], DateTimeOffset.FromUnixTimeMilliseconds(expires));
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return null;
+        }
+    }
 }
 
 /// <summary>A local DNS record.</summary>
@@ -172,6 +336,25 @@ public sealed class EntityStore<T>(IDnsIoModule io, string store) where T : clas
     }
 
     public async Task<bool> DeleteAsync(string id, CancellationToken cancellationToken = default) => await io.DeleteValueAsync(store, id, cancellationToken);
+
+    /// <summary>
+    /// Changes the stored object. The object is read, changed, and stored only if no other writer changed it in that time;
+    /// else the sequence starts again. Two servers that change different properties of one object at the same time
+    /// therefore both keep their change.
+    /// </summary>
+    /// <returns>The stored object, or null if no object has the identifier.</returns>
+    public async Task<T?> UpdateAsync(string id, Action<T> change, CancellationToken cancellationToken = default)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            string? value = await io.GetValueAsync(store, id, cancellationToken);
+            if (value is null || JsonSerializer.Deserialize<T>(value, Json) is not { } item) return null;
+            item.Id = id;
+            change(item);
+            if (await io.CompareAndSetValueAsync(store, id, value, JsonSerializer.Serialize(item, Json), cancellationToken)) return item;
+            if (attempt >= 20) throw new IOException($"The object '{id}' of the store '{store}' changed during each of {attempt} attempts to store it.");
+        }
+    }
 }
 
 /// <summary>
@@ -183,11 +366,12 @@ public sealed class EntityStore<T>(IDnsIoModule io, string store) where T : clas
 /// path, so each change is compiled into simple stores "rt.*":
 /// <list type="bullet">
 /// <item>key-value "rt.clients": address or network → group identifiers, separated by commas;</item>
-/// <item>key-value "rt.groups": group identifier → "block=&lt;list ids&gt;;allow=&lt;list ids&gt;" for each enabled group;</item>
+/// <item>key-value "rt.groups": group identifier → "block=&lt;list ids&gt;;allow=&lt;list ids&gt;" for each enabled group, with the
+/// parts "blockwc", "allowwc" (wildcard lists) and "blockrx", "allowrx" (regular expression lists) if the group has such lists;</item>
 /// <item>lists "rt.g.&lt;group&gt;.deny", ".allow" (exact domains) and ".denyrx", ".allowrx" (regular expressions);</item>
 /// <item>list "rt.records": local records as zone file lines;</item>
 /// <item>key-value "rt.zones": zone name → zone file, for each zone that is on;</item>
-/// <item>lists "gravity.&lt;list id&gt;": the domains of each subscribed list (written by <see cref="GravityService"/>).</item>
+/// <item>lists "gravity.&lt;list id&gt;": the entries of each subscribed list (written by <see cref="GravityService"/>).</item>
 /// </list>
 /// </remarks>
 public sealed class DnsData(IDnsIoModule io, DnsServerHost host)
@@ -205,6 +389,12 @@ public sealed class DnsData(IDnsIoModule io, DnsServerHost host)
     public EntityStore<SubscribedList> Lists { get; } = new(io, "ui.lists");
     public EntityStore<LocalRecord> Records { get; } = new(io, "ui.records");
     public EntityStore<LocalZone> Zones { get; } = new(io, "ui.zones");
+
+    private static readonly (string Key, ListKind Kind, ListFormat Format)[] RuntimeListParts =
+    [
+        ("blockwc", ListKind.Block, ListFormat.Wildcard), ("allowwc", ListKind.Allow, ListFormat.Wildcard),
+        ("blockrx", ListKind.Block, ListFormat.Regex), ("allowrx", ListKind.Allow, ListFormat.Regex),
+    ];
 
     public static string GroupList(string groupId, DomainKind kind, DomainMatch match) =>
         $"rt.g.{groupId}.{(kind == DomainKind.Deny ? "deny" : "allow")}{(match == DomainMatch.Regex ? "rx" : "")}";
@@ -434,8 +624,13 @@ public sealed class DnsData(IDnsIoModule io, DnsServerHost host)
         {
             if (group.Enabled)
             {
-                IEnumerable<string> Ids(ListKind kind) => lists.Where(l => l.Enabled && l.Kind == kind && l.GroupIds.Contains(group.Id)).Select(l => l.Id).Order(StringComparer.Ordinal);
-                groupMap[group.Id] = $"block={string.Join(',', Ids(ListKind.Block))};allow={string.Join(',', Ids(ListKind.Allow))}";
+                string Ids(ListKind kind, ListFormat format) =>
+                    string.Join(',', lists.Where(l => l.Enabled && l.Kind == kind && l.Format == format && l.GroupIds.Contains(group.Id)).Select(l => l.Id).Order(StringComparer.Ordinal));
+                var value = new System.Text.StringBuilder($"block={Ids(ListKind.Block, ListFormat.Domains)};allow={Ids(ListKind.Allow, ListFormat.Domains)}");
+                // A group without wildcard and regular expression lists keeps the value of the older versions.
+                foreach ((string key, ListKind kind, ListFormat format) in RuntimeListParts)
+                    if (Ids(kind, format) is { Length: > 0 } ids) value.Append(';').Append(key).Append('=').Append(ids);
+                groupMap[group.Id] = value.ToString();
             }
             foreach (DomainKind kind in Enum.GetValues<DomainKind>())
                 foreach (DomainMatch match in Enum.GetValues<DomainMatch>())

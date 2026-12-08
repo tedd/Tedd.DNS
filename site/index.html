@@ -242,7 +242,7 @@ server.Start();</code></pre></div></div>
         <figcaption>The dashboard. All numbers come from the query log of the server.</figcaption>
       </figure>
       <div class="capability-grid six">
-        <article><span class="step">01 / Blocking</span><h3>Lists, rules, groups</h3><p>Block lists and allow lists from the internet or from files, exact and regular-expression rules, groups of clients with their own rules, and a pause switch.</p></article>
+        <article><span class="step">01 / Blocking</span><h3>Lists, rules, groups</h3><p>Block lists and allow lists from the internet or from files, with domains, wildcard patterns, or regular expressions as entries and a download interval for each list. Exact and regular-expression rules, groups of clients with their own rules, and a pause switch.</p></article>
         <article><span class="step">02 / Local DNS</span><h3>Names for your devices</h3><p>Records that the server answers itself, such as <code>nas.home.lan</code>. Add many at once in zone-file form, and export them again. For a full zone, upload a zone file in BIND format: the server answers it as the authority.</p></article>
         <article><span class="step">03 / Insight</span><h3>Dashboard and query log</h3><p>Live statistics and a searchable log. Allow or block a name directly from its log line.</p></article>
         <article><span class="step">04 / Scripts</span><h3>The logic is C#</h3><p>Each request runs through C# scripts with a request and a response object. The built-in scripts are visible; you can turn them off, clone them, and add your own.</p></article>

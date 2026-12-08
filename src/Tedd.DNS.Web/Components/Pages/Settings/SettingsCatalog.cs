@@ -38,7 +38,6 @@ public static class SettingsCatalog
         new(UiConfigKeys.ConditionalForwarding, "Conditional forwarding: one rule for each line, \"domain=server[,server]\". A line that starts with \"#\" is a comment.", "(none)", DnsPage, "DNS"),
         new(UiConfigKeys.RateLimitCount, "The largest number of requests of one client in each time window. 0 turns the limit off.", "0", DnsPage, "DNS"),
         new(UiConfigKeys.RateLimitSeconds, "The length of the rate limit window in seconds (1 to 86400).", "60", DnsPage, "DNS"),
-        new(UiConfigKeys.ListUpdateHours, "The interval of the automatic list update in hours. 0 turns it off.", "168", BlockingPage, "Blocking"),
         new(UiConfigKeys.GoogleEnabled, "\"true\" or \"false\": sign-in through Google.", "false", SignInPage, "Sign-in"),
         new(UiConfigKeys.GoogleClientId, "The client ID of the Google OAuth client.", "(none)", SignInPage, "Sign-in"),
         new(UiConfigKeys.GoogleClientSecret, "The client secret of the Google OAuth client, encrypted.", "(none)", SignInPage, "Sign-in", Secret: true),

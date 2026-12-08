@@ -133,6 +133,22 @@ public sealed partial class FileSystemIoModule
         return true;
     }
 
+    /// <summary>Compares and changes the key while this module holds the lock file of the store, which only one process can have open.</summary>
+    public async ValueTask<bool> CompareAndSetValueAsync(string store, string key, string? expected, string? value, CancellationToken cancellationToken = default)
+    {
+        DnsStoreNames.Validate(store);
+        DnsStoreNames.ValidateKey(key);
+        string path = StorePath(KvDirectory, store, KvExtension);
+        using FileLock fileLock = await LockAsync("kv", store, cancellationToken).ConfigureAwait(false);
+        KvState state = await GetKvStateAsync(path, cancellationToken).ConfigureAwait(false);
+        string? current;
+        lock (state) current = state.Live.TryGetValue(key, out (long Sequence, string Value) entry) ? entry.Value : null;
+        if (!string.Equals(current, expected, StringComparison.Ordinal)) return false;
+        // A change to the value that the key has is not a change.
+        if (!string.Equals(current, value, StringComparison.Ordinal)) await ChangeKvAsync(path, [new(key, value)], cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
     /// <summary>Makes the journal of the store an empty file. The file stays, so the synchronization token of the store remains and changes.</summary>
     public async ValueTask DeleteKeyValueStoreAsync(string store, CancellationToken cancellationToken = default)
     {

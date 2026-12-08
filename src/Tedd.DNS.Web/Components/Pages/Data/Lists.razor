@@ -1,10 +1,10 @@
 @page "/lists"
 @attribute [Authorize(Policy = AppRoles.Admin)]
 @implements IDisposable
+@using System.Globalization
 
 @inject DnsData Data
 @inject GravityService Gravity
-@inject SettingsService Settings
 @inject StoreWatcher Watcher
 @inject BrowserClock Clock
 @inject ToastService Toasts
@@ -14,7 +14,7 @@
 <header class="page-header">
     <div>
         <h1>Lists</h1>
-        <p class="page-lead">Lists of domains that the server downloads from the internet or reads from a file. A block list blocks its domains and their subdomains; an allow list permits them.</p>
+        <p class="page-lead">Lists that the server downloads from the internet or reads from a file, each at its own interval. A block list blocks the names that its entries match; an allow list permits them. An entry is a domain, a wildcard pattern, or a regular expression. Your own rules are on the page <a href="domains">Domains</a>.</p>
     </div>
     <div class="page-actions">
         <button type="button" class="btn" disabled="@(Locked || lists is null || !lists.Any(l => l.Enabled))" @onclick="() => UpdateAsync(null)"><Icon Name="refresh" /> Update all</button>
@@ -59,9 +59,9 @@
                             <th>Address</th>
                             <th>Kind</th>
                             <th>Groups</th>
-                            <th class="num">Domains</th>
+                            <th class="num">Entries</th>
                             <th>Status</th>
-                            <th>Last update</th>
+                            <th>Update</th>
                             <th><span class="sr-only">Actions</span></th>
                         </tr>
                     </thead>
@@ -77,19 +77,22 @@
                                         <div class="cell-note">@list.Comment</div>
                                     }
                                 </td>
-                                <td><span class="badge @(list.Kind == ListKind.Block ? "badge-blocked" : "badge-ok")">@(list.Kind == ListKind.Block ? "Block" : "Allow")</span></td>
+                                <td>
+                                    <span class="badge @(list.Kind == ListKind.Block ? "badge-blocked" : "badge-ok")">@(list.Kind == ListKind.Block ? "Block" : "Allow")</span>
+                                    <div class="cell-note cell-format">@FormatLabel(list.Format)</div>
+                                </td>
                                 <td><DataGroupBadges Groups="groups" Ids="list.GroupIds" EmptyTitle="A list without a group has no effect." /></td>
                                 <td class="num">
                                     @if (!list.Enabled)
                                     {
-                                        <span title="The domains of a list that is off are removed from the server.">–</span>
+                                        <span title="The entries of a list that is off are removed from the server.">–</span>
                                     }
                                     else
                                     {
                                         @list.EntryCount.ToString("N0")
                                         @if (list.InvalidCount > 0)
                                         {
-                                            <div class="cell-note" title="Lines that are not a domain, for example rules for parts of a web page.">@list.InvalidCount.ToString("N0") @(list.InvalidCount == 1 ? "line" : "lines") ignored</div>
+                                            <div class="cell-note" title="@InvalidHint(list.Format)">@list.InvalidCount.ToString("N0") @(list.InvalidCount == 1 ? "line" : "lines") ignored</div>
                                         }
                                     }
                                 </td>
@@ -98,14 +101,22 @@
                                     {
                                         <span class="badge badge-muted">Off</span>
                                     }
+                                    else if (claims.TryGetValue(list.Id, out ListClaim? claim))
+                                    {
+                                        <span class="badge badge-local"><span class="spinner" aria-hidden="true"></span> Downloading</span>
+                                        <div class="cell-note" title="@($"No other server starts this download before {Clock.Format(claim.Expires)}.")">on the server @claim.Node</div>
+                                    }
+                                    else if (list.GaveUp)
+                                    {
+                                        <span class="badge badge-blocked">Gave up</span>
+                                        <div class="cell-error">@list.Status</div>
+                                        <div class="cell-note">@list.FailureCount.ToString("N0") downloads failed in @list.GiveUpDays.ToString("N0") @(list.GiveUpDays == 1 ? "day" : "days"). The server tries again only when you select Update.@(list.LastUpdated is null ? "" : " The entries of the last good download stay in use.")</div>
+                                    }
                                     else if (list.Status.Length > 0)
                                     {
                                         <span class="badge badge-blocked">Error</span>
                                         <div class="cell-error">@list.Status</div>
-                                        @if (list.LastUpdated is not null)
-                                        {
-                                            <div class="cell-note">The content of the last good download stays in use.</div>
-                                        }
+                                        <div class="cell-note">@FailureNote(list)</div>
                                     }
                                     else if (list.LastUpdated is null)
                                     {
@@ -125,9 +136,10 @@
                                     {
                                         <span class="muted">never</span>
                                     }
+                                    <div class="cell-note">@IntervalNote(list)</div>
                                 </td>
                                 <td class="actions">
-                                    <button type="button" class="btn btn-ghost btn-sm" disabled="@(Locked || !list.Enabled)" title="@(list.Enabled ? "Download this list now" : "Turn the list on to update it")" aria-label="@($"Update the list {list.Address}")" @onclick="() => UpdateAsync(list.Id)"><Icon Name="refresh" /> Update</button>
+                                    <button type="button" class="btn btn-ghost btn-sm" disabled="@(Locked || !list.Enabled || claims.ContainsKey(list.Id))" title="@(!list.Enabled ? "Turn the list on to update it" : claims.ContainsKey(list.Id) ? "A server downloads this list at this time" : "Download this list now")" aria-label="@($"Update the list {list.Address}")" @onclick="() => UpdateAsync(list.Id)"><Icon Name="refresh" /> Update</button>
                                     <button type="button" class="btn btn-ghost btn-sm btn-icon" disabled="@Locked" title="Edit" aria-label="@($"Edit the list {list.Address}")" @onclick="() => OpenEdit(list)"><Icon Name="edit" /></button>
                                     <button type="button" class="btn btn-ghost btn-sm btn-icon" disabled="@Locked" title="Delete" aria-label="@($"Delete the list {list.Address}")" @onclick="() => deleting = list"><Icon Name="trash" /></button>
                                 </td>
@@ -137,7 +149,7 @@
                 </table>
             </div>
             <div class="card-foot">
-                <span><strong>@lists.Where(l => l.Enabled).Sum(l => (long)l.EntryCount).ToString("N0")</strong> domains on @lists.Count(l => l.Enabled).ToString("N0") active lists. @UpdateSchedule()</span>
+                <span><strong>@lists.Where(l => l.Enabled).Sum(l => (long)l.EntryCount).ToString("N0")</strong> entries on @lists.Count(l => l.Enabled).ToString("N0") active lists. Each list has its own update interval. This server is <strong>@Gravity.NodeName</strong>.</span>
             </div>
         }
     </section>
@@ -145,7 +157,7 @@
     <div class="alert alert-warn" style="margin-bottom:0">
         <Icon Name="alert" />
         <span>
-            A list that you turn off loses its domains at once: the server removes them. When you turn the list on again, the page downloads it again; until that update has ended, the list has no domains.
+            A list that you turn off loses its entries at once: the server removes them. When you turn the list on again, the page downloads it again; until that update has ended, the list has no entries.
         </span>
     </div>
 </div>
@@ -164,8 +176,34 @@
                     }
                     <p class="field-hint" id="list-address-hint">
                         A web address (<code>https://…</code> or <code>http://…</code>), or a file on the server: a full path or <code>file://…</code>.
-                        The server reads hosts files, lists with one domain for each line, and filter lists with lines such as <code>||ads.example.com^</code>.
                     </p>
+                </div>
+                <div class="field">
+                    <span class="label" id="list-format-label">Entries</span>
+                    <div class="btn-group" role="group" aria-labelledby="list-format-label">
+                        @foreach (ListFormat format in Enum.GetValues<ListFormat>())
+                        {
+                            <button type="button" class="btn @(editFormat == format ? "active" : "")" aria-pressed="@(editFormat == format ? "true" : "false")" @onclick="() => editFormat = format">@FormatLabel(format)</button>
+                        }
+                    </div>
+                    <p class="field-hint">
+                        @switch (editFormat)
+                        {
+                            case ListFormat.Wildcard:
+                                <text>One pattern for each line. <code>*</code> is zero or more characters and <code>?</code> is one character: <code>*.ads.example.com</code>, <code>ads?.example.*</code>. A pattern must match the full name, so <code>*.example.com</code> does not match <code>example.com</code> itself. Lines that start with <code>#</code> are comments.</text>
+                                break;
+                            case ListFormat.Regex:
+                                <text>One regular expression for each line, for example <code>^ad[0-9]*\.</code>. An expression matches when it is found in a part of the name; use <code>^</code> and <code>$</code> for the start and the end. The server tries each expression for each request, so a long list makes the server slower. Expressions with lookarounds or backreferences are ignored. Lines that start with <code>#</code> are comments.</text>
+                                break;
+                            default:
+                                <text>Plain domains: hosts files, lists with one domain for each line, and filter lists with lines such as <code>||ads.example.com^</code>. An entry matches the domain and all its subdomains.</text>
+                                break;
+                        }
+                    </p>
+                    @if (editing.Id.Length > 0 && editFormat != editing.Format)
+                    {
+                        <p class="field-hint">The server removes the stored entries of this list and downloads the list again, because it reads the lines in a different way.</p>
+                    }
                 </div>
                 <div class="field">
                     <span class="label" id="list-kind-label">Kind</span>
@@ -173,7 +211,7 @@
                         <button type="button" class="btn @(editKind == ListKind.Block ? "active" : "")" aria-pressed="@(editKind == ListKind.Block ? "true" : "false")" @onclick="() => editKind = ListKind.Block"><Icon Name="ban" /> Block list</button>
                         <button type="button" class="btn @(editKind == ListKind.Allow ? "active" : "")" aria-pressed="@(editKind == ListKind.Allow ? "true" : "false")" @onclick="() => editKind = ListKind.Allow"><Icon Name="check" /> Allow list</button>
                     </div>
-                    <p class="field-hint">@(editKind == ListKind.Block ? "The server blocks the domains of the list and their subdomains." : "The server never blocks the domains of the list and their subdomains.")</p>
+                    <p class="field-hint">@(editKind == ListKind.Block ? "The server blocks the names that the entries of the list match." : "The server never blocks the names that the entries of the list match. An allow list wins over block lists and deny rules.")</p>
                 </div>
                 <div class="field">
                     <span class="label">Groups</span>
@@ -182,6 +220,48 @@
                     {
                         <span class="field-error">Select a group. A list without a group has no effect.</span>
                     }
+                </div>
+                <div class="field">
+                    <label for="list-every">Download every</label>
+                    <div class="list-inline">
+                        <input id="list-every" class="input @(everyError is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="editEvery" @bind:event="oninput" />
+                        <select class="select" aria-label="Unit of the interval" @bind="editUnit">
+                            <option value="@ListIntervalUnit.Hours">hours</option>
+                            <option value="@ListIntervalUnit.Days">days</option>
+                            <option value="@ListIntervalUnit.Months">months</option>
+                        </select>
+                    </div>
+                    @if (everyError is not null)
+                    {
+                        <span class="field-error" role="alert">@everyError</span>
+                    }
+                    <p class="field-hint">0: the server does not download the list by itself; you start each update. In a cluster, one server takes the download of a list, and the other servers leave the list alone for @GravityService.ClaimDuration.TotalMinutes.ToString("N0") minutes. If the download has not ended then, another server can start it.</p>
+                </div>
+                <div class="field-row">
+                    <div class="field">
+                        <label for="list-retry">First retry after</label>
+                        <div class="list-inline">
+                            <input id="list-retry" class="input @(retryError is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="editRetry" @bind:event="oninput" />
+                            <span class="list-unit">minutes</span>
+                        </div>
+                        @if (retryError is not null)
+                        {
+                            <span class="field-error" role="alert">@retryError</span>
+                        }
+                        <p class="field-hint">After a failed download. Each more failure doubles the wait, to a maximum of one day.</p>
+                    </div>
+                    <div class="field">
+                        <label for="list-giveup">Give up after</label>
+                        <div class="list-inline">
+                            <input id="list-giveup" class="input @(giveUpError is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="editGiveUp" @bind:event="oninput" />
+                            <span class="list-unit">days of failures</span>
+                        </div>
+                        @if (giveUpError is not null)
+                        {
+                            <span class="field-error" role="alert">@giveUpError</span>
+                        }
+                        <p class="field-hint">Then the server stops its attempts until you select Update. 0: it never stops. The entries of the last good download stay in use.</p>
+                    </div>
                 </div>
                 <div class="field">
                     <label for="list-comment">Comment <span class="optional">optional</span></label>
@@ -205,13 +285,15 @@
 }
 
 <ConfirmDialog Open="deleting is not null" Title="Delete list" ConfirmText="Delete" Danger="true" Busy="Locked" OnConfirm="DeleteAsync" OnCancel="() => deleting = null"
-               Message="@(deleting is null ? null : $"Delete the list {deleting.Address}? The server removes its {(deleting.Enabled ? deleting.EntryCount.ToString("N0") + " " : "")}domains.")" />
+               Message="@(deleting is null ? null : $"Delete the list {deleting.Address}? The server removes its {(deleting.Enabled ? deleting.EntryCount.ToString("N0") + " " : "")}entries.")" />
 
 @code {
-    private static readonly string[] Tokens = [DnsSyncTokens.ForKeyValue("ui.groups"), DnsSyncTokens.ForKeyValue("ui.lists")];
+    private static readonly string[] Tokens = [DnsSyncTokens.ForKeyValue("ui.groups"), DnsSyncTokens.ForKeyValue("ui.lists"), DnsSyncTokens.ForKeyValue(GravityService.ClaimStore)];
 
     private List<SubscribedList>? lists;
     private IReadOnlyList<DnsGroup> groups = [];
+    /// <summary>The downloads that run at this time on a server of the cluster, by list identifier.</summary>
+    private Dictionary<string, ListClaim> claims = [];
     private string? loadError;
     private bool busy, running, focusPending;
     private int version;
@@ -219,8 +301,11 @@
     private Timer? timer;
 
     private SubscribedList? editing, deleting;
-    private string editAddress = "", editComment = "";
+    private string editAddress = "", editComment = "", editEvery = "", editRetry = "", editGiveUp = "";
     private ListKind editKind;
+    private ListFormat editFormat;
+    private ListIntervalUnit editUnit;
+    private string? everyError, retryError, giveUpError;
     private List<string> editGroups = [];
     private bool editEnabled = true;
     private string? addressError;
@@ -259,6 +344,7 @@
         {
             groups = await Data.GetGroupsAsync();
             lists = [.. (await Data.Lists.GetAllAsync()).OrderBy(l => l.Address, StringComparer.OrdinalIgnoreCase)];
+            claims = await Gravity.GetClaimsAsync();
             loadError = null;
         }
         catch (Exception e)
@@ -291,12 +377,37 @@
 
     private void OnClockChanged() => _ = InvokeAsync(StateHasChanged);
 
-    private string UpdateSchedule()
+    private static string FormatLabel(ListFormat format) => format switch
     {
-        int hours = Settings.GetInt32(UiConfigKeys.ListUpdateHours, 168);
-        if (hours <= 0) return "The automatic update is off.";
-        string interval = hours % 24 == 0 ? (hours == 24 ? "day" : $"{hours / 24} days") : hours == 1 ? "hour" : $"{hours} hours";
-        return $"The server updates the lists by itself every {interval}.";
+        ListFormat.Wildcard => "Wildcards",
+        ListFormat.Regex => "Regular expressions",
+        _ => "Domains",
+    };
+
+    private static string InvalidHint(ListFormat format) => format switch
+    {
+        ListFormat.Wildcard => "Lines that are not a wildcard pattern for a domain name.",
+        ListFormat.Regex => "Lines that are not a regular expression that the server can run in linear time.",
+        _ => "Lines that are not a domain, for example rules for parts of a web page.",
+    };
+
+    /// <summary>The interval of the list and the time of its next download.</summary>
+    private string IntervalNote(SubscribedList list)
+    {
+        int every = list.UpdateEvery ?? SubscribedList.DefaultUpdateEvery;
+        if (every <= 0) return "by hand only";
+        string interval = "every " + ListSchedule.DescribeInterval(every, list.UpdateUnit);
+        if (list.FailureCount > 0 || ListSchedule.NextUpdate(list) is not { } next) return interval;
+        return next <= DateTimeOffset.UtcNow ? interval + " · due now" : $"{interval} · next {BrowserClock.Relative(next)}";
+    }
+
+    private string FailureNote(SubscribedList list)
+    {
+        string text = list.FailureCount == 1 ? "1 download failed." : $"{list.FailureCount:N0} downloads failed.";
+        if (ListSchedule.NextUpdate(list) is { } next) text += next <= DateTimeOffset.UtcNow ? " The next attempt starts in a moment." : $" Next attempt {BrowserClock.Relative(next)} ({Clock.Format(next, "yyyy-MM-dd HH:mm")}).";
+        if (list.GiveUpDays > 0 && list.FailingSince is { } since) text += $" The server gives up on {Clock.Format(since.AddDays(list.GiveUpDays), "yyyy-MM-dd")}.";
+        if (list.LastUpdated is not null) text += " The entries of the last good download stay in use.";
+        return text;
     }
 
     // ----- Update -----
@@ -326,9 +437,14 @@
         editing = new SubscribedList();
         editAddress = editComment = "";
         editKind = ListKind.Block;
+        editFormat = ListFormat.Domains;
+        editEvery = SubscribedList.DefaultUpdateEvery.ToString(CultureInfo.InvariantCulture);
+        editUnit = SubscribedList.DefaultUpdateUnit;
+        editRetry = SubscribedList.DefaultRetryMinutes.ToString(CultureInfo.InvariantCulture);
+        editGiveUp = SubscribedList.DefaultGiveUpDays.ToString(CultureInfo.InvariantCulture);
         editGroups = [DnsGroup.DefaultId];
         editEnabled = true;
-        addressError = null;
+        addressError = everyError = retryError = giveUpError = null;
         focusPending = true;
     }
 
@@ -338,9 +454,14 @@
         editAddress = list.Address;
         editComment = list.Comment;
         editKind = list.Kind;
+        editFormat = list.Format;
+        editEvery = (list.UpdateEvery ?? SubscribedList.DefaultUpdateEvery).ToString(CultureInfo.InvariantCulture);
+        editUnit = list.UpdateUnit;
+        editRetry = list.RetryMinutes.ToString(CultureInfo.InvariantCulture);
+        editGiveUp = list.GiveUpDays.ToString(CultureInfo.InvariantCulture);
         editGroups = [.. groups.Select(g => g.Id).Where(list.GroupIds.Contains)];
         editEnabled = list.Enabled;
-        addressError = null;
+        addressError = everyError = retryError = giveUpError = null;
         focusPending = true;
     }
 
@@ -355,28 +476,70 @@
         return Path.IsPathFullyQualified(address) ? null : "Enter a web address that starts with https:// or http://, or the full path of a file on the server.";
     }
 
+    /// <summary>Reads a whole number in a range from a field. Returns null with the reason if the text is not such a number.</summary>
+    private static int? ReadNumber(string text, int minimum, int maximum, out string? error)
+    {
+        error = null;
+        if (int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int value) && value >= minimum && value <= maximum) return value;
+        error = $"Enter a whole number from {minimum:N0} to {maximum:N0}.";
+        return null;
+    }
+
     private async Task SaveAsync()
     {
         if (editing is null || Locked || lists is null) return;
         string address = editAddress.Trim();
         addressError = ValidateAddress(address);
         if (addressError is null && lists.Any(l => l.Id != editing.Id && string.Equals(l.Address, address, StringComparison.OrdinalIgnoreCase))) addressError = "This list is subscribed already.";
-        if (addressError is not null || editGroups.Count == 0) return;
+        int? every = ReadNumber(editEvery, 0, 1000, out everyError);
+        int? retry = ReadNumber(editRetry, 1, 1440, out retryError);
+        int? giveUp = ReadNumber(editGiveUp, 0, 365, out giveUpError);
+        if (addressError is not null || every is null || retry is null || giveUp is null || editGroups.Count == 0) return;
 
         busy = true;
         string? updateId = null;
         try
         {
             bool isNew = editing.Id.Length == 0;
-            // The stored object is read again: the update service writes the counters and the status of a list.
-            SubscribedList list = isNew ? new SubscribedList() : await Data.Lists.GetAsync(editing.Id) ?? editing;
-            bool download = isNew || !string.Equals(list.Address, address, StringComparison.Ordinal) || (editEnabled && !list.Enabled);
-            list.Address = address;
-            list.Kind = editKind;
-            list.Comment = editComment.Trim();
-            list.GroupIds = [.. editGroups];
-            list.Enabled = editEnabled;
-            await Data.Lists.SaveAsync(list);
+            bool download = isNew, formatChanged = false;
+            void Apply(SubscribedList target)
+            {
+                download = isNew || !string.Equals(target.Address, address, StringComparison.Ordinal) || target.Format != editFormat || (editEnabled && !target.Enabled);
+                formatChanged = !isNew && target.Format != editFormat;
+                target.Address = address;
+                target.Kind = editKind;
+                target.Format = editFormat;
+                target.Comment = editComment.Trim();
+                target.GroupIds = [.. editGroups];
+                target.Enabled = editEnabled;
+                target.UpdateEvery = every;
+                target.UpdateUnit = editUnit;
+                target.RetryMinutes = retry.Value;
+                target.GiveUpDays = giveUp.Value;
+                // A change by a person starts the schedule again: a list that gave up gets new attempts.
+                target.ClearFailures();
+            }
+
+            SubscribedList? list;
+            if (isNew)
+            {
+                Apply(list = new SubscribedList());
+                await Data.Lists.SaveAsync(list);
+            }
+            else
+            {
+                // The update service of each server writes the counters and the status of a list, so only the
+                // properties of this dialog change in the stored object.
+                list = await Data.Lists.UpdateAsync(editing.Id, Apply);
+                if (list is null)
+                {
+                    Toasts.Error("The list does not exist any more. Another person deleted it.");
+                    editing = null;
+                    return;
+                }
+            }
+            // The stored entries were read in the old format. They must not be used in the new one.
+            if (formatChanged) await Gravity.ClearAsync(list.Id);
             await Data.RebuildRuntimeAsync();
             if (download && list.Enabled) updateId = list.Id;
             if (updateId is null) Toasts.Show(isNew ? "The list was added." : "The list was saved.");
@@ -401,12 +564,14 @@
         bool saved = false;
         try
         {
-            SubscribedList list = await Data.Lists.GetAsync(shown.Id) ?? shown;
-            list.Enabled = enabled;
-            await Data.Lists.SaveAsync(list);
+            if (await Data.Lists.UpdateAsync(shown.Id, list =>
+                {
+                    list.Enabled = enabled;
+                    if (enabled) list.ClearFailures();
+                }) is null) throw new InvalidOperationException("The list does not exist any more.");
             await Data.RebuildRuntimeAsync();
             saved = true;
-            if (!enabled) Toasts.Show("The list is off. The server removed its domains.");
+            if (!enabled) Toasts.Show("The list is off. The server removed its entries.");
         }
         catch (Exception e)
         {
@@ -418,7 +583,7 @@
             busy = false;
         }
         await LoadAsync();
-        // The domains of the list were removed when it was turned off, so it must be downloaded again.
+        // The entries of the list were removed when it was turned off, so it must be downloaded again.
         if (saved && enabled) await UpdateAsync(shown.Id);
     }
 
@@ -429,9 +594,9 @@
         try
         {
             await Data.Lists.DeleteAsync(deleting.Id);
-            // The rebuild also deletes the stored domains of a list that does not exist any more.
+            // The rebuild also deletes the stored entries of a list that does not exist any more.
             await Data.RebuildRuntimeAsync();
-            Toasts.Show("The list and its domains were deleted.");
+            Toasts.Show("The list and its entries were deleted.");
         }
         catch (Exception e)
         {

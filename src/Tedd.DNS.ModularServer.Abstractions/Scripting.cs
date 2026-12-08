@@ -474,8 +474,9 @@ public interface IKeyValueStore
 }
 
 /// <summary>
-/// A value list ("id, store, value") with a local copy. The copy gives three views of the values, each built at first use
-/// and kept until the list changes: the values in order, a case-insensitive set, and compiled regular expressions.
+/// A value list ("id, store, value") with a local copy. The copy gives four views of the values, each built at first use
+/// and kept until the list changes: the values in order, a case-insensitive set, compiled regular expressions, and
+/// wildcard patterns.
 /// </summary>
 public interface IValueList
 {
@@ -502,6 +503,14 @@ public interface IValueList
 
     /// <summary>The values that are not valid regular expressions. Empty until the first use of <see cref="IsRegexMatch"/>.</summary>
     IReadOnlyList<string> InvalidPatterns { get; }
+
+    /// <summary>
+    /// True if one of the values, used as a wildcard pattern, matches the full input (ASCII case is ignored). In a pattern
+    /// <c>*</c> is zero or more characters and <c>?</c> is one character: "*.example.com" matches "a.b.example.com" but not
+    /// "example.com". Values without a wildcard and values of the form "*.name" are found in a set; the other patterns
+    /// are tried one by one. No allocation.
+    /// </summary>
+    bool IsWildcardMatch(ReadOnlySpan<char> input);
 
     ValueTask AddAsync(string value, CancellationToken cancellationToken = default);
     ValueTask AddRangeAsync(IEnumerable<string> values, CancellationToken cancellationToken = default);
