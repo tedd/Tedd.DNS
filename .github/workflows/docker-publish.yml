@@ -54,8 +54,8 @@ jobs:
             target="${pair%%:*}"; image="${pair#*:}"
             echo "::group::$target -> $registry/$image:latest"
             # The source label and annotation link the package to this repository: GHCR reads the annotation of the
-            # index of a multi-platform image.
-            docker buildx build . --target "$target" --platform linux/amd64,linux/arm64 --push \
+            # index of a multi-platform image. No provenance attestation: GHCR would show it as an "unknown/unknown" platform.
+            docker buildx build . --target "$target" --platform linux/amd64,linux/arm64 --push --provenance=false \
               --tag "$registry/$image:latest" \
               --label "org.opencontainers.image.source=$SOURCE" \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
