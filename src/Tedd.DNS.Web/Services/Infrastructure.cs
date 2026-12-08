@@ -104,6 +104,13 @@ public static class UiConfigKeys
     /// default 168) is read one time for the lists that an older version stored, so that they keep their schedule.
     /// </summary>
     public const string ListUpdateHours = "lists.updateHours";
+    /// <summary>
+    /// Zone files on the disk of the server: one full path of a file or of a directory for each line, or "zone=path".
+    /// <see cref="Tedd.DNS.DnsZoneFileSet"/> gives the format. The built-in script "zones" reads the files.
+    /// </summary>
+    public const string ZonePaths = "zones.paths";
+    /// <summary>The time in seconds between two looks of the built-in script "zones" at the zone files on disk (1 to 3600). Default 5.</summary>
+    public const string ZonePollSeconds = "zones.pollSeconds";
 
     public const string GoogleEnabled = "sso.google.enabled";
     public const string GoogleClientId = "sso.google.clientId";

@@ -8,6 +8,8 @@
 @inject DnsData Data
 @inject ScriptService ScriptStore
 @inject StoreWatcher Watcher
+@inject SettingsService Settings
+@inject DnsServerHost Host
 @inject BrowserClock Clock
 @inject ToastService Toasts
 @inject IJSRuntime JS
@@ -18,8 +20,9 @@
     <div>
         <h1>Zones</h1>
         <p class="page-lead">
-            Zone files in the format of BIND. The server is the authority for a zone: it answers each name of the zone from the file, and a name
-            that the file does not have does not exist (<span class="mono">NXDOMAIN</span>). The upstream servers get no request for these names.
+            Zone files in the format of BIND, stored here or read from the disk of the server. The server is the authority for a zone: it answers
+            each name of the zone from the file, and a name that the file does not have does not exist (<span class="mono">NXDOMAIN</span>).
+            The upstream servers get no request for these names.
         </p>
     </div>
     <div class="page-actions">
@@ -92,6 +95,10 @@
                                 else if (!zone.Enabled)
                                 {
                                     <span class="badge badge-muted">Off</span>
+                                    @if (DiskZoneOf(row) is { } other)
+                                    {
+                                        <div class="cell-note" title="@other.Path">The file @System.IO.Path.GetFileName(other.Path) answers this zone</div>
+                                    }
                                 }
                                 else if (row.Check.Warnings.Count > 0)
                                 {
@@ -115,10 +122,187 @@
             </table>
         </div>
         <div class="card-foot">
-            <span>Changes apply at once. A record of the page Local DNS wins over a zone, and a zone wins over the blocking rules.</span>
+            <span>Changes apply at once. A record of the page Local DNS wins over a zone, and a zone wins over the blocking rules. A zone of this table wins over a file on disk with the same zone name.</span>
         </div>
     }
 </section>
+
+<section class="card">
+    <div class="card-head">
+        <h2>Zone files on disk</h2>
+        <span class="card-sub">Files on the disk of the server. The server reads them at start-up, and again when a file changes.</span>
+        <span class="spacer"></span>
+        @if (paths.Length > 0)
+        {
+            <button type="button" class="btn btn-sm" disabled="@(disk is null || busy)" title="Read the files again and show their state" @onclick="ReadAgainAsync"><Icon Name="refresh" /> Read again</button>
+        }
+        <button type="button" class="btn btn-sm" disabled="@(disk is null || busy)" @onclick="OpenPaths"><Icon Name="edit" /> Paths</button>
+    </div>
+    @if (disk is null)
+    {
+        <div class="card-body"><div class="skeleton" style="height:4rem"></div></div>
+    }
+    else if (paths.Length == 0)
+    {
+        <div class="card-body">
+            <p class="muted zone-disk-empty">
+                No path is set. Select <strong>Paths</strong> to give the full path of a zone file, or of a directory with zone files
+                (<span class="mono">*.zone</span>), for example the files of a BIND server.
+            </p>
+        </div>
+    }
+    else
+    {
+        @if (disk.Errors.Count > 0)
+        {
+            <div class="card-body zone-disk-errors">
+                @foreach (DnsZoneFileError error in disk.Errors)
+                {
+                    <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>Line @error.Line of the paths: @error.Message</span></div>
+                }
+            </div>
+        }
+        @if (disk.Files.Count == 0)
+        {
+            <div class="card-body"><p class="muted zone-disk-empty">The paths give no zone file. A directory gives only its files with the extension <span class="mono">.zone</span>.</p></div>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table class="table table-lg">
+                    <thead>
+                        <tr>
+                            <th>Zone</th>
+                            <th>File</th>
+                            <th class="num">Records</th>
+                            <th>Record types</th>
+                            <th class="num">Serial</th>
+                            <th>Status</th>
+                            <th>Changed</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (DiskZone file in disk.Files)
+                        {
+                            <tr @key="file.Path">
+                                <td class="cell-domain zone-name">
+                                    @(file.Check.Name.Length > 0 ? file.Check.Name : "–")
+                                    @if (NameSourceText(file.NameSource) is { } source)
+                                    {
+                                        <div class="cell-note">@source</div>
+                                    }
+                                </td>
+                                <td>
+                                    <span class="mono zone-file" title="@file.Path">@System.IO.Path.GetFileName(file.Path)</span>
+                                    @if (file.Includes > 0)
+                                    {
+                                        <div class="cell-note">includes @file.Includes @(file.Includes == 1 ? "file" : "files")</div>
+                                    }
+                                </td>
+                                <td class="num">@file.Check.Records.Count.ToString("N0")</td>
+                                <td>
+                                    <div class="chips zone-types">
+                                        @foreach ((string type, int count) in TypeCounts(file.Check).Take(MaxTypeBadges))
+                                        {
+                                            <span class="badge @TypeBadge(type)" title="@($"{count:N0} {type} {(count == 1 ? "record" : "records")}")">@type <span class="zone-count">@count.ToString("N0")</span></span>
+                                        }
+                                    </div>
+                                </td>
+                                <td class="num mono">@(file.Check.Serial?.ToString(CultureInfo.InvariantCulture) ?? "–")</td>
+                                <td>
+                                    @if (!file.Check.IsValid)
+                                    {
+                                        <span class="badge badge-blocked">Not served</span>
+                                        <div class="cell-error">@ErrorText(file.Check.Errors[0])</div>
+                                        @if (file.Check.Errors.Count > 1)
+                                        {
+                                            <div class="cell-note" title="@string.Join("\n", file.Check.Errors.Skip(1).Take(20).Select(ErrorText))">and @((file.Check.Errors.Count - 1).ToString("N0")) more</div>
+                                        }
+                                    }
+                                    else if (file.Check.Warnings.Count > 0)
+                                    {
+                                        <span class="badge badge-ok" title="@string.Join("\n", file.Check.Warnings)">Served</span>
+                                        <div class="cell-note">@file.Check.Warnings.Count @(file.Check.Warnings.Count == 1 ? "warning" : "warnings")</div>
+                                    }
+                                    else
+                                    {
+                                        <span class="badge badge-ok">Served</span>
+                                    }
+                                </td>
+                                <td class="nowrap">
+                                    @if (file.Changed is { } changed)
+                                    {
+                                        <span title="@Clock.Format(changed)">@BrowserClock.Relative(changed)</span>
+                                    }
+                                    else
+                                    {
+                                        <span>–</span>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+        <div class="card-foot">
+            <span>
+                This table shows the files as this computer has them now. The server looks at the files every @PollSeconds seconds
+                (<span class="setting-key">@UiConfigKeys.ZonePollSeconds</span>). In a cluster, each DNS server reads the paths on its own disk.
+            </span>
+        </div>
+    }
+</section>
+
+@if (editingPaths)
+{
+    <Modal Title="Paths of zone files on disk" OnClose="ClosePaths" CloseOnBackdrop="false" Wide="true">
+        <ChildContent>
+            <div class="field">
+                <label for="zone-paths">Paths</label>
+                <textarea id="zone-paths" class="textarea mono zone-paths" spellcheck="false" autocomplete="off" autocapitalize="off" @bind="pathsText" @bind:event="oninput"
+                          aria-describedby="zone-paths-hint" placeholder="@PathsExample"></textarea>
+                <div class="field-hint" id="zone-paths-hint">
+                    One entry for each line. <span class="setting-key">@UiConfigKeys.ZonePaths</span>
+                    <ul class="note-lines">
+                        <li><strong>A file:</strong> the full path of a zone file. The file gives its zone name with an <code>$ORIGIN</code> line or with a complete name in the SOA record. A file name such as <code>example.com.zone</code> gives the name too.</li>
+                        <li><strong>A file with its zone name:</strong> <code>zone=path</code>, as the <code>zone</code> statement of BIND gives it. Use this for a file such as <code>db.example.com</code> that starts with <code>@@ IN SOA</code>.</li>
+                        <li><strong>A directory:</strong> the full path of a directory. The server reads each file <code>*.zone</code> in it, and finds new files by itself.</li>
+                        <li>A line that starts with <code>#</code> is a comment. <code>$INCLUDE</code> works in these files.</li>
+                    </ul>
+                    The paths are paths on the computer of the DNS server. For a container, mount the directory into the container first.
+                </div>
+            </div>
+            @if (pathsError is not null)
+            {
+                <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>@pathsError</span></div>
+            }
+            @if (pathErrors.Count > 0)
+            {
+                <div class="table-wrap bulk-result">
+                    <table class="table table-compact">
+                        <thead>
+                            <tr><th class="right">Line</th><th>Error</th></tr>
+                        </thead>
+                        <tbody>
+                            @foreach (DnsZoneFileError error in pathErrors)
+                            {
+                                <tr>
+                                    <td class="right muted">@error.Line.ToString(CultureInfo.InvariantCulture)</td>
+                                    <td><span class="field-error">@error.Message</span></td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="ClosePaths">Cancel</button>
+            <button type="button" class="btn btn-primary" disabled="@busy" @onclick="SavePathsAsync">Save</button>
+        </Footer>
+    </Modal>
+}
 
 @if (editing is not null)
 {
@@ -221,6 +405,10 @@
     private const int MaxTypeBadges = 8;
     private const long MaxFileBytes = 4 * 1024 * 1024;
     private const string ZoneScript = BuiltInScripts.Prefix + "zones";
+    private const int MaxPathsLength = 16 * 1024;
+    private static readonly string PathsExample = OperatingSystem.IsWindows()
+        ? "C:\\zones\nexample.com=C:\\bind\\db.example.com"
+        : "/var/lib/zones\nexample.com=/etc/bind/db.example.com";
 
     /// <summary>A stored zone with the result of its check: what the server loads from it.</summary>
     private sealed record ZoneRow(LocalZone Zone, ZoneCheck Check);
@@ -233,6 +421,14 @@
     private LocalZone? editing, deleting;
     private ZoneCheck? editCheck;
     private ElementReference textInput;
+    // The files on disk: the stored setting, its files, and the form for the setting.
+    private DiskZones? disk;
+    private string paths = "", pathsText = "";
+    private string? pathsError;
+    private IReadOnlyList<DnsZoneFileError> pathErrors = [];
+    private bool editingPaths;
+
+    private int PollSeconds => Math.Clamp(Settings.GetInt32(UiConfigKeys.ZonePollSeconds, 5), 1, 3600);
 
     protected override async Task OnInitializedAsync()
     {
@@ -256,6 +452,8 @@
         }
         // New rows show the stored state of each switch.
         version++;
+        // The state of a file depends on the zones of this page: a zone of the page wins.
+        await LoadDiskAsync();
     }
 
     /// <summary>The zones need the built-in script "zones". Without it the page has no effect, and the user must know that.</summary>
@@ -278,7 +476,7 @@
 
     private void OnStoreChanged(string token)
     {
-        if (token == DnsSyncTokens.ForKeyValue(Data.Zones.StoreName)) _ = InvokeAsync(ReloadAsync);
+        if (token == DnsSyncTokens.ForKeyValue(Data.Zones.StoreName) || token == DnsSyncTokens.Config) _ = InvokeAsync(ReloadAsync);
         else if (token == DnsSyncTokens.Scripts) _ = InvokeAsync(async () =>
         {
             await ReadScriptAsync();
@@ -367,6 +565,98 @@
             deleting = null;
         }
         await LoadAsync();
+    }
+
+    // ----- Zone files on disk -----
+
+    /// <summary>The zone names that the script has from this page: a zone of the page wins over a file with the same name.</summary>
+    private List<DnsName> StoredNames() =>
+        [.. (zones ?? []).Where(row => row.Zone.Enabled && row.Check.IsValid && row.Check.Name.Length > 0).Select(row => DnsName.Parse(row.Check.Name))];
+
+    /// <summary>Reads the setting and the files of its paths. The files are read on another thread: they can be large.</summary>
+    private async Task LoadDiskAsync()
+    {
+        try
+        {
+            string text = (await Settings.GetAllAsync()).GetValueOrDefault(UiConfigKeys.ZonePaths, "").Trim();
+            List<DnsName> stored = StoredNames();
+            DiskZones result = await Task.Run(() => DnsData.ReadDiskZones(text, stored));
+            (paths, disk) = (text, result);
+        }
+        catch (Exception e)
+        {
+            (disk, loadError) = (disk ?? DiskZones.Empty, e.Message);
+        }
+    }
+
+    private async Task ReadAgainAsync()
+    {
+        if (busy) return;
+        busy = true;
+        try
+        {
+            await LoadAsync();
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private static string? NameSourceText(DnsZoneNameSource source) => source switch
+    {
+        DnsZoneNameSource.Caller => "name from the paths",
+        DnsZoneNameSource.File => "name from the file",
+        DnsZoneNameSource.FileName => "name from the file name",
+        _ => null,
+    };
+
+    /// <summary>The file on disk that answers a zone of this page that is off, or null.</summary>
+    private DiskZone? DiskZoneOf(ZoneRow row) =>
+        row.Zone.Enabled || disk is null ? null : disk.Files.FirstOrDefault(file => file.Check.IsValid && file.Check.Name == row.Check.Name);
+
+    private void OpenPaths()
+    {
+        (pathsText, pathsError, pathErrors, editingPaths) = (paths, null, [], true);
+    }
+
+    private void ClosePaths() => editingPaths = false;
+
+    private async Task SavePathsAsync()
+    {
+        if (busy) return;
+        busy = true;
+        (pathsError, pathErrors) = (null, []);
+        try
+        {
+            string text = string.Join('\n', pathsText.ReplaceLineEndings("\n").Split('\n').Select(line => line.Trim())).Trim();
+            if (text.Length > MaxPathsLength)
+            {
+                pathsError = $"The text has {text.Length:N0} characters. The limit is {MaxPathsLength:N0}.";
+                return;
+            }
+            List<DnsName> stored = StoredNames();
+            DiskZones result = await Task.Run(() => DnsData.ReadDiskZones(text, stored));
+            // A file with an error does not stop the save: the table shows it. A line that is not a path does.
+            if (result.Errors.Count > 0)
+            {
+                pathErrors = result.Errors;
+                return;
+            }
+            await Settings.SetAsync(UiConfigKeys.ZonePaths, text);
+            await Host.NotifyChangedAsync();
+            (paths, disk, editingPaths) = (text, result, false);
+            Toasts.Show(text.Length == 0 ? "The server reads no zone files from disk."
+                : $"The paths are saved. They give {result.Files.Count:N0} zone {(result.Files.Count == 1 ? "file" : "files")}.");
+        }
+        catch (Exception e)
+        {
+            pathsError = "The paths were not saved: " + e.Message;
+        }
+        finally
+        {
+            busy = false;
+        }
     }
 
     // ----- Add and edit -----

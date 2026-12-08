@@ -403,6 +403,7 @@ public sealed class AdminServiceTests
             await source.Data.Records.SaveAsync(new LocalRecord { Name = "nas.home.lan", Type = "A", Value = "192.168.1.10" });
             await source.Data.Zones.SaveAsync(new LocalZone { Name = "backup.test", Text = "@ 60 IN SOA ns hostmaster 1 60 60 60 60\nwww 60 IN A 192.0.2.7\n" });
             await source.Settings.SetAsync(UiConfigKeys.BlockingMode, "nxdomain");
+            await source.Settings.SetAsync(UiConfigKeys.ZonePaths, "/zones/of/the/source");
             await source.Settings.SetSecretAsync(UiConfigKeys.GoogleClientSecret, "not-for-the-file");
             await source.Settings.SetAsync(UiConfigKeys.GoogleClientId, "client-id");
             await source.Scripts.SaveAsync("custom", script, enabled: false, order: 250);
@@ -417,6 +418,7 @@ public sealed class AdminServiceTests
 
         BackupService.BackupFile file = BackupService.Read(json);
         Assert.AreEqual("nxdomain", file.Settings[UiConfigKeys.BlockingMode]);
+        Assert.AreEqual("/zones/of/the/source", file.Settings[UiConfigKeys.ZonePaths], "The paths of the zone files are a setting of the DNS server.");
         Assert.HasCount(1, file.Scripts);
         CollectionAssert.AreEqual(new[] { "builtin.ratelimit" }, file.DisabledBuiltIns);
 

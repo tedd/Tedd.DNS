@@ -291,6 +291,20 @@ public sealed record ZoneCheck(string Name, IReadOnlyList<DnsRecord> Records, IR
     public bool IsValid => Errors.Count == 0;
 }
 
+/// <summary>One zone file on the disk of this computer, as the built-in script "zones" loads it.</summary>
+/// <param name="Path">The full path of the file.</param>
+/// <param name="NameSource">Where the zone name came from: the list of paths, the file, or the file name.</param>
+/// <param name="Changed">The time of the last change of the file. Null: the file is not there.</param>
+/// <param name="Includes">The number of files that the file reads with <c>$INCLUDE</c>.</param>
+public sealed record DiskZone(string Path, ZoneCheck Check, DnsZoneNameSource NameSource, DateTimeOffset? Changed, int Includes);
+
+/// <summary>The zone files of the setting <see cref="UiConfigKeys.ZonePaths"/>.</summary>
+/// <param name="Errors">The lines of the setting that are not valid.</param>
+public sealed record DiskZones(IReadOnlyList<DnsZoneFileError> Errors, IReadOnlyList<DiskZone> Files)
+{
+    public static DiskZones Empty { get; } = new([], []);
+}
+
 /// <summary>One kind of <see cref="IEntity"/> in one key-value store.</summary>
 public sealed class EntityStore<T>(IDnsIoModule io, string store) where T : class, IEntity
 {
@@ -545,28 +559,30 @@ public sealed class DnsData(IDnsIoModule io, DnsServerHost host)
         // Not all storage modules can hold this character.
         if (text.Contains('\0')) return Failed("", "The text has a character with the code 0. It is not a zone file.");
 
-        DnsName origin;
+        DnsName? origin = null;
         if (name.Length > 0)
         {
             if (NormalizeZoneName(name) is not { } normal) return Failed("", "Enter a zone name such as example.com or 1.168.192.in-addr.arpa.");
             origin = DnsName.Parse(normal);
         }
-        else
-        {
-            // The file names the zone if it has an $ORIGIN line before the SOA record, or a complete name in the SOA record.
-            if (DnsZoneFile.Parse(text).Soa is not { Name.IsRoot: false } first || NormalizeZoneName(first.Name.ToString()) is null)
-                return Failed("", "Enter the zone name. The file does not give it: there is no $ORIGIN line before the SOA record, and the SOA record has no complete name.");
-            origin = first.Name;
-        }
-        string zone = origin.ToLowerInvariant().ToString(trailingDot: false);
+        // DnsZoneFile.ParseZone is what the script calls: the page and the server have the same rules.
+        DnsZoneFile file = DnsZoneFile.ParseZone(text, origin);
+        if (file.NameSource == DnsZoneNameSource.None)
+            return Failed("", "Enter the zone name. The file does not give it: there is no $ORIGIN line before the SOA record, and the SOA record has no complete name.");
+        return Describe(file);
+    }
 
-        DnsZoneFile file = DnsZoneFile.Parse(text, origin);
-        var errors = new List<DnsZoneFileError>(file.Errors);
+    /// <summary>
+    /// The description of a zone file that <see cref="DnsZoneFile.ParseZone"/> or <see cref="DnsZoneFile.Load"/> read: its
+    /// errors, the records that the server answers, and warnings for the parts that the server ignores.
+    /// </summary>
+    public static ZoneCheck Describe(DnsZoneFile file)
+    {
+        DnsName origin = file.Origin;
+        string zone = file.NameSource == DnsZoneNameSource.None ? "" : origin.ToLowerInvariant().ToString(trailingDot: false);
         var warnings = new List<string>();
         List<DnsRecord> records = [.. file.Records.Where(r => r.Class == DnsClass.IN && r.Name.IsSubdomainOf(origin))];
-        List<DnsRecord> soa = [.. records.Where(r => r.Type == DnsRecordType.SOA && r.Name == origin)];
-        if (soa.Count == 0 && file.Success) errors.Add(new DnsZoneFileError(0, $"The zone has no SOA record for {zone}. A zone file starts with this record."));
-        if (soa.Count > 1) errors.Add(new DnsZoneFileError(0, $"The zone has {soa.Count} SOA records for {zone}. It must have one."));
+        DnsRecord? soa = zone.Length == 0 ? null : records.Find(r => r.Type == DnsRecordType.SOA && r.Name == origin);
 
         int otherClass = file.Records.Count(r => r.Class != DnsClass.IN);
         if (otherClass > 0) warnings.Add($"{otherClass:N0} {(otherClass == 1 ? "record has" : "records have")} a class that is not IN. The server ignores them.");
@@ -575,7 +591,31 @@ public sealed class DnsData(IDnsIoModule io, DnsServerHost host)
             warnings.Add($"{outside.Count:N0} {(outside.Count == 1 ? "record is" : "records are")} not in the zone {zone}, for example {outside[0].Name.ToString(true)} The server ignores them.");
         foreach (IGrouping<DnsName, DnsRecord> group in records.GroupBy(r => r.Name).Where(g => g.Any(r => r.Type == DnsRecordType.CNAME) && g.Any(r => r.Type != DnsRecordType.CNAME)).Take(5))
             warnings.Add($"{group.Key.ToString(true)} has a CNAME record and other records. The server answers only the CNAME record.");
-        return new ZoneCheck(zone, records, errors, warnings, soa.Count > 0 ? ((SoaRecordData)soa[0].Data).Serial : null);
+        return new ZoneCheck(zone, records, file.Errors, warnings, (soa?.Data as SoaRecordData)?.Serial);
+    }
+
+    /// <summary>
+    /// Reads the zone files of a list of paths (the setting <see cref="UiConfigKeys.ZonePaths"/>) from the disk of this
+    /// computer, as the built-in script "zones" does. This reads and parses each file: do not call it on a request path.
+    /// </summary>
+    /// <param name="stored">The zone names that the script has from the page Zones. A zone of the page wins over a file.</param>
+    public static DiskZones ReadDiskZones(string? paths, IEnumerable<DnsName> stored)
+    {
+        if (string.IsNullOrWhiteSpace(paths)) return DiskZones.Empty;
+        DnsZoneFileSet set = DnsZoneFileSet.Load(paths, stored);
+        return new DiskZones(set.Errors, [.. set.Files.Select(file => new DiskZone(file.Path!, Describe(file), file.NameSource, GetFileTime(file.Path!), Math.Max(0, file.Files.Count - 1)))]);
+    }
+
+    private static DateTimeOffset? GetFileTime(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero) : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     // ----- Compilation into the runtime stores -----

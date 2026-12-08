@@ -12,7 +12,7 @@ public sealed record SettingsKeyInfo(string Key, string Description, string Defa
 /// <summary>The known configuration keys, for the page that shows all settings.</summary>
 public static class SettingsCatalog
 {
-    private const string SystemPage = "settings", DnsPage = "settings/dns", BlockingPage = "settings/blocking", PrivacyPage = "settings/privacy", SignInPage = "settings/signin", CertificatePage = "settings/certificate";
+    private const string SystemPage = "settings", DnsPage = "settings/dns", BlockingPage = "settings/blocking", PrivacyPage = "settings/privacy", SignInPage = "settings/signin", CertificatePage = "settings/certificate", ZonesPage = "zones";
 
     public static IReadOnlyList<SettingsKeyInfo> All { get; } =
     [
@@ -38,6 +38,8 @@ public static class SettingsCatalog
         new(UiConfigKeys.ConditionalForwarding, "Conditional forwarding: one rule for each line, \"domain=server[,server]\". A line that starts with \"#\" is a comment.", "(none)", DnsPage, "DNS"),
         new(UiConfigKeys.RateLimitCount, "The largest number of requests of one client in each time window. 0 turns the limit off.", "0", DnsPage, "DNS"),
         new(UiConfigKeys.RateLimitSeconds, "The length of the rate limit window in seconds (1 to 86400).", "60", DnsPage, "DNS"),
+        new(UiConfigKeys.ZonePaths, "Zone files on the disk of the server, one entry for each line: the full path of a zone file, \"zone=path\" to give the zone name of a file, or the full path of a directory, of which each file \"*.zone\" is read. A line that starts with \"#\" is a comment.", "(none)", ZonesPage, "Zones"),
+        new(UiConfigKeys.ZonePollSeconds, "The time in seconds between two looks at the zone files on disk (1 to 3600). A file that changed is read again after the second look. Only this page changes the key.", "5", ZonesPage, "Zones"),
         new(UiConfigKeys.GoogleEnabled, "\"true\" or \"false\": sign-in through Google.", "false", SignInPage, "Sign-in"),
         new(UiConfigKeys.GoogleClientId, "The client ID of the Google OAuth client.", "(none)", SignInPage, "Sign-in"),
         new(UiConfigKeys.GoogleClientSecret, "The client secret of the Google OAuth client, encrypted.", "(none)", SignInPage, "Sign-in", Secret: true),

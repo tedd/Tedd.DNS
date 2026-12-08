@@ -264,7 +264,7 @@ public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost h
     private const string ProductName = "Tedd.DNS";
 
     // The settings that the file can carry. Secrets and the certificate are not in this list.
-    private static readonly string[] SettingPrefixes = ["server.listen", "server.doh", "server.upstreams", "server.syncSeconds", "server.unhandled", "cache.", "log.", "blocking.", "forward.", "ratelimit.", "lists."];
+    private static readonly string[] SettingPrefixes = ["server.listen", "server.doh", "server.upstreams", "server.syncSeconds", "server.unhandled", "cache.", "log.", "blocking.", "forward.", "ratelimit.", "lists.", "zones."];
 
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() }, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
 

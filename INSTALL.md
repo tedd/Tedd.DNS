@@ -272,6 +272,8 @@ The log shows the setup key. Continue with the [first-time setup](#first-time-se
 - The store is `/data/tedd-dns.db` on the volume `tedd-dns-data`. The process runs as the user `app` (UID 1654), not
   as root. If you mount a host folder in place of a named volume, give it to that user: `sudo chown 1654 /srv/tedd-dns`.
 - For DNS over TLS, add `-p 853:853` and a `tls://*:853` listen endpoint in **Settings > System**.
+- For [zone files on disk](#zone-files-on-disk), mount the folder into the container, for example
+  `-v /srv/zones:/zones:ro`, and give the path `/zones` on the page **Zones**.
 
 ### Docker Compose
 
@@ -479,7 +481,34 @@ nslookup example.com 192.168.1.2
 
 The request then shows in the query log of the web interface.
 
-## Update, backup, and problems
+## Zone files on disk
+
+The server can answer zone files in BIND format that are on its disk. Open **Zones**, select **Paths**, and write one
+entry for each line:
+
+```
+# All files *.zone of a folder. The file name gives the zone name if the file does not.
+/etc/tedd-dns/zones
+# One file that gives its zone name with $ORIGIN or with a complete name in the SOA record.
+/etc/tedd-dns/example.net.zone
+# One file with its zone name, as the zone statement of BIND gives it.
+example.com=/etc/bind/db.example.com
+```
+
+- Each path must be a full path on the computer of the DNS server. In a cluster, each DNS server reads the paths on
+  its own disk.
+- The server does not guess the zone name of a file such as `db.example.com` that starts with `@ IN SOA`. Give the
+  name with `zone=path`.
+- The server reads the files at start-up. It looks at them again every 5 seconds (the setting `zones.pollSeconds`),
+  and reads them again when a file changed and the next look shows the same file. A folder shows new files by itself.
+- `$INCLUDE file [origin]` works in these files. A relative file name is relative to the folder of the file that has
+  the line; BIND uses its working directory. The origin and the last owner name get their values back after the
+  included file, as in BIND 9.
+- A zone of the table **Zones** wins over a file with the same zone name. If two files give the same zone, the first
+  one wins. The page shows each file that the server does not use, with the cause.
+- A file with an error is not served: the server stops answering its zone, and the requests for these names go to
+  the upstream servers, until the file is correct. The page shows the errors with their line numbers.
+- The backup holds the paths, not the files.
 
 **Update.** Make a backup first.
 

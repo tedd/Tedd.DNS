@@ -1,7 +1,12 @@
 // @order 12
-// Built-in: answers from the zones of the web interface (key-value store "rt.zones": zone name → zone file in the
-// format of BIND). At startup, and when the store changes, DnsZoneFile parses each zone file, and the records go into
-// a lookup table in memory. The server is the authority for each name in a zone:
+// Built-in: answers from zone files in the format of BIND. The zones come from two places:
+//   - the page Zones of the web interface (key-value store "rt.zones": zone name -> zone file);
+//   - files on the disk of this server (setting "zones.paths": one full path of a file or of a directory for each line,
+//     or "zone=path" to give the zone name of a file; a directory gives its files "*.zone").
+// At startup, and when the store, the setting, or a file changes, DnsZoneFile parses each zone file, and the records go
+// into a lookup table in memory. The script looks at the files each "zones.pollSeconds" seconds (default 5) and reads
+// them again when two looks in sequence show the same change. A zone of the page wins over a file with the same name.
+// The server is the authority for each name in a zone:
 //   - a name that the zone does not have gets NXDOMAIN with the SOA record, and the request does not go upstream;
 //   - a wildcard record ("*.example.com") answers the names below it that the zone does not have;
 //   - a delegation (NS records below the zone name) gives a referral to the name servers of the delegation;
@@ -9,7 +14,7 @@
 // A zone file with an error is not loaded: a zone with missing records would give wrong NXDOMAIN answers.
 public sealed class Zones : DnsScript
 {
-    private const string Store = "rt.zones";
+    private const string Store = "rt.zones", PathsKey = "zones.paths", PollKey = "zones.pollSeconds", Timer = "files";
 
     /// <summary>One zone in memory. Each key is a name in lower case without the last period, as DnsScriptRequest.QuestionName gives it.</summary>
     private sealed class Zone(string key, DnsRecord negativeSoa)
@@ -61,17 +66,52 @@ public sealed class Zones : DnsScript
 
     private IKeyValueStore _store = null!;
     private volatile Dictionary<string, Zone> _zones = new(StringComparer.Ordinal);
+    private readonly Lock _gate = new();
+    // The files of the last read, and the state of the disk that the last look showed if it was not that of the last read.
+    private DnsZoneFileSet? _files;
+    private string _paths = "";
+    private string? _changed;
+    private int _pollSeconds;
 
     public override async ValueTask StartupAsync(CancellationToken cancellationToken)
     {
         _store = await Host.GetStoreAsync(Store, cancellationToken);
+        ReadConfig();
         Build();
+    }
+
+    /// <summary>Reads the settings. True: the list of paths changed.</summary>
+    private bool ReadConfig()
+    {
+        string paths = Host.Config.Get(PathsKey, "").Trim();
+        int pollSeconds = Math.Clamp(Host.Config.GetInt32(PollKey, 5), 1, 3600);
+        bool changed = paths != _paths;
+        if (changed || pollSeconds != _pollSeconds)
+        {
+            // Without paths there is nothing to look at.
+            if (paths.Length == 0) Host.Timers.Remove(Timer);
+            else Host.Timers.Add(Timer, TimeSpan.FromSeconds(pollSeconds));
+        }
+        (_paths, _pollSeconds) = (paths, pollSeconds);
+        return changed;
     }
 
     public override ValueTask OnSyncAsync(DnsSyncEvent syncEvent, CancellationToken cancellationToken)
     {
-        // StartupAsync has read the store already when the server reports the tokens at startup.
-        if (!syncEvent.IsStartup && syncEvent.IsKeyValueStore(Store)) Build();
+        // StartupAsync has read the store and the settings already when the server reports the tokens at startup.
+        if (syncEvent.IsStartup) return default;
+        if (syncEvent.IsKeyValueStore(Store) || (syncEvent.Token == "config" && ReadConfig())) Build();
+        return default;
+    }
+
+    public override ValueTask OnTimerAsync(IDnsScriptTimer timer, CancellationToken cancellationToken)
+    {
+        if (_files is not { } files) return default;
+        string now = files.ReadSignature();
+        if (now == files.Signature) _changed = null;
+        // A program can be in the middle of writing a file. The files are read when the next look shows the same state.
+        else if (now != _changed) _changed = now;
+        else Build();
         return default;
     }
 
@@ -79,44 +119,67 @@ public sealed class Zones : DnsScript
 
     private void Build()
     {
-        var zones = new Dictionary<string, Zone>(StringComparer.Ordinal);
-        int count = 0;
-        foreach (KeyValuePair<string, string> pair in _store.GetAll())
+        lock (_gate)
         {
-            if (!DnsName.TryParse(pair.Key, out DnsName origin) || origin.IsRoot)
+            var zones = new Dictionary<string, Zone>(StringComparer.Ordinal);
+            var names = new List<DnsName>();
+            int count = 0;
+            foreach (KeyValuePair<string, string> pair in _store.GetAll())
             {
-                Host.Trace($"The zone '{pair.Key}' is not loaded: the key is not a zone name.");
-                continue;
+                if (!DnsName.TryParse(pair.Key, out DnsName origin))
+                {
+                    Host.Trace($"The zone '{pair.Key}' is not loaded: the key is not a zone name.");
+                    continue;
+                }
+                DnsZoneFile file = DnsZoneFile.ParseZone(pair.Value, origin);
+                if (!file.Success)
+                {
+                    Host.Trace($"The zone '{pair.Key}' is not loaded: {file.Errors.Count} error(s). {file.Errors[0]}");
+                    continue;
+                }
+                count += Add(zones, file);
+                names.Add(file.Origin);
             }
-            DnsZoneFile file = DnsZoneFile.Parse(pair.Value, origin);
-            if (!file.Success)
+
+            // The files on disk. A zone of the store wins: the file of the same zone gets an error.
+            DnsZoneFileSet? files = _paths.Length == 0 ? null : DnsZoneFileSet.Load(_paths, names);
+            if (files is not null)
             {
-                Host.Trace($"The zone '{pair.Key}' is not loaded: {file.Errors.Count} error(s). {file.Errors[0]}");
-                continue;
+                foreach (DnsZoneFileError error in files.Errors) Host.Trace($"The setting {PathsKey}, line {error.Line}: {error.Message}");
+                foreach (DnsZoneFile file in files.Files)
+                {
+                    if (file.Success) count += Add(zones, file);
+                    else Host.Trace($"The zone file '{file.Path}' is not loaded: {file.Errors.Count} error(s). {file.Errors[0]}");
+                }
             }
-            DnsRecord? soa = file.Records.FirstOrDefault(r => r.Type == DnsRecordType.SOA && r.Class == DnsClass.IN && r.Name == origin);
-            if (soa is null)
-            {
-                Host.Trace($"The zone '{pair.Key}' is not loaded: it has no SOA record for the zone name.");
-                continue;
-            }
-            string key = Key(origin);
-            var zone = new Zone(key, new DnsRecord(soa.Name, Math.Min(soa.Ttl, ((SoaRecordData)soa.Data).Minimum), soa.Data));
-            // Records of another class or with an owner name outside the zone are not part of the zone.
-            foreach (IGrouping<string, DnsRecord> group in file.Records.Where(r => r.Class == DnsClass.IN && r.Name.IsSubdomainOf(origin)).GroupBy(r => Key(r.Name), StringComparer.Ordinal))
-            {
-                DnsRecord[] records = [.. group];
-                DnsName name = records[0].Name;
-                zone.Records[group.Key] = records;
-                count += records.Length;
-                if (name.IsWildcard) zone.Wildcards[Key(name.GetParent())] = records;
-                if (group.Key != key && Array.Exists(records, r => r.Type == DnsRecordType.NS)) zone.Cuts.Add(group.Key);
-                for (; zone.Names.Add(Key(name)) && name != origin; name = name.GetParent()) { }
-            }
-            zones[key] = zone;
+            (_files, _changed) = (files, null);
+            _zones = zones;
+            if (zones.Count > 0) Host.Trace($"Loaded {zones.Count} zone(s) with {count} records.");
         }
-        _zones = zones;
-        if (zones.Count > 0) Host.Trace($"Loaded {zones.Count} zone(s) with {count} records.");
+    }
+
+    /// <summary>Adds a zone file without errors to the table. Returns the number of its records.</summary>
+    private static int Add(Dictionary<string, Zone> zones, DnsZoneFile file)
+    {
+        DnsName origin = file.Origin;
+        // DnsZoneFile.ParseZone and DnsZoneFile.Load make sure that the zone has this record.
+        DnsRecord soa = file.Records.First(r => r.Type == DnsRecordType.SOA && r.Class == DnsClass.IN && r.Name == origin);
+        string key = Key(origin);
+        var zone = new Zone(key, new DnsRecord(soa.Name, Math.Min(soa.Ttl, ((SoaRecordData)soa.Data).Minimum), soa.Data));
+        int count = 0;
+        // Records of another class or with an owner name outside the zone are not part of the zone.
+        foreach (IGrouping<string, DnsRecord> group in file.Records.Where(r => r.Class == DnsClass.IN && r.Name.IsSubdomainOf(origin)).GroupBy(r => Key(r.Name), StringComparer.Ordinal))
+        {
+            DnsRecord[] records = [.. group];
+            DnsName name = records[0].Name;
+            zone.Records[group.Key] = records;
+            count += records.Length;
+            if (name.IsWildcard) zone.Wildcards[Key(name.GetParent())] = records;
+            if (group.Key != key && Array.Exists(records, r => r.Type == DnsRecordType.NS)) zone.Cuts.Add(group.Key);
+            for (; zone.Names.Add(Key(name)) && name != origin; name = name.GetParent()) { }
+        }
+        zones[key] = zone;
+        return count;
     }
 
     /// <summary>The zone of the name: the zone with the longest name that the name is equal to or below.</summary>

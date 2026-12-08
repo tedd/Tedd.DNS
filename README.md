@@ -162,8 +162,9 @@ your lists, and shows what happens. Its logic is a set of C# scripts that you ca
   expressions as entries. Each list has its own download interval, and in a cluster one server downloads a list for all
   servers. Exact and regular-expression rules, groups of clients with their own rules, and a pause switch.
 - **Local DNS.** Records for the devices of your network, with zone-file import and export.
-- **Zones.** Zone files in BIND format, which you upload or write in the browser. The server answers the names of a
-  zone as its authority: records, wildcards, delegations, and the SOA record for a name that does not exist.
+- **Zones.** Zone files in BIND format, which you upload or write in the browser, or which the server reads from
+  paths on its disk at start-up and again when a file changes. The server answers the names of a zone as its
+  authority: records, wildcards, delegations, and the SOA record for a name that does not exist.
 - **Dashboard and query log.** Live statistics, search, and one-click allow or block from the log.
 - **C# scripts.** Each request runs through scripts with a request object and a response object, in the manner of
   Varnish VCL. The built-in scripts are visible but not editable; you can clone them or turn them off. The editor is
