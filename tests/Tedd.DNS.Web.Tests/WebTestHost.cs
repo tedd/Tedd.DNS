@@ -51,7 +51,10 @@ internal sealed class WebTestHost : IAsyncDisposable
         Scripts = new ScriptService(Io, Host);
     }
 
-    public static async Task<WebTestHost> StartAsync(params (string Key, string Value)[] config)
+    public static Task<WebTestHost> StartAsync(params (string Key, string Value)[] config) => StartAsync(null, config);
+
+    /// <param name="prepare">Runs before the DNS server starts: for data that must be in the store when the scripts start.</param>
+    public static async Task<WebTestHost> StartAsync(Func<WebTestHost, Task>? prepare, params (string Key, string Value)[] config)
     {
         var host = new WebTestHost();
         await host.Io.SetConfigAsync(DnsConfigKeys.Upstreams, host.UpstreamEndPoint.ToString());
@@ -60,6 +63,7 @@ internal sealed class WebTestHost : IAsyncDisposable
         foreach ((string key, string value) in config) await host.Io.SetConfigAsync(key, value);
         await host.Watcher.PollAsync();
         await host.Settings.GetAllAsync();
+        if (prepare is not null) await prepare(host);
         await host.Host.StartAsync(CancellationToken.None);
         Assert.IsNull(host.Server.ListenerError, host.Server.ListenerError);
         foreach (ScriptStatus status in host.Server.GetScriptStatus())

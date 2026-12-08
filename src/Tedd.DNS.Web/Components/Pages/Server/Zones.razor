@@ -1,0 +1,529 @@
+@page "/zones"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@implements IDisposable
+
+@using System.Globalization
+@using System.Text
+
+@inject DnsData Data
+@inject ScriptService ScriptStore
+@inject StoreWatcher Watcher
+@inject BrowserClock Clock
+@inject ToastService Toasts
+@inject IJSRuntime JS
+
+<PageTitle>Zones · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Zones</h1>
+        <p class="page-lead">
+            Zone files in the format of BIND. The server is the authority for a zone: it answers each name of the zone from the file, and a name
+            that the file does not have does not exist (<span class="mono">NXDOMAIN</span>). The upstream servers get no request for these names.
+        </p>
+    </div>
+    <div class="page-actions">
+        <button type="button" class="btn btn-primary" disabled="@(zones is null)" @onclick="OpenAdd"><Icon Name="plus" /> Add zone</button>
+    </div>
+</header>
+
+@if (loadError is not null)
+{
+    <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>The zones could not be read: @loadError</span></div>
+}
+@if (scriptNotice is not null)
+{
+    <div class="alert alert-warn" role="status">
+        <Icon Name="alert" />
+        <span>@scriptNotice The server does not answer the zones of this page. <a href="scripts?script=@ZoneScript">Open the script</a></span>
+    </div>
+}
+
+<section class="card">
+    @if (zones is null)
+    {
+        <div class="card-body"><div class="skeleton" style="height:8rem"></div></div>
+    }
+    else if (zones.Count == 0)
+    {
+        <EmptyState Icon="database" Title="No zone yet" Text="Add a zone to answer a full domain from a zone file, for example a file from a BIND server. For some names of devices, the page Local DNS is easier.">
+            <button type="button" class="btn btn-primary" @onclick="OpenAdd"><Icon Name="plus" /> Add zone</button>
+        </EmptyState>
+    }
+    else
+    {
+        <div class="table-wrap">
+            <table class="table table-lg">
+                <thead>
+                    <tr>
+                        <th class="cell-switch">On</th>
+                        <th>Zone</th>
+                        <th class="num">Records</th>
+                        <th>Record types</th>
+                        <th class="num">Serial</th>
+                        <th>Status</th>
+                        <th>Changed</th>
+                        <th><span class="sr-only">Actions</span></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (ZoneRow row in zones)
+                    {
+                        LocalZone zone = row.Zone;
+                        <tr class="@(zone.Enabled ? "" : "row-disabled")" @key="(zone.Id, version)">
+                            <td class="cell-switch"><Toggle Value="zone.Enabled" ValueChanged="value => SetEnabledAsync(zone, value)" Disabled="busy" Label="@($"The zone {zone.Name} is on")" /></td>
+                            <td class="cell-domain zone-name">@zone.Name</td>
+                            <td class="num">@row.Check.Records.Count.ToString("N0")</td>
+                            <td>
+                                <div class="chips zone-types">
+                                    @foreach ((string type, int count) in TypeCounts(row.Check).Take(MaxTypeBadges))
+                                    {
+                                        <span class="badge @TypeBadge(type)" title="@($"{count:N0} {type} {(count == 1 ? "record" : "records")}")">@type <span class="zone-count">@count.ToString("N0")</span></span>
+                                    }
+                                </div>
+                            </td>
+                            <td class="num mono">@(row.Check.Serial?.ToString(CultureInfo.InvariantCulture) ?? "–")</td>
+                            <td>
+                                @if (!row.Check.IsValid)
+                                {
+                                    <span class="badge badge-blocked">Not served</span>
+                                    <div class="cell-error">@ErrorText(row.Check.Errors[0])</div>
+                                }
+                                else if (!zone.Enabled)
+                                {
+                                    <span class="badge badge-muted">Off</span>
+                                }
+                                else if (row.Check.Warnings.Count > 0)
+                                {
+                                    <span class="badge badge-ok" title="@string.Join("\n", row.Check.Warnings)">Served</span>
+                                    <div class="cell-note">@row.Check.Warnings.Count @(row.Check.Warnings.Count == 1 ? "warning" : "warnings")</div>
+                                }
+                                else
+                                {
+                                    <span class="badge badge-ok">Served</span>
+                                }
+                            </td>
+                            <td class="nowrap"><span title="@Clock.Format(zone.UpdatedAt)">@BrowserClock.Relative(zone.UpdatedAt)</span></td>
+                            <td class="actions">
+                                <button type="button" class="btn btn-ghost btn-sm btn-icon" title="Edit" aria-label="@($"Edit the zone {zone.Name}")" @onclick="() => OpenEdit(zone)"><Icon Name="edit" /></button>
+                                <button type="button" class="btn btn-ghost btn-sm btn-icon" title="Save the zone file" aria-label="@($"Save the zone file of {zone.Name}")" @onclick="() => DownloadAsync(zone)"><Icon Name="download" /></button>
+                                <button type="button" class="btn btn-ghost btn-sm btn-icon" title="Delete" aria-label="@($"Delete the zone {zone.Name}")" @onclick="() => deleting = zone"><Icon Name="trash" /></button>
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+        <div class="card-foot">
+            <span>Changes apply at once. A record of the page Local DNS wins over a zone, and a zone wins over the blocking rules.</span>
+        </div>
+    }
+</section>
+
+@if (editing is not null)
+{
+    <Modal Title="@(editing.Id.Length == 0 ? "Add zone" : $"Edit the zone {editing.Name}")" OnClose="CloseEdit" CloseOnBackdrop="false" Wide="true">
+        <ChildContent>
+            <div class="field-row">
+                <div class="field">
+                    <label for="zone-name">Zone name <span class="optional">optional</span></label>
+                    <input id="zone-name" class="input mono" autocomplete="off" spellcheck="false" placeholder="example.com" @bind="editName" @bind:event="oninput" aria-describedby="zone-name-hint" />
+                    <p class="field-hint" id="zone-name-hint">The domain of the zone, as in the <code>zone</code> statement of BIND. Without a name, the page uses the name of the SOA record.</p>
+                </div>
+                <div class="field">
+                    <label for="zone-file">Load a file</label>
+                    <div class="settings-file">
+                        <InputFile @key="fileKey" id="zone-file" OnChange="OnFileAsync" accept=".zone,.db,.txt,.hosts,text/plain" disabled="@busy" aria-describedby="zone-file-hint" />
+                    </div>
+                    <p class="field-hint" id="zone-file-hint">
+                        @if (reading)
+                        {
+                            <span class="spinner"></span> <span>The file is read.</span>
+                        }
+                        else
+                        {
+                            <span>A zone file of up to @(MaxFileBytes / (1024 * 1024)) MB. Its text replaces the text below.</span>
+                        }
+                    </p>
+                </div>
+            </div>
+            <div class="field">
+                <div class="zone-label">
+                    <label for="zone-text">Zone file</label>
+                    @if (editing.Id.Length == 0)
+                    {
+                        <button type="button" class="btn btn-ghost btn-sm" disabled="@busy" @onclick="InsertExample">Insert an example</button>
+                    }
+                </div>
+                <textarea @key="textVersion" id="zone-text" class="textarea mono zone-text" spellcheck="false" autocomplete="off" autocapitalize="off" @ref="textInput" value="@editText" aria-describedby="zone-text-hint"
+                          placeholder="@("$ORIGIN example.com.\n$TTL 1h\n@    IN SOA ns1 hostmaster ( 1 1d 2h 4w 1h )\n     IN NS  ns1\nns1  IN A   192.0.2.1\nwww  IN A   192.0.2.10")"></textarea>
+                <p class="field-hint" id="zone-text-hint">
+                    The file must have one SOA record for the zone name. Supported: <code>$ORIGIN</code>, <code>$TTL</code>, <code>$GENERATE</code>, <code>@@</code>, relative names,
+                    parentheses, comments after <code>;</code>, and times such as <code>1h</code> or <code>2w</code>. Not supported: <code>$INCLUDE</code>.
+                </p>
+            </div>
+            @if (editError is not null)
+            {
+                <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>@editError</span></div>
+            }
+            @if (editCheck is not null)
+            {
+                <p role="status">
+                    <span class="badge @(editCheck.IsValid ? "badge-ok" : "badge-blocked")">@(editCheck.IsValid ? "The zone file is valid" : $"{editCheck.Errors.Count:N0} {(editCheck.Errors.Count == 1 ? "error" : "errors")}")</span>
+                    @if (editCheck.Name.Length > 0)
+                    {
+                        <span class="badge badge-muted">Zone @editCheck.Name</span>
+                    }
+                    <span class="badge badge-muted">@editCheck.Records.Count.ToString("N0") @(editCheck.Records.Count == 1 ? "record" : "records")</span>
+                    @foreach ((string type, int count) in TypeCounts(editCheck).Take(MaxTypeBadges))
+                    {
+                        <span class="badge @TypeBadge(type)">@type <span class="zone-count">@count.ToString("N0")</span></span>
+                    }
+                </p>
+                @if (editCheck.Errors.Count > 0)
+                {
+                    <div class="table-wrap bulk-result">
+                        <table class="table table-compact">
+                            <thead>
+                                <tr><th class="right">Line</th><th>Error</th></tr>
+                            </thead>
+                            <tbody>
+                                @foreach (DnsZoneFileError error in editCheck.Errors)
+                                {
+                                    <tr>
+                                        <td class="right muted">@(error.Line > 0 ? error.Line.ToString(CultureInfo.InvariantCulture) : "–")</td>
+                                        <td><span class="field-error">@error.Message</span></td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                }
+                @foreach (string warning in editCheck.Warnings)
+                {
+                    <div class="alert alert-warn" role="status"><Icon Name="alert" /><span>@warning</span></div>
+                }
+            }
+        </ChildContent>
+        <Footer>
+            <button type="button" class="btn btn-ghost" @onclick="CloseEdit">Cancel</button>
+            <button type="button" class="btn" disabled="@busy" @onclick="CheckAsync">Check the file</button>
+            <button type="button" class="btn btn-primary" disabled="@busy" @onclick="SaveAsync">@(editing.Id.Length == 0 ? "Add zone" : "Save")</button>
+        </Footer>
+    </Modal>
+}
+
+<ConfirmDialog Open="@(deleting is not null)" Title="Delete the zone?" ConfirmText="Delete" Danger="true" Busy="busy"
+               Message="@(deleting is null ? null : $"The server stops answering the names of {deleting.Name} at once. Requests for them go to the upstream servers again. The zone file is deleted.")"
+               OnConfirm="DeleteAsync" OnCancel="() => deleting = null" />
+
+@code {
+    private const int MaxTypeBadges = 8;
+    private const long MaxFileBytes = 4 * 1024 * 1024;
+    private const string ZoneScript = BuiltInScripts.Prefix + "zones";
+
+    /// <summary>A stored zone with the result of its check: what the server loads from it.</summary>
+    private sealed record ZoneRow(LocalZone Zone, ZoneCheck Check);
+
+    private List<ZoneRow>? zones;
+    private string? loadError, scriptNotice, editError;
+    private string editName = "", editText = "";
+    private int version, textVersion, fileKey;
+    private bool busy, reading;
+    private LocalZone? editing, deleting;
+    private ZoneCheck? editCheck;
+    private ElementReference textInput;
+
+    protected override async Task OnInitializedAsync()
+    {
+        Watcher.Changed += OnStoreChanged;
+        Clock.Changed += OnClockChanged;
+        await LoadAsync();
+        await ReadScriptAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        try
+        {
+            List<LocalZone> stored = await Data.Zones.GetAllAsync();
+            zones = [.. stored.OrderBy(z => z.Name, StringComparer.OrdinalIgnoreCase).Select(z => new ZoneRow(z, DnsData.CheckZone(z.Name, z.Text)))];
+            loadError = null;
+        }
+        catch (Exception e)
+        {
+            loadError = e.Message;
+        }
+        // New rows show the stored state of each switch.
+        version++;
+    }
+
+    /// <summary>The zones need the built-in script "zones". Without it the page has no effect, and the user must know that.</summary>
+    private async Task ReadScriptAsync()
+    {
+        try
+        {
+            ScriptInfo? script = await ScriptStore.GetAsync(ZoneScript);
+            scriptNotice = script is null ? $"The built-in script {ZoneScript} is not in the store."
+                : !script.Source.Enabled ? $"The built-in script {ZoneScript} is turned off."
+                : script.Status is { Loaded: false } ? $"The built-in script {ZoneScript} did not load."
+                : null;
+        }
+        catch (Exception)
+        {
+            // The store is not available at this moment. The page works without the notice.
+            scriptNotice = null;
+        }
+    }
+
+    private void OnStoreChanged(string token)
+    {
+        if (token == DnsSyncTokens.ForKeyValue(Data.Zones.StoreName)) _ = InvokeAsync(ReloadAsync);
+        else if (token == DnsSyncTokens.Scripts) _ = InvokeAsync(async () =>
+        {
+            await ReadScriptAsync();
+            StateHasChanged();
+        });
+    }
+
+    private void OnClockChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private async Task ReloadAsync()
+    {
+        // An action of this page reads the zones itself when it is complete.
+        if (busy) return;
+        await LoadAsync();
+        StateHasChanged();
+    }
+
+    // ----- The list -----
+
+    private static IEnumerable<(string Type, int Count)> TypeCounts(ZoneCheck check) =>
+        check.Records.GroupBy(r => r.Type).OrderByDescending(g => g.Count()).ThenBy(g => g.Key).Select(g => (g.Key.ToMnemonic(), g.Count()));
+
+    private static string TypeBadge(string type) => type switch
+    {
+        "A" or "AAAA" => "badge-accent",
+        "CNAME" => "badge-violet",
+        "PTR" => "badge-cached",
+        "TXT" => "badge-local",
+        _ => "badge-muted",
+    };
+
+    private static string ErrorText(DnsZoneFileError error) => error.Line > 0 ? error.ToString() : error.Message;
+
+    private async Task SetEnabledAsync(LocalZone zone, bool enabled)
+    {
+        if (busy || zone.Enabled == enabled) return;
+        busy = true;
+        try
+        {
+            zone.Enabled = enabled;
+            await Data.Zones.SaveAsync(zone);
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show(enabled ? $"The zone {zone.Name} is on." : $"The zone {zone.Name} is off.");
+        }
+        catch (Exception e)
+        {
+            zone.Enabled = !enabled;
+            Toasts.Error("The zone was not changed: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+        await LoadAsync();
+    }
+
+    private async Task DownloadAsync(LocalZone zone)
+    {
+        try
+        {
+            await JS.InvokeVoidAsync("teddDns.download", zone.Name + ".zone", zone.Text, "text/plain");
+        }
+        catch (Exception e) when (e is JSException or JSDisconnectedException or OperationCanceledException)
+        {
+            Toasts.Error("The file could not be made: " + e.Message);
+        }
+    }
+
+    private async Task DeleteAsync()
+    {
+        if (deleting is not { } zone || busy) return;
+        busy = true;
+        try
+        {
+            await Data.Zones.DeleteAsync(zone.Id);
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show($"Deleted the zone {zone.Name}.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The zone was not deleted: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+            deleting = null;
+        }
+        await LoadAsync();
+    }
+
+    // ----- Add and edit -----
+
+    private void OpenAdd() => Open(new LocalZone(), "");
+
+    private void OpenEdit(LocalZone zone) => Open(zone, zone.Text);
+
+    private void Open(LocalZone zone, string text)
+    {
+        editing = zone;
+        (editName, editError, editCheck) = (zone.Name, null, null);
+        SetText(text);
+    }
+
+    private void CloseEdit() => editing = null;
+
+    /// <summary>Puts a text into the text field. The field is a new element, so that the browser shows the text also after the user changed the old one.</summary>
+    private void SetText(string text)
+    {
+        editText = text;
+        textVersion++;
+        fileKey++;
+    }
+
+    private void InsertExample()
+    {
+        string name = DnsData.NormalizeZoneName(editName) ?? "example.lan";
+        SetText($"""
+            $ORIGIN {name}.
+            $TTL 1h
+            @       IN  SOA   ns1 hostmaster (
+                              {DateTime.UtcNow:yyyyMMdd}01 ; serial number
+                              1d         ; refresh
+                              2h         ; retry
+                              4w         ; expire
+                              1h )       ; TTL of an answer "no such name"
+                    IN  NS    ns1
+            ns1     IN  A     192.168.1.1
+            nas     IN  A     192.168.1.10
+                    IN  AAAA  fd00::10
+            files   IN  CNAME nas
+            *.apps  IN  A     192.168.1.20
+
+            """.ReplaceLineEndings("\n"));
+        (editError, editCheck) = (null, null);
+    }
+
+    private async Task OnFileAsync(InputFileChangeEventArgs e)
+    {
+        (editError, editCheck) = (null, null);
+        if (e.File.Size > MaxFileBytes)
+        {
+            editError = $"The file has {e.File.Size:N0} bytes. The limit is {MaxFileBytes / (1024 * 1024)} MB.";
+            return;
+        }
+        reading = true;
+        try
+        {
+            await using Stream stream = e.File.OpenReadStream(MaxFileBytes);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            string text = (await reader.ReadToEndAsync()).ReplaceLineEndings("\n");
+            editText = text;
+            // Only the text field is new: the file field keeps the name of the file.
+            textVersion++;
+            editCheck = DnsData.CheckZone(editName, text);
+        }
+        catch (Exception error) when (error is IOException or JSException or JSDisconnectedException or OperationCanceledException)
+        {
+            editError = "The file could not be read: " + error.Message;
+        }
+        finally
+        {
+            reading = false;
+        }
+    }
+
+    /// <summary>Reads the text field. Returns null, with <see cref="editError"/> set, if the text could not be read.</summary>
+    private async Task<string?> ReadTextAsync()
+    {
+        editError = null;
+        try
+        {
+            // The text comes as a stream: one message of the connection can not carry a long text.
+            IJSStreamReference reference = await JS.InvokeAsync<IJSStreamReference>("teddScripts.readField", textInput);
+            await using (reference)
+            {
+                // A character of the text has up to three bytes, and one outside the limit of the check has four.
+                await using Stream stream = await reference.OpenReadStreamAsync(4L * DnsData.MaxZoneLength);
+                using var reader = new StreamReader(stream, Encoding.UTF8);
+                return (await reader.ReadToEndAsync()).ReplaceLineEndings("\n");
+            }
+        }
+        catch (Exception e) when (e is JSException or JSDisconnectedException or OperationCanceledException or IOException)
+        {
+            editError = "The text could not be read: " + e.Message;
+            return null;
+        }
+    }
+
+    /// <summary>Checks the text of the form and shows the result. Returns the text, or null if it could not be read.</summary>
+    private async Task<string?> CheckFormAsync()
+    {
+        editCheck = null;
+        if (await ReadTextAsync() is not { } text) return null;
+        editCheck = DnsData.CheckZone(editName, text);
+        return text;
+    }
+
+    private async Task CheckAsync()
+    {
+        if (editing is null || busy) return;
+        busy = true;
+        try
+        {
+            await CheckFormAsync();
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private async Task SaveAsync()
+    {
+        if (editing is not { } zone || busy) return;
+        busy = true;
+        bool isNew = zone.Id.Length == 0;
+        try
+        {
+            if (await CheckFormAsync() is not { } text || editCheck is not { IsValid: true } check) return;
+            // The stored zones of this moment: another administrator can have added the same zone.
+            if ((await Data.Zones.GetAllAsync()).Any(other => other.Id != zone.Id && DnsData.NormalizeZoneName(other.Name) == check.Name))
+            {
+                editError = $"The zone {check.Name} exists already. Edit that zone, or delete it first.";
+                return;
+            }
+            var saved = new LocalZone { Id = zone.Id, Name = check.Name, Text = text, Enabled = zone.Enabled, UpdatedAt = DateTimeOffset.UtcNow };
+            await Data.Zones.SaveAsync(saved);
+            await Data.RebuildRuntimeAsync();
+            editing = null;
+            Toasts.Show(isNew ? $"Added the zone {saved.Name} with {check.Records.Count:N0} records." : $"Saved the zone {saved.Name} with {check.Records.Count:N0} records.");
+        }
+        catch (Exception e)
+        {
+            editError = "The zone was not saved: " + e.Message;
+        }
+        finally
+        {
+            busy = false;
+        }
+        if (editing is null) await LoadAsync();
+    }
+
+    public void Dispose()
+    {
+        Watcher.Changed -= OnStoreChanged;
+        Clock.Changed -= OnClockChanged;
+    }
+}

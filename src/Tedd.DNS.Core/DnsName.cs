@@ -91,6 +91,53 @@ public readonly struct DnsName : IEquatable<DnsName>, IComparable<DnsName>
         return true;
     }
 
+    /// <summary>
+    /// Parses a name of a zone file: "@" is <paramref name="origin"/>, and a name without a period at its end is
+    /// relative to <paramref name="origin"/>. A name with a period at its end is complete.
+    /// </summary>
+    public static bool TryParse(ReadOnlySpan<char> text, DnsName origin, out DnsName name)
+    {
+        if (text is "@")
+        {
+            name = origin;
+            return true;
+        }
+        if (text.IsEmpty || !TryParse(text, out name))
+        {
+            name = default;
+            return false;
+        }
+        if (origin.IsRoot || EndsWithPeriod(text)) return true;
+        ReadOnlySpan<byte> relative = name.Wire[..^1], suffix = origin.Wire;
+        if (relative.Length + suffix.Length > MaxWireLength)
+        {
+            name = default;
+            return false;
+        }
+        byte[] wire = new byte[relative.Length + suffix.Length];
+        relative.CopyTo(wire);
+        suffix.CopyTo(wire.AsSpan(relative.Length));
+        name = new DnsName(wire);
+        return true;
+    }
+
+    /// <inheritdoc cref="TryParse(ReadOnlySpan{char}, DnsName, out DnsName)"/>
+    /// <exception cref="DnsFormatException">The text is not a name, or the name with the origin is too long.</exception>
+    public static DnsName Parse(ReadOnlySpan<char> text, DnsName origin)
+    {
+        if (!TryParse(text, origin, out DnsName name)) DnsFormatException.Throw($"Invalid domain name '{text}'.");
+        return name;
+    }
+
+    /// <summary>True if the text ends with a period that is not escaped with a backslash.</summary>
+    private static bool EndsWithPeriod(ReadOnlySpan<char> text)
+    {
+        if (text.IsEmpty || text[^1] != '.') return false;
+        int escapes = 0;
+        for (int i = text.Length - 2; i >= 0 && text[i] == '\\'; i--) escapes++;
+        return (escapes & 1) == 0;
+    }
+
     private static bool ContainsNonAscii(ReadOnlySpan<char> text)
     {
         foreach (char c in text) if (c > 0x7F) return true;

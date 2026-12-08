@@ -352,7 +352,7 @@ public sealed class IpsecKeyRecordData : DnsRecordData
     internal static IpsecKeyRecordData ParseFrom(ref TokenCursor c)
     {
         byte precedence = c.NextByte(), gatewayType = c.NextByte(), algorithm = c.NextByte();
-        object? gateway = GatewayField.Parse(gatewayType, c.Next().Text);
+        object? gateway = gatewayType == 3 ? c.NextName() : GatewayField.Parse(gatewayType, c.Next().Text);
         return new IpsecKeyRecordData(precedence, algorithm, gateway, Convert.FromBase64String(c.RestConcatenated()));
     }
 }
@@ -395,7 +395,7 @@ public sealed class AmtRelayRecordData : DnsRecordData
         byte precedence = c.NextByte();
         bool discovery = c.NextInt(0, 1) == 1;
         int relayType = c.NextInt(0, 3);
-        return new AmtRelayRecordData(precedence, discovery, GatewayField.Parse(relayType, c.Next().Text));
+        return new AmtRelayRecordData(precedence, discovery, relayType == 3 ? c.NextName() : GatewayField.Parse(relayType, c.Next().Text));
     }
 }
 

@@ -12,12 +12,12 @@
         <div class="settings-note">
             <p><strong>The file contains:</strong></p>
             <ul>
-                <li>the groups, the clients, the domain rules, and the local DNS records,</li>
+                <li>the groups, the clients, the domain rules, the local DNS records, and the zones with their zone files,</li>
                 <li>the subscribed lists: their addresses, names, and groups, but not their domains,</li>
                 <li>the scripts that you wrote, and which built-in scripts are turned off,</li>
                 <li>the DNS settings: upstream servers, conditional forwarding, rate limit, cache, blocking, list update interval, query log options, and the listen addresses.</li>
             </ul>
-            <p class="muted">The file holds no password and no key. It does hold the names and addresses of your clients and your local records, so keep it in a safe place.</p>
+            <p class="muted">The file holds no password and no key. It does hold the names and addresses of your clients, your local records and your zones, so keep it in a safe place.</p>
         </div>
         <div class="card-foot">
             <span class="grow">The export does not change the store.</span>
@@ -98,7 +98,7 @@
                 {
                     <div class="alert alert-danger" role="alert" style="margin-bottom:.7rem">
                         <Icon Name="alert" />
-                        <div><strong>This file holds no data.</strong> An import of it deletes all groups, clients, domain rules, lists, local records and scripts of your own, and puts all DNS settings back to their defaults.</div>
+                        <div><strong>This file holds no data.</strong> An import of it deletes all groups, clients, domain rules, lists, local records, zones and scripts of your own, and puts all DNS settings back to their defaults.</div>
                     </div>
                 }
                 <div class="alert alert-warn" role="status">
@@ -122,7 +122,7 @@
                     <Icon Name="check" />
                     <div>
                         <strong>The import is complete.</strong>
-                        Stored: @result.Settings settings, @result.Groups groups, @result.Clients clients, @result.Domains domain rules, @result.Lists lists, @result.Records local records, @result.Scripts scripts.
+                        Stored: @result.Settings settings, @result.Groups groups, @result.Clients clients, @result.Domains domain rules, @result.Lists lists, @result.Records local records, @result.Zones zones, @result.Scripts scripts.
                         @if (result.Lists > 0)
                         {
                             <div style="margin-top:.4rem">The lists have no domains yet, so they block nothing. <a href="tools">Update the lists now</a>.</div>
@@ -185,7 +185,7 @@
             stored =
             [
                 (await Data.Groups.GetAllAsync()).Count, (await Data.Clients.GetAllAsync()).Count, (await Data.Domains.GetAllAsync()).Count,
-                (await Data.Lists.GetAllAsync()).Count, (await Data.Records.GetAllAsync()).Count, (await Scripts.GetAllAsync()).Count(script => !script.IsBuiltIn),
+                (await Data.Lists.GetAllAsync()).Count, (await Data.Records.GetAllAsync()).Count, (await Scripts.GetAllAsync()).Count(script => !script.IsBuiltIn), (await Data.Zones.GetAllAsync()).Count,
             ];
             file = read;
         }
@@ -227,12 +227,13 @@
         yield return ("Domain rules", backup.Domains.Count, stored?[2]);
         yield return ("Subscribed lists", backup.Lists.Count, stored?[3]);
         yield return ("Local DNS records", backup.Records.Count, stored?[4]);
+        yield return ("Zones", backup.Zones.Count, stored?[6]);
         yield return ("Scripts of your own", backup.Scripts.Count, stored?[5]);
         yield return ("DNS settings", backup.Settings.Count, null);
     }
 
     private static bool IsEmpty(BackupService.BackupFile backup) =>
-        backup.Settings.Count + backup.Groups.Count + backup.Clients.Count + backup.Domains.Count + backup.Lists.Count + backup.Records.Count + backup.Scripts.Count == 0;
+        backup.Settings.Count + backup.Groups.Count + backup.Clients.Count + backup.Domains.Count + backup.Lists.Count + backup.Records.Count + backup.Zones.Count + backup.Scripts.Count == 0;
 
     private void ClearFile()
     {

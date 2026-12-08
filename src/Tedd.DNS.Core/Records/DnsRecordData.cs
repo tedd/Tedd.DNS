@@ -137,9 +137,16 @@ public abstract class DnsRecordData : IEquatable<DnsRecordData>
     /// <exception cref="DnsFormatException">The text is not valid for the type.</exception>
     public static DnsRecordData Parse(DnsRecordType type, string text) => Parse(type, PresentationToken.Tokenize(text), 0);
 
-    internal static DnsRecordData Parse(DnsRecordType type, List<PresentationToken> tokens, int start)
+    /// <summary>
+    /// Parses RDATA of a zone file: a domain name without a period at its end is relative to <paramref name="origin"/>,
+    /// "@" is <paramref name="origin"/>, and the timers of an SOA record accept the units of BIND ("1d", "2h").
+    /// </summary>
+    /// <exception cref="DnsFormatException">The text is not valid for the type.</exception>
+    public static DnsRecordData Parse(DnsRecordType type, string text, DnsName origin) => Parse(type, PresentationToken.Tokenize(text), 0, origin);
+
+    internal static DnsRecordData Parse(DnsRecordType type, List<PresentationToken> tokens, int start, DnsName? origin = null)
     {
-        var cursor = new TokenCursor(tokens, start);
+        var cursor = new TokenCursor(tokens, start, origin);
         try
         {
             if (cursor.HasMore && !cursor.Peek().Quoted && cursor.Peek().Text == "\\#")
@@ -171,7 +178,8 @@ public abstract class DnsRecordData : IEquatable<DnsRecordData>
                 or DnsRecordType.MF or DnsRecordType.MB or DnsRecordType.MG or DnsRecordType.MR or DnsRecordType.NSAPPTR:
                 return new NameRecordData(type, c.NextName());
             case DnsRecordType.SOA:
-                return new SoaRecordData(c.NextName(), c.NextName(), c.NextUInt32(), c.NextUInt32(), c.NextUInt32(), c.NextUInt32(), c.NextUInt32());
+                // In a zone file the timers accept the units of BIND ("1d", "2h30m"). The serial number is a plain number.
+                return new SoaRecordData(c.NextName(), c.NextName(), c.NextUInt32(), c.NextTimer(), c.NextTimer(), c.NextTimer(), c.NextTimer());
             case DnsRecordType.MX: return new MxRecordData(c.NextUInt16(), c.NextName());
             case DnsRecordType.SRV: return new SrvRecordData(c.NextUInt16(), c.NextUInt16(), c.NextUInt16(), c.NextName());
             case DnsRecordType.TXT or DnsRecordType.SPF or DnsRecordType.AVC or DnsRecordType.NINFO or DnsRecordType.RESINFO
@@ -491,12 +499,15 @@ internal static class AddressText
 internal struct TokenCursor
 {
     private readonly List<PresentationToken> _tokens;
+    private readonly DnsName? _origin;
     private int _index;
 
-    public TokenCursor(List<PresentationToken> tokens, int start)
+    /// <param name="origin">The origin of a zone file for relative names, or null: each name is complete.</param>
+    public TokenCursor(List<PresentationToken> tokens, int start, DnsName? origin = null)
     {
         _tokens = tokens;
         _index = start;
+        _origin = origin;
     }
 
     public readonly bool HasMore => _index < _tokens.Count;
@@ -534,7 +545,19 @@ internal struct TokenCursor
         return v;
     }
 
-    public DnsName NextName() => DnsName.Parse(Next().Text);
+    /// <summary>
+    /// A number of seconds. For a zone file (the cursor has an origin) the units of BIND are accepted: "3600", "1h",
+    /// "1d12h". Outside a zone file the presentation format has only the plain number.
+    /// </summary>
+    public uint NextTimer()
+    {
+        if (_origin is null) return NextUInt32();
+        string t = Next().Text;
+        if (!DnsZoneFile.TryParseTtl(t, out uint v)) DnsFormatException.Throw($"'{t}' is not a time in seconds.");
+        return v;
+    }
+
+    public DnsName NextName() => _origin is { } origin ? DnsName.Parse(Next().Text, origin) : DnsName.Parse(Next().Text);
 
     public System.Net.IPAddress NextAddress(System.Net.Sockets.AddressFamily family) => AddressText.Parse(Next().Text, family);
 

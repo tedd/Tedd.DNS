@@ -401,6 +401,7 @@ public sealed class AdminServiceTests
             await source.AddRuleAsync("games.example", DomainKind.Deny, DomainMatch.Exact, group.Id);
             await source.Data.Lists.SaveAsync(new SubscribedList { Address = "https://lists.example/hosts.txt", EntryCount = 1234, Status = "ok", LastUpdated = DateTimeOffset.UtcNow });
             await source.Data.Records.SaveAsync(new LocalRecord { Name = "nas.home.lan", Type = "A", Value = "192.168.1.10" });
+            await source.Data.Zones.SaveAsync(new LocalZone { Name = "backup.test", Text = "@ 60 IN SOA ns hostmaster 1 60 60 60 60\nwww 60 IN A 192.0.2.7\n" });
             await source.Settings.SetAsync(UiConfigKeys.BlockingMode, "nxdomain");
             await source.Settings.SetSecretAsync(UiConfigKeys.GoogleClientSecret, "not-for-the-file");
             await source.Settings.SetAsync(UiConfigKeys.GoogleClientId, "client-id");
@@ -429,6 +430,7 @@ public sealed class AdminServiceTests
         Assert.AreEqual(2, result.Domains);
         Assert.AreEqual(1, result.Lists);
         Assert.AreEqual(1, result.Records);
+        Assert.AreEqual(1, result.Zones);
         Assert.AreEqual(1, result.Scripts);
 
         CollectionAssert.AreEquivalent(new[] { "ads.example", "games.example" }, (await target.Data.Domains.GetAllAsync()).Select(d => d.Domain).ToArray());
@@ -450,6 +452,7 @@ public sealed class AdminServiceTests
         // The import made the runtime stores: the rules work at once.
         Assert.AreEqual(DnsResponseCode.NameError, (await target.AskAsync("ads.example"))!.ResponseCode, "The imported blocking mode is in use.");
         Assert.AreEqual("192.168.1.10", await target.AddressAsync("nas.home.lan"));
+        Assert.AreEqual("192.0.2.7", await target.AddressAsync("www.backup.test"), "The imported zone is served.");
 
         // A bad file changes nothing.
         Assert.ThrowsExactly<InvalidOperationException>(() => BackupService.Read("not json"));
@@ -458,6 +461,8 @@ public sealed class AdminServiceTests
         Assert.ThrowsExactly<InvalidOperationException>(() => BackupService.Read("{}"), "An object without the product name is not a backup file.");
         Assert.ThrowsExactly<InvalidOperationException>(() => BackupService.Read("""{"Product":"Tedd.DNS","Version":1,"Domains":[null]}"""));
         Assert.IsEmpty(BackupService.Read("""{"Product":"Tedd.DNS","Version":1,"Groups":null}""").Groups);
+        Assert.IsEmpty(BackupService.Read("""{"Product":"Tedd.DNS","Version":1}""").Zones, "A file of a version without zones has none.");
+        Assert.ThrowsExactly<InvalidOperationException>(() => BackupService.Read("""{"Product":"Tedd.DNS","Version":1,"Zones":[{"Id":"a","Name":"a.test","Text":null}]}"""));
         BackupService.BackupFile bad = BackupService.Read(json);
         bad.Domains.Clear();
         bad.Settings["sso.google.clientSecret"] = "x";

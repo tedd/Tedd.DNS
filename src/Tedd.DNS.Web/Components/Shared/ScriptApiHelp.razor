@@ -109,6 +109,17 @@
         </section>
 
         <section>
+            <h3><code>DnsZoneFile</code> — zone files in BIND format</h3>
+            <dl class="script-help-members">
+                <dt><code>DnsZoneFile.Parse(text, origin)</code></dt>
+                <dd>Reads a zone file: <code>$ORIGIN</code>, <code>$TTL</code>, <code>$GENERATE</code>, relative names, <code>@@</code>, parentheses, and comments. It does not throw for an error in the text. Read <code>Success</code>, <code>Errors</code> (each with its line number), <code>Records</code>, <code>Origin</code>, and <code>Soa</code>.</dd>
+                <dt><code>DnsName.Parse(text, origin)</code>, <code>DnsRecordData.Parse(type, text, origin)</code></dt>
+                <dd>One name or the data of one record in zone-file form. A name without a period at the end is relative to the origin.</dd>
+            </dl>
+            <p>The script <code>builtin.zones</code> shows the use: it reads the zones of the page <a href="zones">Zones</a> at start-up, and again when they change, into a table in memory.</p>
+        </section>
+
+        <section>
             <h3>Rules</h3>
             <ul class="note-lines">
                 <li>Do not keep <code>request</code>, <code>response</code> or their spans after the method returns. The server uses the objects again for the next request.</li>

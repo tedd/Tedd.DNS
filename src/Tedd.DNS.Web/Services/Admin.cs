@@ -255,7 +255,7 @@ public sealed class CertificateService(IDnsIoModule io, DnsServerHost host)
 
 /// <summary>
 /// Export and import of the data that an administrator made: groups, clients, domain rules, subscribed lists, local
-/// records, user scripts, and the settings of the DNS server. Users, all sign-in settings ("sso.*", "ui.*"), the
+/// records, zones, user scripts, and the settings of the DNS server. Users, all sign-in settings ("sso.*", "ui.*"), the
 /// certificate, the downloaded list content, and the query log are not part of the file.
 /// </summary>
 public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost host)
@@ -279,6 +279,7 @@ public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost h
         public List<DomainRule> Domains { get; set; } = [];
         public List<SubscribedList> Lists { get; set; } = [];
         public List<LocalRecord> Records { get; set; } = [];
+        public List<LocalZone> Zones { get; set; } = [];
         public List<BackupScript> Scripts { get; set; } = [];
         /// <summary>The names of the built-in scripts that are turned off.</summary>
         public List<string> DisabledBuiltIns { get; set; } = [];
@@ -286,7 +287,7 @@ public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost h
 
     public sealed record BackupScript(string Name, string Code, bool Enabled, int Order);
 
-    public sealed record ImportResult(int Settings, int Groups, int Clients, int Domains, int Lists, int Records, int Scripts);
+    public sealed record ImportResult(int Settings, int Groups, int Clients, int Domains, int Lists, int Records, int Zones, int Scripts);
 
     private static bool IsExported(string key) => SettingPrefixes.Any(prefix => key.StartsWith(prefix, StringComparison.Ordinal)) && key != UiConfigKeys.BlockingDisabledUntil;
 
@@ -304,6 +305,7 @@ public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost h
             Domains = await data.Domains.GetAllAsync(cancellationToken),
             Lists = await data.Lists.GetAllAsync(cancellationToken),
             Records = await data.Records.GetAllAsync(cancellationToken),
+            Zones = await data.Zones.GetAllAsync(cancellationToken),
             Scripts = [.. scripts.Where(s => !s.ReadOnly && !BuiltInScripts.IsBuiltIn(s.Name)).Select(s => new BackupScript(s.Name, s.Code, s.Enabled, s.Order))],
             DisabledBuiltIns = [.. scripts.Where(s => BuiltInScripts.IsBuiltIn(s.Name) && !s.Enabled).Select(s => s.Name)],
         };
@@ -332,16 +334,17 @@ public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost h
         file.Domains ??= [];
         file.Lists ??= [];
         file.Records ??= [];
+        file.Zones ??= [];
         file.Scripts ??= [];
         file.DisabledBuiltIns ??= [];
         bool hasEmptyEntry = file.Groups.Contains(null!) || file.Clients.Contains(null!) || file.Domains.Contains(null!) || file.Lists.Contains(null!) || file.Records.Contains(null!)
-            || file.Scripts.Any(s => s?.Name is null || s.Code is null) || file.DisabledBuiltIns.Contains(null!) || file.Settings.Values.Contains(null!);
+            || file.Zones.Any(z => z?.Name is null || z.Text is null) || file.Scripts.Any(s => s?.Name is null || s.Code is null) || file.DisabledBuiltIns.Contains(null!) || file.Settings.Values.Contains(null!);
         if (hasEmptyEntry) throw new InvalidOperationException("The file has an entry without content.");
         return file;
     }
 
     /// <summary>
-    /// Replaces the groups, clients, domain rules, subscribed lists, local records, user scripts and exported settings
+    /// Replaces the groups, clients, domain rules, subscribed lists, local records, zones, user scripts and exported settings
     /// with the content of the file. The lists have no domains until the next list update.
     /// </summary>
     public async Task<ImportResult> ImportAsync(BackupFile file, CancellationToken cancellationToken = default)
@@ -351,7 +354,7 @@ public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost h
             if (ScriptService.ValidateName(script.Name) is { } error) throw new InvalidOperationException($"Script '{script.Name}': {error}");
         foreach (string key in file.Settings.Keys)
             if (!IsExported(key)) throw new InvalidOperationException($"The setting '{key}' cannot be imported.");
-        foreach (IEntity entity in file.Groups.Cast<IEntity>().Concat(file.Clients).Concat(file.Domains).Concat(file.Lists).Concat(file.Records))
+        foreach (IEntity entity in file.Groups.Cast<IEntity>().Concat(file.Clients).Concat(file.Domains).Concat(file.Lists).Concat(file.Records).Concat(file.Zones))
             if (!DnsStoreNames.IsValid(entity.Id)) throw new InvalidOperationException($"'{entity.Id}' is not a valid identifier.");
 
         async Task ReplaceAsync<T>(EntityStore<T> store, List<T> items) where T : class, IEntity
@@ -374,6 +377,7 @@ public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost h
         await ReplaceAsync(data.Domains, file.Domains);
         await ReplaceAsync(data.Lists, file.Lists);
         await ReplaceAsync(data.Records, file.Records);
+        await ReplaceAsync(data.Zones, file.Zones);
 
         IReadOnlyDictionary<string, string> config = await io.GetConfigAsync(cancellationToken);
         foreach (string key in config.Keys.Where(k => IsExported(k) && !file.Settings.ContainsKey(k))) await io.SetConfigAsync(key, null, cancellationToken);
@@ -391,6 +395,6 @@ public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost h
 
         await data.RebuildRuntimeAsync(cancellationToken);
         await host.NotifyChangedAsync(cancellationToken);
-        return new ImportResult(file.Settings.Count, file.Groups.Count, file.Clients.Count, file.Domains.Count, file.Lists.Count, file.Records.Count, file.Scripts.Count);
+        return new ImportResult(file.Settings.Count, file.Groups.Count, file.Clients.Count, file.Domains.Count, file.Lists.Count, file.Records.Count, file.Zones.Count, file.Scripts.Count);
     }
 }

@@ -12,7 +12,7 @@ product in the same repository. See the [project site](https://tedd.no/Tedd.DNS/
 | `Tedd.DNS.Client.Doh` | DNS over HTTPS (RFC 8484) transport for the client. |
 | `Tedd.DNS.Server` | Server for UDP, TCP, and DNS over TLS. Binds to one or many addresses or interfaces. |
 | `Tedd.DNS.Server.Doh` | DNS over HTTPS endpoint for ASP.NET Core, and a standalone host. |
-| `Tedd.DNS.Core` | The wire format: message reader and writer, all record types, EDNS(0), DNSSEC primitives. The other packages bring it in. |
+| `Tedd.DNS.Core` | The wire format: message reader and writer, all record types, EDNS(0), DNSSEC primitives, and a parser for zone files in BIND format. The other packages bring it in. |
 
 The packages use only .NET and ASP.NET Core. They have no other dependencies.
 

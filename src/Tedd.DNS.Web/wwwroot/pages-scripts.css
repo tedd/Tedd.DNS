@@ -87,6 +87,14 @@ button.script-open:focus-visible { outline: 2px solid var(--accent); outline-off
 .record-filter { padding: .7rem 1.1rem; border-bottom: 1px solid var(--border); }
 .zone-view { margin: 0; white-space: pre; word-break: normal; tab-size: 8; }
 .bulk-text { min-height: 11rem; white-space: pre; overflow-x: auto; }
+
+/* ---------- Zones ---------- */
+.zone-name { min-width: 16rem; word-break: normal; overflow-wrap: anywhere; }
+.zone-types { gap: .3rem; }
+.zone-count { opacity: .7; font-weight: 500; margin-left: .15rem; }
+.zone-label { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+.zone-label .btn { margin-bottom: .3rem; }
+.zone-text { min-height: 17rem; white-space: pre; overflow-x: auto; tab-size: 8; }
 .bulk-result { max-height: 17rem; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-s); }
 
 /* ---------- Account pages ---------- */

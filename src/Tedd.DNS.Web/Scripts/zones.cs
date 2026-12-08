@@ -1,0 +1,212 @@
+// @order 12
+// Built-in: answers from the zones of the web interface (key-value store "rt.zones": zone name → zone file in the
+// format of BIND). At startup, and when the store changes, DnsZoneFile parses each zone file, and the records go into
+// a lookup table in memory. The server is the authority for each name in a zone:
+//   - a name that the zone does not have gets NXDOMAIN with the SOA record, and the request does not go upstream;
+//   - a wildcard record ("*.example.com") answers the names below it that the zone does not have;
+//   - a delegation (NS records below the zone name) gives a referral to the name servers of the delegation;
+//   - a CNAME record is followed in all zones, and upstream if its target is in no zone.
+// A zone file with an error is not loaded: a zone with missing records would give wrong NXDOMAIN answers.
+public sealed class Zones : DnsScript
+{
+    private const string Store = "rt.zones";
+
+    /// <summary>One zone in memory. Each key is a name in lower case without the last period, as DnsScriptRequest.QuestionName gives it.</summary>
+    private sealed class Zone(string key, DnsRecord negativeSoa)
+    {
+        /// <summary>The SOA record with the TTL for answers without data (RFC 2308).</summary>
+        public readonly DnsRecord NegativeSoa = negativeSoa;
+        /// <summary>Owner name → the records of the name.</summary>
+        public readonly Dictionary<string, DnsRecord[]> Records = new(StringComparer.Ordinal);
+        /// <summary>The name above a "*" label → the wildcard records.</summary>
+        public readonly Dictionary<string, DnsRecord[]> Wildcards = new(StringComparer.Ordinal);
+        /// <summary>Each owner name and each name between it and the zone name. A name in this set exists, also if it has no records.</summary>
+        public readonly HashSet<string> Names = new(StringComparer.Ordinal);
+        /// <summary>The names below the zone name that have NS records.</summary>
+        public readonly HashSet<string> Cuts = new(StringComparer.Ordinal);
+
+        /// <summary>The delegation that the name is at or below, or null. The delegation nearest to the zone name wins.</summary>
+        public string? FindCut(string name)
+        {
+            if (Cuts.Count == 0) return null;
+            HashSet<string>.AlternateLookup<ReadOnlySpan<char>> cuts = Cuts.GetAlternateLookup<ReadOnlySpan<char>>();
+            int found = -1;
+            for (int start = 0; name.Length - start > key.Length; start = name.IndexOf('.', start) + 1)
+            {
+                if (cuts.Contains(name.AsSpan(start))) found = start;
+                if (name.IndexOf('.', start) < 0) break;
+            }
+            return found < 0 ? null : name[found..];
+        }
+
+        /// <summary>The records of the name, or the wildcard records that apply to it with the name as owner. Null: the name has no records.</summary>
+        public DnsRecord[]? Find(string name, DnsName owner)
+        {
+            if (Records.TryGetValue(name, out DnsRecord[]? records)) return records;
+            if (Wildcards.Count == 0 || Names.Contains(name)) return null;
+            // Only the wildcard directly below the nearest name that exists applies (RFC 4592).
+            HashSet<string>.AlternateLookup<ReadOnlySpan<char>> names = Names.GetAlternateLookup<ReadOnlySpan<char>>();
+            ReadOnlySpan<char> encloser = name;
+            do
+            {
+                int period = encloser.IndexOf('.');
+                if (period < 0) return null;
+                encloser = encloser[(period + 1)..];
+            }
+            while (encloser.Length > key.Length && !names.Contains(encloser));
+            return Wildcards.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(encloser, out DnsRecord[]? wildcard)
+                ? Array.ConvertAll(wildcard, r => new DnsRecord(owner, r.Ttl, r.Data, r.Class)) : null;
+        }
+    }
+
+    private IKeyValueStore _store = null!;
+    private volatile Dictionary<string, Zone> _zones = new(StringComparer.Ordinal);
+
+    public override async ValueTask StartupAsync(CancellationToken cancellationToken)
+    {
+        _store = await Host.GetStoreAsync(Store, cancellationToken);
+        Build();
+    }
+
+    public override ValueTask OnSyncAsync(DnsSyncEvent syncEvent, CancellationToken cancellationToken)
+    {
+        // StartupAsync has read the store already when the server reports the tokens at startup.
+        if (!syncEvent.IsStartup && syncEvent.IsKeyValueStore(Store)) Build();
+        return default;
+    }
+
+    private static string Key(DnsName name) => name.ToLowerInvariant().ToString(false);
+
+    private void Build()
+    {
+        var zones = new Dictionary<string, Zone>(StringComparer.Ordinal);
+        int count = 0;
+        foreach (KeyValuePair<string, string> pair in _store.GetAll())
+        {
+            if (!DnsName.TryParse(pair.Key, out DnsName origin) || origin.IsRoot)
+            {
+                Host.Trace($"The zone '{pair.Key}' is not loaded: the key is not a zone name.");
+                continue;
+            }
+            DnsZoneFile file = DnsZoneFile.Parse(pair.Value, origin);
+            if (!file.Success)
+            {
+                Host.Trace($"The zone '{pair.Key}' is not loaded: {file.Errors.Count} error(s). {file.Errors[0]}");
+                continue;
+            }
+            DnsRecord? soa = file.Records.FirstOrDefault(r => r.Type == DnsRecordType.SOA && r.Class == DnsClass.IN && r.Name == origin);
+            if (soa is null)
+            {
+                Host.Trace($"The zone '{pair.Key}' is not loaded: it has no SOA record for the zone name.");
+                continue;
+            }
+            string key = Key(origin);
+            var zone = new Zone(key, new DnsRecord(soa.Name, Math.Min(soa.Ttl, ((SoaRecordData)soa.Data).Minimum), soa.Data));
+            // Records of another class or with an owner name outside the zone are not part of the zone.
+            foreach (IGrouping<string, DnsRecord> group in file.Records.Where(r => r.Class == DnsClass.IN && r.Name.IsSubdomainOf(origin)).GroupBy(r => Key(r.Name), StringComparer.Ordinal))
+            {
+                DnsRecord[] records = [.. group];
+                DnsName name = records[0].Name;
+                zone.Records[group.Key] = records;
+                count += records.Length;
+                if (name.IsWildcard) zone.Wildcards[Key(name.GetParent())] = records;
+                if (group.Key != key && Array.Exists(records, r => r.Type == DnsRecordType.NS)) zone.Cuts.Add(group.Key);
+                for (; zone.Names.Add(Key(name)) && name != origin; name = name.GetParent()) { }
+            }
+            zones[key] = zone;
+        }
+        _zones = zones;
+        if (zones.Count > 0) Host.Trace($"Loaded {zones.Count} zone(s) with {count} records.");
+    }
+
+    /// <summary>The zone of the name: the zone with the longest name that the name is equal to or below.</summary>
+    private static Zone? FindZone(Dictionary<string, Zone> zones, ReadOnlySpan<char> name)
+    {
+        Dictionary<string, Zone>.AlternateLookup<ReadOnlySpan<char>> lookup = zones.GetAlternateLookup<ReadOnlySpan<char>>();
+        while (true)
+        {
+            if (lookup.TryGetValue(name, out Zone? zone)) return zone;
+            int period = name.IndexOf('.');
+            if (period < 0) return null;
+            name = name[(period + 1)..];
+        }
+    }
+
+    public override ValueTask OnRequestAsync(DnsScriptRequest request, DnsScriptResponse response, CancellationToken cancellationToken)
+    {
+        Dictionary<string, Zone> zones = _zones;
+        if (zones.Count == 0 || !request.HasQuestion || request.QuestionClass != DnsClass.IN) return default;
+        // A name in no zone costs one table lookup for each label, and no memory.
+        Zone? zone = FindZone(zones, request.QuestionName);
+        return zone is null ? default : AnswerAsync(request, response, zones, zone, cancellationToken);
+    }
+
+    private async ValueTask AnswerAsync(DnsScriptRequest request, DnsScriptResponse response, Dictionary<string, Zone> zones, Zone zone, CancellationToken cancellationToken)
+    {
+        DnsRecordType type = request.QuestionType;
+        DnsMessage reply = DnsMessage.CreateResponse(request.Message);
+        reply.IsAuthoritative = true;
+        reply.RecursionAvailable = true;
+        DnsName owner = reply.Questions[0].Name;
+        string name = request.QuestionNameString;
+
+        for (int hop = 0; hop < 8; hop++)
+        {
+            // Other servers have the data at and below a delegation. Only the DS record of the delegation itself is data of this zone.
+            if (zone.FindCut(name) is { } cut && !(type == DnsRecordType.DS && cut.Length == name.Length))
+            {
+                reply.IsAuthoritative = false;
+                foreach (DnsRecord server in zone.Records[cut])
+                {
+                    if (server.Type != DnsRecordType.NS) continue;
+                    reply.Authorities.Add(server);
+                    // The addresses of the name servers, if the zone file has them (glue records).
+                    if (zone.Records.TryGetValue(Key(((NameRecordData)server.Data).Target), out DnsRecord[]? glue))
+                        reply.Additionals.AddRange(glue.Where(r => r.Type is DnsRecordType.A or DnsRecordType.AAAA));
+                }
+                break;
+            }
+
+            DnsRecord[]? records = zone.Find(name, owner);
+            if (records is null)
+            {
+                // A name between two names of the zone exists without records: no data. Each other name does not exist.
+                if (!zone.Names.Contains(name)) reply.ResponseCode = DnsResponseCode.NameError;
+                reply.Authorities.Add(zone.NegativeSoa);
+                break;
+            }
+
+            DnsRecord? alias = type is DnsRecordType.CNAME or DnsRecordType.ANY ? null : Array.Find(records, r => r.Type == DnsRecordType.CNAME);
+            if (alias is null)
+            {
+                int before = reply.Answers.Count;
+                foreach (DnsRecord record in records)
+                    if (record.Type == type || type == DnsRecordType.ANY) reply.Answers.Add(record);
+                if (reply.Answers.Count == before) reply.Authorities.Add(zone.NegativeSoa);
+                break;
+            }
+
+            reply.Answers.Add(alias);
+            owner = ((NameRecordData)alias.Data).Target;
+            name = Key(owner);
+            if (FindZone(zones, name) is { } next)
+            {
+                zone = next;
+                continue;
+            }
+            // The target is in no zone: the upstream servers give the rest of the chain.
+            try
+            {
+                DnsMessage upstream = await Host.Client.QueryAsync(owner, type, cancellationToken: cancellationToken);
+                reply.Answers.AddRange(upstream.Answers);
+                reply.IsAuthoritative = false;
+            }
+            catch (DnsClientException)
+            {
+                reply.ResponseCode = DnsResponseCode.ServerFailure;
+            }
+            break;
+        }
+        response.SetMessage(reply, DnsQueryStatus.Local);
+    }
+}

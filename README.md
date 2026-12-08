@@ -37,7 +37,7 @@ allocates nothing in the steady state when you supply the memory. A simple objec
 | `Tedd.DNS.Client.Doh` | DNS over HTTPS (RFC 8484) transport for the client. |
 | `Tedd.DNS.Server` | Server for UDP, TCP, and DNS over TLS. Binds to one or many addresses or interfaces. |
 | `Tedd.DNS.Server.Doh` | DNS over HTTPS endpoint for ASP.NET Core, and a standalone host. |
-| `Tedd.DNS.Core` | The wire format: reader and writer, all record types, EDNS(0), DNSSEC primitives. The others bring it in. |
+| `Tedd.DNS.Core` | The wire format: reader and writer, all record types, EDNS(0), DNSSEC primitives, and a parser for zone files in BIND format. The others bring it in. |
 
 - IPv4 and IPv6, Windows and Linux.
 - All record types of the IANA registry, with typed data for the common ones and a generic form for the others.
@@ -155,11 +155,14 @@ your lists, and shows what happens. Its logic is a set of C# scripts that you ca
 | | |
 |---|---|
 | ![Query log](site/assets/screenshots/query-log-dark.png) | ![Script editor](site/assets/screenshots/scripts-dark.png) |
-| ![Local DNS records](site/assets/screenshots/local-dns-dark.png) | ![Dashboard, light theme](site/assets/screenshots/dashboard-light.png) |
+| ![Local DNS records](site/assets/screenshots/local-dns-dark.png) | ![Zone files](site/assets/screenshots/zones-dark.png) |
+| ![Blocking settings](site/assets/screenshots/settings-blocking-dark.png) | ![Dashboard, light theme](site/assets/screenshots/dashboard-light.png) |
 
 - **Blocking.** Block lists and allow lists from the internet or from files, exact and regular-expression rules, groups
   of clients with their own rules, and a pause switch.
 - **Local DNS.** Records for the devices of your network, with zone-file import and export.
+- **Zones.** Zone files in BIND format, which you upload or write in the browser. The server answers the names of a
+  zone as its authority: records, wildcards, delegations, and the SOA record for a name that does not exist.
 - **Dashboard and query log.** Live statistics, search, and one-click allow or block from the log.
 - **C# scripts.** Each request runs through scripts with a request object and a response object, in the manner of
   Varnish VCL. The built-in scripts are visible but not editable; you can clone them or turn them off. The editor is

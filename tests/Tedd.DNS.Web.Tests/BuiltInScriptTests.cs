@@ -11,7 +11,7 @@ public sealed class BuiltInScriptTests
     [TestMethod]
     public void EachBuiltInScriptCompilesWithoutMessages()
     {
-        Assert.HasCount(5, BuiltInScripts.All);
+        Assert.HasCount(6, BuiltInScripts.All);
         foreach (DnsScriptSource script in BuiltInScripts.All)
         {
             ScriptCompilation result = ScriptCompiler.Compile(script.Name, script.Code);
@@ -20,7 +20,7 @@ public sealed class BuiltInScriptTests
             Assert.IsTrue(script.ReadOnly);
             Assert.IsTrue(BuiltInScripts.IsBuiltIn(script.Name));
         }
-        CollectionAssert.AreEqual(new[] { "builtin.ratelimit", "builtin.local", "builtin.blocking", "builtin.forward", "builtin.log" }, BuiltInScripts.All.Select(s => s.Name).ToArray());
+        CollectionAssert.AreEqual(new[] { "builtin.ratelimit", "builtin.local", "builtin.zones", "builtin.blocking", "builtin.forward", "builtin.log" }, BuiltInScripts.All.Select(s => s.Name).ToArray());
     }
 
     [TestMethod]
@@ -397,7 +397,7 @@ public sealed class BuiltInScriptTests
         await using WebTestHost host = await WebTestHost.StartAsync();
         await host.AddRuleAsync("ads.example");
         List<ScriptInfo> scripts = await host.Scripts.GetAllAsync();
-        Assert.HasCount(5, scripts);
+        Assert.HasCount(6, scripts);
         Assert.IsTrue(scripts.All(s => s.IsBuiltIn && s.Status is { Loaded: true }));
 
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => host.Scripts.SaveAsync("builtin.blocking", "// changed", true, 20));
