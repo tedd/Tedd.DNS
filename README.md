@@ -177,7 +177,20 @@ your lists, and shows what happens. Its logic is a set of C# scripts that you ca
 
 Full instructions for Windows, Docker, and Kubernetes are in **[INSTALL.md](INSTALL.md)**. The short form:
 
-**Docker**
+**Linux with Docker: one command**
+
+```bash
+git clone https://github.com/tedd/Tedd.DNS.git && cd Tedd.DNS
+sudo deploy/docker/install.sh                        # one container, the data in a SQLite file
+sudo deploy/docker/install.sh --db mysql             # or: with a MySQL container as the store
+sudo deploy/docker/install.sh --db mysql-existing    # or: with the MySQL server that you already have
+```
+
+The script builds the image, makes a random setup key and random database passwords in a `.env` file, starts the
+containers as a service, and prints the address of the web interface. See
+[INSTALL.md](INSTALL.md#linux-one-command).
+
+**Docker, by hand**
 
 ```bash
 docker build -t tedd-dns https://github.com/tedd/Tedd.DNS.git#main
@@ -240,8 +253,8 @@ Version 0.1.0 is the first version.
 - DNSSEC validation supports the RSA and ECDSA algorithms. Ed25519 and Ed448 are not supported.
 - The server is not a recursive resolver: it forwards to upstream resolvers.
 - Scripts run inside the server process with full rights. Only administrators can change them.
-- The MySQL and PostgreSQL storage modules compile and pass the dialect tests, but they are not yet tested against a
-  database server.
+- The MySQL storage module is tested against MySQL 8.4, not yet against MariaDB. The PostgreSQL storage module
+  compiles and passes the dialect tests, but it is not yet tested against a database server.
 - The storage modules for databases use the packages MySqlConnector, Npgsql, Microsoft.Data.SqlClient, and
   Microsoft.Data.Sqlite. The script editor uses BlazorMonaco. The libraries have no such dependencies.
 

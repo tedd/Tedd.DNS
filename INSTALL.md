@@ -160,6 +160,71 @@ argument of the service: `--Dns:Listen=192.168.1.2`.
 
 Requirement: Docker Engine 20.10 or later on Linux, or Docker Desktop.
 
+### Linux: one command
+
+The script [`deploy/docker/install.sh`](deploy/docker/install.sh) does the complete installation on a Linux computer
+that has Docker with the Compose plugin. Get the source, then run the script with the store that you want:
+
+```bash
+git clone https://github.com/tedd/Tedd.DNS.git
+cd Tedd.DNS
+```
+
+| You want | Command |
+|---|---|
+| The smallest installation: one container, the data in one SQLite file | `sudo deploy/docker/install.sh` |
+| "Install MySQL for me": a MySQL container as the store | `sudo deploy/docker/install.sh --db mysql` |
+| "I already have MySQL": the script makes the database and the user in your server | `sudo deploy/docker/install.sh --db mysql-existing` |
+
+`sudo` is not necessary for a user who can use Docker (a member of the group `docker`).
+
+The script does these steps:
+
+1. It builds the image `tedd-dns:local` from the checkout.
+2. It makes a random setup key and, for MySQL, random passwords. It writes them to the file `.env` (mode 600) in the
+   installation folder: `/opt/tedd-dns` for root, `~/tedd-dns` for other users, or the folder of `--dir`.
+3. It writes `compose.yaml` in the same folder and starts the containers with the restart policy `unless-stopped`.
+   Thus they start again after a restart of the computer, as a service does.
+4. It waits until the web interface answers, then prints its address and the setup key. Continue with the
+   [first-time setup](#first-time-setup).
+
+A second run in the same folder keeps the keys and the passwords. Thus it is also the update command: get the new
+source (`git pull`), then run the script again in the same way.
+
+**One container is the web server and the DNS service.** The image `web` has the DNS server and the web interface in
+one process, so they always use the same store. A change that you make in the web interface is active in that
+container at once.
+
+**Which store.** SQLite is sufficient for one server. Two processes can also share one SQLite file when they run on
+the same computer and the file is on a local disk: a second container with the image `server` on the same Docker
+volume works as a second DNS node. Do not put the SQLite file on a network file system, and do not share it between
+computers. Use MySQL when DNS nodes on more than one computer must share the store, or when you already operate a
+MySQL server. With each store, a change reaches the other nodes at their next synchronization poll: 60 seconds by
+default, the setting `server.syncSeconds`.
+
+**`--db mysql`.** The MySQL container (`mysql:8.4`) is on the private network of the installation. Its port is not
+published on the computer, so it does not conflict with a MySQL server that you already have, and no other computer
+can connect to it. Its data is on the volume `mysql-data`.
+
+**`--db mysql-existing`.** The script asks for the password of a MySQL administrator (or reads it from the variable
+`MYSQL_ADMIN_PASSWORD`; empty for socket authentication), then runs `CREATE DATABASE`, `CREATE USER` with a random
+password, and `GRANT` for that one database.
+
+- A server on the same computer is used through its Unix socket, which the script finds and mounts into the
+  container. The server does not have to listen on a network address. The user is `tedd_dns@localhost`.
+- A server on another computer: add `--mysql-host db.example.net` (and `--mysql-port`). The user is `tedd_dns@%`.
+- `--mysql-database`, `--mysql-user`, and `--mysql-admin-user` change the names.
+
+**Port 53.** If a local resolver holds port 53 (on Ubuntu, `systemd-resolved` listens on `127.0.0.53`), Docker cannot
+publish the port on all addresses. The script then publishes DNS on the address of the network adapter only, and it
+tells you so. `--dns-address` selects the address, `--dns-port` another port.
+
+`deploy/docker/install.sh --help` shows all options. To remove the installation:
+`docker compose --project-directory /opt/tedd-dns down` (add `-v` to delete the data also).
+
+Tested on Ubuntu 24.04 (WSL 2) with Docker 29 and MySQL 8.4: the three commands, the first-time setup, a local record
+that the server answers at once, and a second DNS node on the same store. The sections below do the same steps by hand.
+
 ### 1. Build the image
 
 No published image exists yet. Docker can build directly from the repository:
@@ -257,7 +322,8 @@ docker run -d --name tedd-dns --restart unless-stopped \
   tedd-dns
 ```
 
-The server creates its tables in an empty database. See the [storage modules](#storage-modules).
+The server creates its tables in an empty database. See the [storage modules](#storage-modules). For MySQL, the
+script of [Linux: one command](#linux-one-command) makes the database, the user, and this configuration for you.
 
 ## Kubernetes
 
@@ -387,7 +453,8 @@ Do not use port 5353: multicast DNS owns it.
 | `postgresql` | A PostgreSQL (Npgsql) connection string | `Host=db.example.net;Database=tedddns;Username=tedddns;Password=…` |
 | `mysql` | A MySQL or MariaDB (MySqlConnector) connection string | `Server=db.example.net;Database=tedddns;User ID=tedddns;Password=…` |
 
-The MySQL and PostgreSQL modules are not yet tested against a database server.
+The MySQL module is tested against MySQL 8.4; it is not yet tested against MariaDB. The PostgreSQL module is not yet
+tested against a database server.
 
 ## Use the server in your network
 

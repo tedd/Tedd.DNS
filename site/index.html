@@ -317,9 +317,36 @@ public sealed class DevNames : DnsScript
     </section>
 
     <section class="section-shell mount-section" id="install">
-      <div class="section-intro"><div><p class="eyebrow">Install the server</p><h2>Three ways<br>to run it.</h2></div><p>The short form for each platform. The complete instructions, with the configuration reference and the solutions for a busy port 53, are in <a class="inline-link" href="https://github.com/tedd/Tedd.DNS/blob/main/INSTALL.md">INSTALL.md</a>. No binary download and no published image exist yet: you build from the source.</p></div>
+      <div class="section-intro"><div><p class="eyebrow">Install the server</p><h2>One command,<br>or by hand.</h2></div><p>On Linux with Docker, one script does the complete installation. For Docker by hand, Windows, and Kubernetes, the short forms are below. The complete instructions, with the configuration reference and the solutions for a busy port 53, are in <a class="inline-link" href="https://github.com/tedd/Tedd.DNS/blob/main/INSTALL.md">INSTALL.md</a>. No binary download and no published image exist yet: you build from the source.</p></div>
+      <div class="one-command">
+        <div class="one-command-text">
+          <h3>Linux: one command</h3>
+          <p>The script builds the image, makes a random setup key and random database passwords in a <code>.env</code> file, starts the containers as a service, and prints the address of the web interface. One container is the web server and the DNS service.</p>
+          <ul class="store-options">
+            <li><b>SQLite</b><span>The default. One container, the data in one file. Sufficient for one server.</span></li>
+            <li><b>--db mysql</b><span>“Install MySQL for me.” A MySQL container on a private network, with random passwords.</span></li>
+            <li><b>--db mysql-existing</b><span>“I already have MySQL.” The script makes the database and the user in your server. It uses a local server through its socket.</span></li>
+          </ul>
+          <p class="one-command-note">Tested on Ubuntu 24.04 with Docker and MySQL 8.4. The server answers a record that you add in the web interface at once. Other DNS nodes on the same store get it at their next poll, 60 seconds by default.</p>
+          <p><a class="inline-link" href="https://github.com/tedd/Tedd.DNS/blob/main/INSTALL.md#linux-one-command">Script instructions ↗</a></p>
+        </div>
+        <div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>Shell · Linux with Docker</b><button type="button" data-copy-target="in-linux">Copy</button></div><pre><code id="in-linux">git clone https://github.com/tedd/Tedd.DNS.git
+cd Tedd.DNS
+
+# One container, the data in a SQLite file:
+sudo deploy/docker/install.sh
+
+# Or: with a MySQL container as the store.
+sudo deploy/docker/install.sh --db mysql
+
+# Or: with the MySQL server that you already have.
+sudo deploy/docker/install.sh --db mysql-existing
+
+# The script prints the address of the web
+# interface and the setup key.</code></pre></div>
+      </div>
       <div class="example-grid three">
-        <article class="mount-card"><h3>Docker</h3><p>Docker builds the image directly from the repository. The data is on a named volume, and the process is not root.</p><div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>Shell</b><button type="button" data-copy-target="in-docker">Copy</button></div><pre><code id="in-docker">docker build -t tedd-dns \
+        <article class="mount-card"><h3>Docker, by hand</h3><p>Docker builds the image directly from the repository. The data is on a named volume, and the process is not root.</p><div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>Shell</b><button type="button" data-copy-target="in-docker">Copy</button></div><pre><code id="in-docker">docker build -t tedd-dns \
   https://github.com/tedd/Tedd.DNS.git#main
 
 docker run -d --name tedd-dns \
@@ -356,7 +383,7 @@ kubectl -n tedd-dns port-forward \
       </div>
       <ol class="after-install">
         <li><span>1</span><p>Open <code>http://&lt;server&gt;:5380</code>. The server sends you to the first-time setup.</p></li>
-        <li><span>2</span><p>Enter the setup key from the log and create the first administrator.</p></li>
+        <li><span>2</span><p>Enter the setup key and create the first administrator. The install script prints the key; otherwise it is in the log.</p></li>
         <li><span>3</span><p>Add block lists, then set the DNS server in your router to the address of this server.</p></li>
       </ol>
     </section>
@@ -364,7 +391,7 @@ kubectl -n tedd-dns port-forward \
     <section class="section-shell scope-section" id="scope">
       <div class="section-intro"><div><p class="eyebrow">Status &amp; limits</p><h2>Version 0.1.0.</h2></div><p>The first version. These are the facts that you must know before you depend on it.</p></div>
       <div class="scope-note"><h3>Libraries</h3><p>Target framework .NET 10. DNSSEC validation supports RSA and ECDSA, not Ed25519 and Ed448. The client is a stub resolver: it asks the resolvers that you name and does not walk the DNS tree itself.</p></div>
-      <div class="scope-note"><h3>Server</h3><p>The server forwards to upstream resolvers; it is not a recursive resolver and not an authoritative server for public zones. Scripts run with the full rights of the server process. The MySQL and PostgreSQL storage modules are not yet tested against a database server. The database modules and the script editor use third-party packages (MySqlConnector, Npgsql, BlazorMonaco); the libraries do not.</p></div>
+      <div class="scope-note"><h3>Server</h3><p>The server forwards to upstream resolvers; it is not a recursive resolver and not an authoritative server for public zones. Scripts run with the full rights of the server process. The MySQL storage module is tested against MySQL 8.4, not yet against MariaDB. The PostgreSQL storage module is not yet tested against a database server. The database modules and the script editor use third-party packages (MySqlConnector, Npgsql, BlazorMonaco); the libraries do not.</p></div>
     </section>
   </main>
   <footer><a class="brand" href="#top">TEDD<span class="brand-slash">/</span>DNS</a><span>DNS libraries and a DNS server for .NET 10 · Apache License 2.0</span><div><a href="https://github.com/tedd/Tedd.DNS">GitHub ↗</a><a href="https://www.nuget.org/packages/Tedd.DNS.Client">NuGet ↗</a><a href="https://github.com/tedd/Tedd.DNS/blob/main/INSTALL.md">Install ↗</a></div></footer>

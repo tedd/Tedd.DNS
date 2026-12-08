@@ -42,6 +42,12 @@
 .inline-link{color:var(--aqua-dark);text-decoration:underline;text-underline-offset:3px}
 .after-install{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1.3rem;max-width:1450px;margin:2rem auto 0;padding:0;list-style:none}
 .after-install li{display:flex;gap:.9rem;align-items:flex-start;padding:1.1rem 1.2rem;border:1px solid var(--line);background:#fff}.after-install span{flex:0 0 auto;display:grid;place-items:center;width:1.9rem;height:1.9rem;color:#fff;background:var(--aqua);font:700 .85rem var(--display)}.after-install p{margin:0;color:var(--muted);font-size:.88rem}
+.one-command{display:grid;grid-template-columns:minmax(0,.95fr) minmax(0,1.05fr);gap:2rem;align-items:start;max-width:1450px;margin:0 auto 2.6rem;padding:1.6rem;border:1px solid var(--line);border-top:4px solid var(--aqua);background:#fff}
+.one-command h3{margin:0 0 .6rem;font:700 1.5rem var(--display);color:var(--ink)}.one-command p{margin:0 0 1rem;color:var(--muted);font-size:.95rem}.one-command .code-window{margin:0}
+.store-options{display:grid;gap:.7rem;margin:0 0 1.1rem;padding:0;list-style:none}.store-options li{display:grid;grid-template-columns:11.5rem minmax(0,1fr);gap:.9rem;align-items:baseline;padding:.7rem .9rem;border:1px solid var(--line);background:var(--canvas)}.store-options b{font:600 .82rem ui-monospace,'Cascadia Mono',Consolas,monospace;color:var(--aqua-dark)}.store-options span{color:var(--muted);font-size:.88rem}
+.one-command .one-command-note{font-size:.85rem}
+@media(max-width:1050px){.one-command{grid-template-columns:1fr}}
+@media(max-width:700px){.one-command{padding:1.1rem}.store-options li{grid-template-columns:1fr;gap:.2rem}}
 .scope-section .scope-note:first-of-type{margin-top:0}.scope-section .scope-note{margin-top:1.3rem}
 .lede strong{color:var(--ink);font-weight:600}
 @media(max-width:1250px){.example-grid.three{grid-template-columns:1fr}}
