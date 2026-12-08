@@ -89,8 +89,11 @@ public sealed class ExternalNslookupTests
         ProcessResult result = await ExternalProcess.RunAsync(s_nslookup!, arguments);
 
         TestContext.WriteLine(result.ToString());
+        RequestSnapshot[] received = server.Zone.Requests.Skip(before).ToArray();
+        // When nslookup reports a timeout, this line shows if the query came to the server.
+        TestContext.WriteLine($"The server received: {(received.Length == 0 ? "nothing" : string.Join(", ", received.Select(r => $"{r.Name} {r.Type} {r.Protocol}")))}");
         if (result.TimedOut) Assert.Fail($"nslookup did not end in {ExternalProcess.DefaultTimeout.TotalSeconds} s and was killed.{Environment.NewLine}{result}");
-        return (result.StandardOutput, server.Zone.Requests.Skip(before).ToArray());
+        return (result.StandardOutput, received);
     }
 
     /// <summary>The output after the two header lines that name the server.</summary>
