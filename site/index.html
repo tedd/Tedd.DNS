@@ -334,13 +334,13 @@ public sealed class DevNames : DnsScript
 cd Tedd.DNS
 
 # One container, the data in a SQLite file:
-sudo deploy/docker/install.sh
+sudo bash deploy/docker/install.sh
 
 # Or: with a MySQL container as the store.
-sudo deploy/docker/install.sh --db mysql
+sudo bash deploy/docker/install.sh --db mysql
 
 # Or: with the MySQL server that you already have.
-sudo deploy/docker/install.sh --db mysql-existing
+sudo bash deploy/docker/install.sh --db mysql-existing
 
 # The script prints the address of the web
 # interface and the setup key.</code></pre></div>

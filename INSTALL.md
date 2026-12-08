@@ -172,9 +172,9 @@ cd Tedd.DNS
 
 | You want | Command |
 |---|---|
-| The smallest installation: one container, the data in one SQLite file | `sudo deploy/docker/install.sh` |
-| "Install MySQL for me": a MySQL container as the store | `sudo deploy/docker/install.sh --db mysql` |
-| "I already have MySQL": the script makes the database and the user in your server | `sudo deploy/docker/install.sh --db mysql-existing` |
+| The smallest installation: one container, the data in one SQLite file | `sudo bash deploy/docker/install.sh` |
+| "Install MySQL for me": a MySQL container as the store | `sudo bash deploy/docker/install.sh --db mysql` |
+| "I already have MySQL": the script makes the database and the user in your server | `sudo bash deploy/docker/install.sh --db mysql-existing` |
 
 `sudo` is not necessary for a user who can use Docker (a member of the group `docker`).
 
@@ -219,7 +219,7 @@ password, and `GRANT` for that one database.
 publish the port on all addresses. The script then publishes DNS on the address of the network adapter only, and it
 tells you so. `--dns-address` selects the address, `--dns-port` another port.
 
-`deploy/docker/install.sh --help` shows all options. To remove the installation:
+`bash deploy/docker/install.sh --help` shows all options. To remove the installation:
 `docker compose --project-directory /opt/tedd-dns down` (add `-v` to delete the data also).
 
 Tested on Ubuntu 24.04 (WSL 2) with Docker 29 and MySQL 8.4: the three commands, the first-time setup, a local record

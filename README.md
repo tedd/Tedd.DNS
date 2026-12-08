@@ -181,9 +181,9 @@ Full instructions for Windows, Docker, and Kubernetes are in **[INSTALL.md](INST
 
 ```bash
 git clone https://github.com/tedd/Tedd.DNS.git && cd Tedd.DNS
-sudo deploy/docker/install.sh                        # one container, the data in a SQLite file
-sudo deploy/docker/install.sh --db mysql             # or: with a MySQL container as the store
-sudo deploy/docker/install.sh --db mysql-existing    # or: with the MySQL server that you already have
+sudo bash deploy/docker/install.sh                        # one container, the data in a SQLite file
+sudo bash deploy/docker/install.sh --db mysql             # or: with a MySQL container as the store
+sudo bash deploy/docker/install.sh --db mysql-existing    # or: with the MySQL server that you already have
 ```
 
 The script builds the image, makes a random setup key and random database passwords in a `.env` file, starts the
