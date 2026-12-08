@@ -8,6 +8,8 @@ namespace Tedd.DNS.Network.Tests;
 /// Queries from the nslookup program of the operating system against an in-process server.
 /// The Windows nslookup has no working port option, so there the server must have port 53 on the loopback addresses;
 /// the tests are inconclusive when that port is not free. Other systems use a free port and the -port option.
+/// nslookup sends each query up to three times. With a single attempt, a Windows CI runner once had no answer in 3 s;
+/// the cause is not known. The server counters must show a response for each request that the server received.
 /// </summary>
 [TestClass]
 [TestCategory("External")]
@@ -17,6 +19,9 @@ public sealed class ExternalNslookupTests
     private static string? s_nslookup;
     private static TestServer? s_server, s_serverV6;
     private static string? s_unavailable, s_unavailableV6;
+
+    /// <summary>Three attempts of 2 s for the query of the server name and for the query itself, with a margin.</summary>
+    private static readonly TimeSpan ProcessLimit = TimeSpan.FromSeconds(30);
 
     public TestContext TestContext { get; set; } = null!;
 
@@ -81,18 +86,28 @@ public sealed class ExternalNslookupTests
         var arguments = new List<string>();
         // The Windows nslookup ignores -port; the server has port 53 there.
         if (port != 53) arguments.Add($"-port={port}");
-        arguments.Add("-timeout=3");
+        // Windows: -retry is the number of attempts, each of -timeout seconds. BIND: the number of retries.
+        arguments.Add("-timeout=2");
+        arguments.Add("-retry=3");
         arguments.AddRange(options);
         arguments.Add(ipv6 ? "::1" : "127.0.0.1");
         int before = server.Zone.Requests.Count;
+        long droppedBefore = server.Server.RequestsDropped, responsesBefore = server.Server.ResponsesSent, requestsBefore = server.Server.RequestsReceived;
+        int errorsBefore = server.Errors.Count;
 
-        ProcessResult result = await ExternalProcess.RunAsync(s_nslookup!, arguments);
+        ProcessResult result = await ExternalProcess.RunAsync(s_nslookup!, arguments, ProcessLimit);
 
         TestContext.WriteLine(result.ToString());
         RequestSnapshot[] received = server.Zone.Requests.Skip(before).ToArray();
-        // When nslookup reports a timeout, this line shows if the query came to the server.
-        TestContext.WriteLine($"The server received: {(received.Length == 0 ? "nothing" : string.Join(", ", received.Select(r => $"{r.Name} {r.Type} {r.Protocol}")))}");
-        if (result.TimedOut) Assert.Fail($"nslookup did not end in {ExternalProcess.DefaultTimeout.TotalSeconds} s and was killed.{Environment.NewLine}{result}");
+        // A query that the server received more than once is an attempt that nslookup repeated after a timeout.
+        TestContext.WriteLine($"The server received: {(received.Length == 0 ? "nothing" : string.Join(", ", received.Select(r => $"{r.Name} {r.Type} {r.Protocol}")))}; " +
+                              $"responses sent: {server.Server.ResponsesSent - responsesBefore}");
+        if (result.TimedOut) Assert.Fail($"nslookup did not end in {ProcessLimit.TotalSeconds} s and was killed.{Environment.NewLine}{result}");
+        Assert.AreEqual(droppedBefore, server.Server.RequestsDropped, "The server dropped a request.");
+        // The counter of responses increases after the send: wait for it.
+        await TestNet.WaitUntilAsync(() => server.Server.ResponsesSent - responsesBefore == server.Server.RequestsReceived - requestsBefore,
+            "The server did not send a response for each request that it received.", 5000);
+        Assert.HasCount(errorsBefore, server.Errors, $"The server reported errors: {string.Join("; ", server.Errors.Skip(errorsBefore).Select(e => $"{e.What}: {e.Exception.Message}"))}");
         return (result.StandardOutput, received);
     }
 
