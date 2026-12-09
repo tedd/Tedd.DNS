@@ -195,7 +195,11 @@ public interface IDnsCacheStore
     /// <returns>The version of the written rows, or 0 if <paramref name="rows"/> is empty.</returns>
     ValueTask<long> WriteCacheAsync(IReadOnlyList<DnsCacheRow> rows, CancellationToken cancellationToken = default);
 
-    /// <summary>Reads the rows with a version later than <paramref name="afterVersion"/>, in ascending version order.</summary>
+    /// <summary>
+    /// Reads rows with a version later than <paramref name="afterVersion"/>, in ascending version order. A module can return
+    /// a part: then it returns all rows of each version in the part. Call again with the last version of the part until the
+    /// result is empty.
+    /// </summary>
     ValueTask<IReadOnlyList<DnsCacheRow>> ReadCacheAsync(long afterVersion, CancellationToken cancellationToken = default);
 
     /// <summary>Deletes rows of one cache. The token keeps its version.</summary>

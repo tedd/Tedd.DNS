@@ -267,7 +267,7 @@
     <SettingsCard Title="Cache and server" Icon="database" Sub="The memory for answers, and options of the DNS server itself."
                   Dirty="engineDraft.IsDirty" Busy="Busy" ChangedElsewhere="engineDraft.ChangedElsewhere" OnSave="SaveEngineAsync" OnDiscard="() => Discard(engineDraft)">
         <SettingsRow Name="Answer cache" Key="@DnsConfigKeys.CacheEnabled"
-                     Help="Keep the answers of the upstream servers in memory for the time that each answer permits. This makes repeated questions fast. The resolution from the root servers also keeps the answer of each step (root, top-level domain, domain) with these settings. A change of this switch empties the cache.">
+                     Help="Keep the answers of the upstream servers in memory for the time that each answer permits. This makes repeated questions fast. The resolution from the root servers also keeps the answer of each step (root, top-level domain, domain) with these settings. A change of this switch empties the cache in memory; answers kept in the database stay until they expire.">
             <Toggle Value="cacheEnabled.IsOn" ValueChanged="value => cacheEnabled.IsOn = value" Label="Answer cache">@(cacheEnabled.IsOn ? "On" : "Off")</Toggle>
         </SettingsRow>
         <SettingsRow Name="Cache size" For="cache-entries" Key="@DnsConfigKeys.CacheMaxEntries" Error="@cacheEntries.Error"

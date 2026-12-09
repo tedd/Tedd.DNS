@@ -150,24 +150,29 @@ public sealed class CacheSharingTests
     }
 
     [TestMethod]
-    public async Task AFailingStore_DoesNotStopTheServer()
+    public async Task AFailingStore_DoesNotStopTheServer_AndAFailedWriteIsRepeated()
     {
         await using var upstream = new Upstream();
         MemoryIoModule memory = await StoreAsync(upstream);
-        var io = new FailingCacheIo(memory);
-        await using (ModularDnsServer server = await StartAsync(io))
-        {
-            Assert.IsTrue(server.IsCacheShared);
-            Assert.AreEqual("10.7.7.7", AddressOf(await AskAsync(server, "a.example.org")));
-            Assert.AreEqual("10.7.7.7", AddressOf(await AskAsync(server, "a.example.org")));
-            Assert.AreEqual(1, upstream.Requests);
-            await Assert.ThrowsAsync<IOException>(() => server.WriteSharedCacheAsync());
-        }
+        var io = new FailingCacheIo(memory) { FailReads = true, WriteFailures = 1 };
+        await using ModularDnsServer server = await StartAsync(io);
+        Assert.IsTrue(server.IsCacheShared);
+        Assert.AreEqual("10.7.7.7", AddressOf(await AskAsync(server, "a.example.org")));
+        Assert.AreEqual("10.7.7.7", AddressOf(await AskAsync(server, "a.example.org")));
+        Assert.AreEqual(1, upstream.Requests);
+
+        await Assert.ThrowsAsync<IOException>(() => server.WriteSharedCacheAsync());
+        Assert.AreEqual(0, await RowCountAsync(memory));
+        await server.WriteSharedCacheAsync();
+        Assert.AreEqual(1, await RowCountAsync(memory));
     }
 
-    /// <summary>A store whose cache store always fails; everything else goes to the memory module.</summary>
+    /// <summary>A store whose cache store fails on request; everything else goes to the memory module.</summary>
     private sealed class FailingCacheIo(MemoryIoModule inner) : IDnsIoModule, IDnsCacheStore
     {
+        public bool FailReads;
+        public int WriteFailures;
+
         public string Name => "failing";
         public ValueTask InitializeAsync(string configuration, CancellationToken cancellationToken = default) => inner.InitializeAsync(configuration, cancellationToken);
         public ValueTask<IReadOnlyDictionary<string, string>> GetConfigAsync(CancellationToken cancellationToken = default) => inner.GetConfigAsync(cancellationToken);
@@ -198,9 +203,11 @@ public sealed class CacheSharingTests
         public ValueTask<long> PurgeQueryLogAsync(long writtenBefore, CancellationToken cancellationToken = default) => inner.PurgeQueryLogAsync(writtenBefore, cancellationToken);
         public ValueTask DisposeAsync() => inner.DisposeAsync();
 
-        public ValueTask<long> WriteCacheAsync(IReadOnlyList<DnsCacheRow> rows, CancellationToken cancellationToken = default) => throw new IOException("The cache store failed.");
-        public ValueTask<IReadOnlyList<DnsCacheRow>> ReadCacheAsync(long afterVersion, CancellationToken cancellationToken = default) => throw new IOException("The cache store failed.");
-        public ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<string>? keys, CancellationToken cancellationToken = default) => throw new IOException("The cache store failed.");
-        public ValueTask<long> PurgeCacheAsync(long expiredBefore, CancellationToken cancellationToken = default) => throw new IOException("The cache store failed.");
+        public ValueTask<long> WriteCacheAsync(IReadOnlyList<DnsCacheRow> rows, CancellationToken cancellationToken = default) =>
+            Interlocked.Decrement(ref WriteFailures) >= 0 ? throw new IOException("The cache store failed.") : inner.WriteCacheAsync(rows, cancellationToken);
+        public ValueTask<IReadOnlyList<DnsCacheRow>> ReadCacheAsync(long afterVersion, CancellationToken cancellationToken = default) =>
+            FailReads ? throw new IOException("The cache store failed.") : inner.ReadCacheAsync(afterVersion, cancellationToken);
+        public ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<string>? keys, CancellationToken cancellationToken = default) => inner.DeleteCacheAsync(cache, keys, cancellationToken);
+        public ValueTask<long> PurgeCacheAsync(long expiredBefore, CancellationToken cancellationToken = default) => inner.PurgeCacheAsync(expiredBefore, cancellationToken);
     }
 }

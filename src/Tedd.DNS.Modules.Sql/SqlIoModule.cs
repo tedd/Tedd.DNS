@@ -37,6 +37,8 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
     private static readonly SqlColumnType[] KvRowTypes = [SqlColumnType.Name, SqlColumnType.Text];
     private static readonly string[] ListRowColumns = ["v"];
     private const string CacheTable = "dns_cache";
+    /// <summary>The number of rows of one read of the shared cache.</summary>
+    private const int CachePageSize = 10_000;
     private static readonly string[] CacheSharedColumns = ["version"];
     private static readonly string[] CacheRowColumns = ["store", "k", "stored_at", "expires_at", "v"];
     private static readonly SqlColumnType[] CacheRowTypes = [SqlColumnType.Name, SqlColumnType.Name, SqlColumnType.Int64, SqlColumnType.Int64, SqlColumnType.Text];
@@ -607,10 +609,20 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         }, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <inheritdoc />
+    /// <summary>Reads at most about <see cref="CachePageSize"/> rows: whole versions only, so that the next call continues after the last version.</summary>
     public ValueTask<IReadOnlyList<DnsCacheRow>> ReadCacheAsync(long afterVersion, CancellationToken cancellationToken = default) =>
-        RunAsync<IReadOnlyList<DnsCacheRow>>(async session => await session.QueryAsync(session.Sql.CacheSelect, [new("after", SqlColumnType.Int64, afterVersion)],
-            r => new DnsCacheRow(r.GetString(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetString(4), r.GetInt64(5))).ConfigureAwait(false), cancellationToken);
+        RunAsync<IReadOnlyList<DnsCacheRow>>(async session =>
+        {
+            static DnsCacheRow Map(DbDataReader r) => new(r.GetString(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetString(4), r.GetInt64(5));
+            List<DnsCacheRow> rows = await session.QueryAsync(session.Sql.CachePage, [new("after", SqlColumnType.Int64, afterVersion)], Map).ConfigureAwait(false);
+            if (rows.Count < CachePageSize) return rows;
+            long last = rows[^1].Version;
+            // One write with more rows than a page: return that version whole.
+            if (rows[0].Version == last) return await session.QueryAsync(session.Sql.CacheVersion, [new("version", SqlColumnType.Int64, last)], Map).ConfigureAwait(false);
+            // The page can end inside a version: leave that version for the next call.
+            rows.RemoveAll(r => r.Version == last);
+            return rows;
+        }, cancellationToken);
 
     /// <inheritdoc />
     public async ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<string>? keys, CancellationToken cancellationToken = default)
@@ -867,7 +879,8 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
             "SELECT [id], [written_at], [records], [data] FROM [dns_querylog] WHERE [written_at] >= @after AND ([written_at] > @after OR [id] > @id) ORDER BY [written_at], [id]"), QueryLogPageSize);
         public readonly string QueryLogPurge = dialect.Format("DELETE FROM [dns_querylog] WHERE [written_at] < @before");
 
-        public readonly string CacheSelect = dialect.Format("SELECT [store], [k], [stored_at], [expires_at], [v], [version] FROM [dns_cache] WHERE [version] > @after ORDER BY [version]");
+        public readonly string CachePage = dialect.Limit(dialect.Format("SELECT [store], [k], [stored_at], [expires_at], [v], [version] FROM [dns_cache] WHERE [version] > @after ORDER BY [version]"), CachePageSize);
+        public readonly string CacheVersion = dialect.Format("SELECT [store], [k], [stored_at], [expires_at], [v], [version] FROM [dns_cache] WHERE [version] = @version");
         public readonly string CacheDeleteStore = dialect.Format("DELETE FROM [dns_cache] WHERE [store] = @store");
         public readonly string CachePurge = dialect.Format("DELETE FROM [dns_cache] WHERE [expires_at] < @before");
     }

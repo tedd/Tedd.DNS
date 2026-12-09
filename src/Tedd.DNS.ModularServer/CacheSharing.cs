@@ -24,6 +24,9 @@ internal sealed class CacheSharing : IAsyncDisposable
     /// <summary>The cache of the resolution from the root servers with DNSSEC validation.</summary>
     public const string RootDnssec = "root.dnssec";
 
+    /// <summary>The most rows that wait for a write after failed writes. More are dropped: the store is down too long.</summary>
+    private const int MaxPending = 1_000_000;
+
     /// <summary>The interval of the deletion of rows past their grace period, in milliseconds.</summary>
     private const long PurgeIntervalMilliseconds = 600_000;
 
@@ -38,6 +41,8 @@ internal sealed class CacheSharing : IAsyncDisposable
     private readonly SemaphoreSlim _ioLock = new(1, 1);
     private readonly SemaphoreSlim _signal = new(0, 1);
     private readonly CancellationTokenSource _stop = new();
+    /// <summary>The rows of the changed responses that are not written yet, one for each cache and key. Only the writer uses it.</summary>
+    private readonly Dictionary<(string Cache, string Key), DnsCacheRow> _pending = [];
     private Task? _loop;
     private long _readVersion;
     private long _nextPurge;
@@ -141,11 +146,17 @@ internal sealed class CacheSharing : IAsyncDisposable
             {
                 await _store.DeleteCacheAsync(delete.Cache, delete.Keys, cancellationToken).ConfigureAwait(false);
                 _deletes.TryDequeue(out _);
+                // A row that waits from a failed write must not bring a removed response back.
+                if (delete.Keys is null)
+                {
+                    foreach ((string, string) key in _pending.Keys.Where(k => k.Cache == delete.Cache).ToArray()) _pending.Remove(key);
+                }
+                else
+                    foreach (string key in delete.Keys) _pending.Remove((delete.Cache, key));
             }
 
             KeyValuePair<string, CachingDnsClient>[] caches;
             lock (_lock) caches = [.. _caches];
-            var rows = new List<DnsCacheRow>();
             var changes = new List<DnsCachedResponse>();
             long retention = 0;
             foreach ((string name, CachingDnsClient cache) in caches)
@@ -154,12 +165,23 @@ internal sealed class CacheSharing : IAsyncDisposable
                 changes.Clear();
                 cache.TakeChanges(changes);
                 foreach (DnsCachedResponse change in changes)
-                    rows.Add(new DnsCacheRow(name, Convert.ToBase64String(change.Key), change.StoredAt, change.ExpiresAt, Convert.ToBase64String(change.Response)));
+                {
+                    string key = Convert.ToBase64String(change.Key);
+                    _pending[(name, key)] = new DnsCacheRow(name, key, change.StoredAt, change.ExpiresAt, Convert.ToBase64String(change.Response));
+                }
             }
-            if (rows.Count != 0)
+            if (_pending.Count > MaxPending)
             {
+                _logger.LogWarning("{Count} cached responses could not be written to the storage module and are dropped.", _pending.Count);
+                _pending.Clear();
+            }
+            if (_pending.Count != 0)
+            {
+                DnsCacheRow[] rows = [.. _pending.Values];
+                // A failure keeps the rows for the next write.
                 long version = await _store.WriteCacheAsync(rows, cancellationToken).ConfigureAwait(false);
-                Interlocked.Add(ref _written, rows.Count);
+                _pending.Clear();
+                Interlocked.Add(ref _written, rows.Length);
                 // No other server wrote between the last read and this write: the delta of this write is known.
                 Interlocked.CompareExchange(ref _readVersion, version, version - 1);
             }
@@ -186,32 +208,38 @@ internal sealed class CacheSharing : IAsyncDisposable
         await _ioLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            long after = Interlocked.Read(ref _readVersion);
-            IReadOnlyList<DnsCacheRow> rows = await _store.ReadCacheAsync(after, cancellationToken).ConfigureAwait(false);
             Dictionary<string, CachingDnsClient> caches;
             lock (_lock) caches = new(_caches, StringComparer.Ordinal);
             int added = 0;
-            long last = after;
-            foreach (DnsCacheRow row in rows)
+            // The module can return the delta in parts; each part ends with a whole version.
+            while (true)
             {
-                last = Math.Max(last, row.Version);
-                if (!caches.TryGetValue(row.Cache, out CachingDnsClient? cache)) continue;
-                if (_floors.TryGetValue(row.Cache, out long floor) && row.StoredAt < floor) continue;
-                byte[] key, response;
-                try
+                long after = Interlocked.Read(ref _readVersion);
+                IReadOnlyList<DnsCacheRow> rows = await _store.ReadCacheAsync(after, cancellationToken).ConfigureAwait(false);
+                if (rows.Count == 0) break;
+                long last = after;
+                foreach (DnsCacheRow row in rows)
                 {
-                    key = Convert.FromBase64String(row.Key);
-                    response = Convert.FromBase64String(row.Response);
+                    last = Math.Max(last, row.Version);
+                    if (!caches.TryGetValue(row.Cache, out CachingDnsClient? cache)) continue;
+                    if (_floors.TryGetValue(row.Cache, out long floor) && row.StoredAt < floor) continue;
+                    byte[] key, response;
+                    try
+                    {
+                        key = Convert.FromBase64String(row.Key);
+                        response = Convert.FromBase64String(row.Response);
+                    }
+                    catch (FormatException)
+                    {
+                        continue;
+                    }
+                    if (cache.Import(new DnsCachedResponse(key, response, row.StoredAt, row.ExpiresAt))) added++;
                 }
-                catch (FormatException)
-                {
-                    continue;
-                }
-                if (cache.Import(new DnsCachedResponse(key, response, row.StoredAt, row.ExpiresAt))) added++;
+                Interlocked.Add(ref _read, rows.Count);
+                Volatile.Write(ref _readVersion, last);
+                if (last == after) break;
             }
-            Interlocked.Add(ref _read, rows.Count);
             Interlocked.Add(ref _imported, added);
-            Volatile.Write(ref _readVersion, last);
             return added;
         }
         finally

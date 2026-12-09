@@ -86,6 +86,29 @@ public abstract partial class IoModuleContractTests
     }
 
     [TestMethod]
+    public async Task Cache_ReadInParts_GivesEachRowOnce()
+    {
+        (_, IDnsCacheStore cache) = await OpenCacheAsync();
+        // Writes of different sizes, so that a part of a module with a page limit can end inside a version.
+        int total = 0;
+        foreach (int size in new[] { 7_000, 6_000, 12_000, 1 })
+        {
+            await cache.WriteCacheAsync([.. Enumerable.Range(total, size).Select(i => Row("forward", "k" + i, i))], Cancellation);
+            total += size;
+        }
+        var seen = new HashSet<string>();
+        long after = 0;
+        while (true)
+        {
+            IReadOnlyList<DnsCacheRow> part = await cache.ReadCacheAsync(after, Cancellation);
+            if (part.Count == 0) break;
+            foreach (DnsCacheRow row in part) Assert.IsTrue(seen.Add(row.Key), $"The row {row.Key} was read twice.");
+            after = part[^1].Version;
+        }
+        Assert.HasCount(total, seen);
+    }
+
+    [TestMethod]
     public async Task Cache_WritersOnOneStore_KeepOneRowPerKey_InVersionOrder()
     {
         (_, IDnsCacheStore first) = await OpenCacheAsync();

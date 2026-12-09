@@ -239,7 +239,12 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         StartedAt = DateTimeOffset.UtcNow;
         await _config.ReloadAsync(cancellationToken).ConfigureAwait(false);
         await ApplyConfigAsync(startListeners: false, cancellationToken).ConfigureAwait(false);
-        if (_sharing is { } sharing) await LoadSharedCacheAsync(sharing, cancellationToken).ConfigureAwait(false);
+        // The load of the shared cache gets a few seconds before the listeners open; a slow store does not delay the start longer.
+        if (_sharing is { } sharing)
+        {
+            Task load = LoadSharedCacheAsync(sharing, _stop.Token);
+            await Task.WhenAny(load, Task.Delay(TimeSpan.FromSeconds(5), cancellationToken)).ConfigureAwait(false);
+        }
 
         foreach (SyncToken token in await Io.GetSyncTokensAsync(cancellationToken).ConfigureAwait(false)) _knownTokens[token.Name] = token.Version;
         await ReloadScriptsAsync(cancellationToken).ConfigureAwait(false);
