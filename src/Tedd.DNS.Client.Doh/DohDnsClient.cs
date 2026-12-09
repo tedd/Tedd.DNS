@@ -23,8 +23,10 @@ public sealed class DohClientOptions
     /// For HTTP/3 set <see cref="System.Net.HttpVersion.Version30"/>; the platform must support QUIC
     /// (<see cref="DohDnsClient.IsHttp3Supported"/>). With the default policy
     /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>, the first queries use HTTP/2 or HTTP/1.1; the client
-    /// changes to HTTP/3 when the server announces it in the header Alt-Svc, and goes back to the lower version if
-    /// HTTP/3 fails (for example, a firewall that blocks UDP). With <see cref="HttpVersionPolicy.RequestVersionExact"/>
+    /// changes to HTTP/3 when the server announces it in the header Alt-Svc. If the HTTP/3 connection is refused, the
+    /// query goes again over the lower version at once. If UDP is dropped silently (some firewalls), the queries wait
+    /// until the QUIC connection attempt times out, and those that reach <see cref="Timeout"/> first fail; after that the
+    /// client uses the lower version. With <see cref="HttpVersionPolicy.RequestVersionExact"/>
     /// the client uses HTTP/3 from the first query and never a lower version.
     /// </para>
     /// <para>With <see cref="BootstrapAddress"/>, the client uses HTTP/2 at most: see there.</para>

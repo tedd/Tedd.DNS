@@ -73,7 +73,8 @@ Console.WriteLine(result.Status);   // Secure, Insecure, Indeterminate, or Bogus
 
 `DohDnsClient` uses HTTP/2 by default. For HTTP/3, set the version 3.0. With the default policy
 `RequestVersionOrLower`, the client starts with HTTP/2 and changes to HTTP/3 when the server announces it in the
-header `Alt-Svc`; if HTTP/3 does not answer (for example, UDP is blocked), it goes back to HTTP/2. With
+header `Alt-Svc`. If the HTTP/3 connection is refused, the query goes again over HTTP/2; if a firewall drops UDP
+silently, the queries of the first seconds can time out before the client goes back to HTTP/2. With
 `RequestVersionExact` it uses HTTP/3 only.
 
 ```csharp
@@ -86,7 +87,9 @@ await using var doh = new DohDnsClient(new DohClientOptions
 
 HTTP/3 needs QUIC: Windows 11 or Windows Server 2022 and later, or the native library `libmsquic` on Linux and macOS.
 `DohDnsClient.IsHttp3Supported` and `DohServer.IsHttp3Supported` tell if this system has it. The packages add no
-NuGet dependency for it. With `BootstrapAddress`, the client uses HTTP/2 at most.
+NuGet dependency for it. With `BootstrapAddress`, the client uses HTTP/2 at most. A trimmed or native AOT
+application (`PublishTrimmed` or `PublishAot`) has no HTTP/3 in .NET 10 unless its project sets
+`<Http3Support>true</Http3Support>`.
 
 ## Server
 

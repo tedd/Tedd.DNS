@@ -70,7 +70,11 @@
                         </dd>
                         <dt>DNS over HTTPS</dt>
                         <dd>
-                            @if (server.DohUrls.Count == 0)
+                            @if (server.DohError is { } dohError)
+                            {
+                                <span class="field-error">did not start: @dohError</span>
+                            }
+                            else if (server.DohUrls.Count == 0)
                             {
                                 <span class="muted">off</span>
                             }

@@ -861,8 +861,8 @@
         if (dohListen.Error is null) dohListen.Value = string.Join(", ", entries);
         if (dohProtocols.Value.Length == 0) dohProtocols.Error = "Select at least one HTTP version.";
         if (dohDraft.HasErrors) return;
-        bool saved = await SaveAsync(dohDraft, dohEnabled.IsOn ? "DNS over HTTPS is saved and on." : "DNS over HTTPS is off.");
-        if (saved && Host.Server?.DohError is { } error) Toasts.Error("DNS over HTTPS did not start: " + error);
+        // The DNS server starts or stops DNS over HTTPS at its next read of the store; the state row follows within seconds.
+        await SaveAsync(dohDraft, dohEnabled.IsOn ? "DNS over HTTPS is saved. The state row shows when it listens." : "DNS over HTTPS is off.");
         dohState = DohState();
     }
 }
