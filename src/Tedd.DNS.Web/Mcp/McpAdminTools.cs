@@ -12,7 +12,7 @@ namespace Tedd.DNS.Web.Mcp;
 /// <summary>The read tools of an administrator: all data, settings, and scripts, and the tools to check and test without a change.</summary>
 [McpServerToolType]
 [Authorize(Policy = McpAuth.AdminPolicy)]
-public sealed class McpAdminTools(McpData data, ScriptService scripts, McpScriptLab lab, DnsServerHost host, DnsData dnsData, GravityService gravity, SettingsService settings)
+public sealed class McpAdminTools(McpData data, ScriptService scripts, McpScriptLab lab, DnsServerHost host, DnsData dnsData, GravityService gravity, SettingsService settings, McpCaller caller)
 {
     [McpServerTool(Name = "get_guide", ReadOnly = true, Idempotent = true)]
     [Description("The guide of this server. Topics: overview (data model, rights), scripting (the script chain, the current run order, the rules for built-in scripts, the workflow), api (the full C# script API with documentation), stores (runtime stores and how scripts read data), settings (each setting key). Without a topic: the list of topics.")]
@@ -200,7 +200,7 @@ public sealed class McpAdminTools(McpData data, ScriptService scripts, McpScript
     }
 
     [McpServerTool(Name = "test_script", ReadOnly = true)]
-    [Description("Runs test DNS queries in a sandbox: a copy of the settings, scripts and runtime data of this server, with the draft script added (or in place of the stored script with the same name). Nothing of the live server changes; upstream queries go to the real upstream servers. Returns each answer, the script chain, the state of the draft, and the trace lines (Host.Trace) of all scripts. Without code: the stored chain as it is, for example with disable to see the chain without a script.")]
+    [Description("Runs test DNS queries in a sandbox: a copy of the settings, scripts and runtime data of this server, with the draft script added (or in place of the stored script with the same name). Nothing of the live server changes; upstream queries go to the real upstream servers. Returns each answer, the script chain, the state of the draft, and the trace lines (Host.Trace) of all scripts. Without code: the stored chain as it is, for example with disable to see the chain without a script. A draft (code) needs a read-write token: the draft runs in the server process with all of its rights.")]
     public async Task<string> TestScript(
         [Description("The test queries, for example [{\"Name\":\"ads.example.com\",\"Type\":\"A\",\"Client\":\"192.168.1.20\"}]. Type default A, Client default 192.0.2.10.")] McpTestQuery[] queries,
         [Description("The complete C# code of the draft. Omit to test the stored chain.")] string? code = null,
@@ -210,6 +210,9 @@ public sealed class McpAdminTools(McpData data, ScriptService scripts, McpScript
         [Description("False: do not copy the entries of the subscribed lists (faster; block lists then match nothing). Default true.")] bool includeLists = true,
         CancellationToken cancellationToken = default)
     {
+        // The sandbox isolates the data, not the code: a draft runs in this process. Only a token that may install scripts may run one.
+        if (code is not null && !caller.CanWrite)
+            throw new McpException("A draft script runs in the server process with all of its rights, so it needs a read-write token of an administrator. With this token: check_script compiles a draft, and test_script without code tests the stored chain.");
         name = string.IsNullOrWhiteSpace(name) ? "draft" : name.Trim();
         if (code is not null && ScriptService.ValidateName(name) is { } error && !BuiltInScripts.IsBuiltIn(name)) throw new McpException(error);
         if (code is not null && BuiltInScripts.IsBuiltIn(name)) throw new McpException("A draft cannot have the name of a built-in script. Give it another name and put the built-in script in disable.");

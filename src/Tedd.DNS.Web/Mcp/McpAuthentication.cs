@@ -95,5 +95,5 @@ public sealed class McpCaller(IHttpContextAccessor accessor, UserDirectory users
     }
 
     public string Describe() => !IsAdmin ? "user (read: dashboard and query log, limited to the own client addresses if the account has that limit)"
-        : CanWrite ? "administrator, read-write (all tools)" : "administrator, read-only (all read tools; no change)";
+        : CanWrite ? "administrator, read-write (all tools)" : "administrator, read-only (all read tools; no change, and no draft scripts in test_script)";
 }

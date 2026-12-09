@@ -17,8 +17,9 @@ public static class McpReference
         Tedd.DNS is a DNS server with a web interface. This MCP server gives access to its data with the rights of the token.
 
         Rights: a token of a user reads the dashboard and the query log (possibly only the queries of the user's own client
-        addresses). A read-only token of an administrator also reads all data, settings and scripts, and can compile and test
-        scripts without a change. A read-write token of an administrator can change all of it. Call get_server_info first: it
+        addresses). A read-only token of an administrator also reads all data, settings and scripts, compiles scripts, and
+        tests the stored script chain. A read-write token of an administrator can change all of it, and can test a draft
+        script (a draft runs in the server process). Call get_server_info first: it
         says which rights this token has and which tools apply.
 
         Data model (tools list_data, get_data, save_data, delete_data; kind = groups, clients, domains, lists, records, zones):
@@ -79,8 +80,12 @@ public static class McpReference
         - clients: an IP address or a network (CIDR) and its GroupIds. A client without a group gets no rule.
         - domains: rules. Kind Deny or Allow, Match Exact (one name, not its subdomains) or Regex (case is ignored).
           Allow wins over Deny and over block lists. To match a domain and its subdomains, use Regex "(\.|^)example\.com$".
-        - lists: subscribed lists, downloaded from Address (http, https, file) at an interval. Kind Block or Allow. The
-          entries are not in this object; list_data shows the counters and the status of the last download.
+        - lists: subscribed lists, downloaded from Address (http, https, file) every UpdateEvery UpdateUnit. Kind Block or
+          Allow. Format Domains, Wildcard ("*.ads.example.com") or Regex. Syntax (only for Domains; other formats use
+          Lines): Auto (detect at each download), Hosts, Adblock (filter rules "||name^"), Lines, or Custom with a regular
+          expression in Pattern (the group "name", else the first group, else the match, is the entry). A change of
+          Address, Kind, Format, Syntax or Pattern downloads the list again. The entries are not in this object;
+          list_data shows the counters, DetectedSyntax and the status of the last download.
           update_lists downloads them now.
         - records: local DNS records (Name, Type, Value in zone file format, Ttl).
         - zones: zone files in the format of BIND (Name, Text, Enabled). The server is the authority for the names of a zone.
@@ -160,6 +165,7 @@ public static class McpReference
             3. test_script: run test queries through the current chain with the draft added (or in place of a script),
                in a sandbox that does not change the server. The result has the answer and the trace lines of the scripts
                (Host.Trace("...") writes a trace line).
+               A draft needs a read-write token, because it runs in the server process.
             4. save_script (read-write token): store it. A script with compile errors is refused. The DNS server of this
                process loads it at once; other servers of a cluster at their next poll.
             5. dns_query and get_script_trace: verify on the live server. get_script shows load errors and run errors.

@@ -240,8 +240,8 @@ What the assistant can do depends on the user and on the token:
 | Token | Tools |
 |---|---|
 | A user (not administrator) | Server information, dashboard statistics, the query log and the client activity, only for the client addresses that the user may see. |
-| Administrator, read-only | All of the above for all clients, plus: the configuration data (groups, clients, domain rules, lists, records, zones), the settings, the scripts and their state, a domain check that tells which rule or list blocks a name, DNS test queries, and script compilation and tests in a sandbox. |
-| Administrator, read-write | All of the above, plus: change the data and the settings, update the lists, pause blocking, and save, turn on or off, and delete scripts. |
+| Administrator, read-only | All of the above for all clients, plus: the configuration data (groups, clients, domain rules, lists, records, zones), the settings, the scripts and their state, a domain check that tells which rule or list blocks a name, DNS test queries, script compilation, and tests of the stored scripts in a sandbox. |
+| Administrator, read-write | All of the above, plus: change the data and the settings, update the lists, pause blocking, test draft scripts in the sandbox, and save, turn on or off, and delete scripts. |
 
 The server tells the assistant what it can do. The tool `get_guide` gives the data model, the script API (the source
 of the script classes), the settings, and the order of the scripts. For scripts, the assistant uses this workflow:
@@ -256,7 +256,8 @@ of the script classes), the settings, and the order of the scripts. For scripts,
 
 Important:
 
-- **A read-write token can run code.** Scripts run in the server process with all of its rights. Give read-write
+- **A read-write token can run code.** Scripts, and draft scripts in the test sandbox, run in the server process with
+  all of its rights; the sandbox isolates the data, not the code. A read-only token cannot run code. Give read-write
   tokens only to assistants that you trust as you trust an administrator, and give each token an expiry date.
 - Some things are not available through MCP: users and roles, tokens, passwords and other secrets, single sign-on,
   the certificate, and backup import.

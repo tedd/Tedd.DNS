@@ -184,6 +184,16 @@ public sealed class McpTests
         Assert.AreEqual("ads", stored.Comment);
         Assert.AreEqual(42, stored.EntryCount, "A client cannot write the counters.");
         await Assert.ThrowsExactlyAsync<McpException>(() => data.SaveAsync("lists", """{"Address":"ftp://x"}""", CancellationToken.None));
+
+        // As the list page: a syntax that the format does not have becomes Lines, and only Custom keeps a pattern.
+        await data.SaveAsync("lists", $$"""{"Id":"{{list.Id}}","Format":"Regex","Syntax":"Hosts","Pattern":"x","DetectedSyntax":"Adblock"}""", CancellationToken.None);
+        stored = (await host.Data.Lists.GetAsync(list.Id))!;
+        Assert.AreEqual(ListSyntax.Lines, stored.Syntax);
+        Assert.AreEqual("", stored.Pattern);
+        Assert.IsNull(stored.DetectedSyntax, "A client cannot write the detected syntax.");
+        McpException pattern = await Assert.ThrowsExactlyAsync<McpException>(() =>
+            data.SaveAsync("lists", $$"""{"Id":"{{list.Id}}","Format":"Domains","Syntax":"Custom","Pattern":"("}""", CancellationToken.None));
+        Assert.Contains("Pattern", pattern.Message);
     }
 
     [TestMethod]
@@ -232,6 +242,29 @@ public sealed class McpTests
         Assert.IsTrue(scripts["builtin.blocking"].Enabled);
         Assert.IsFalse(scripts.ContainsKey("custom.blocking"));
         Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.example.com"));
+    }
+
+    [TestMethod]
+    public async Task AReadOnlyTokenCannotRunADraftScript()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        McpAdminTools Tools(string access)
+        {
+            var identity = new System.Security.Claims.ClaimsIdentity(
+                [new(System.Security.Claims.ClaimTypes.Role, AppRoles.Admin), new(McpAuth.AccessClaim, access)], McpAuth.Scheme);
+            var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext { User = new(identity) } };
+            var gravity = new GravityService(host.Io, host.Data, host.Settings, null!, NullLogger<GravityService>.Instance);
+            return new McpAdminTools(CreateData(host), host.Scripts, new McpScriptLab(host.Io, host.Host), host.Host, host.Data, gravity,
+                host.Settings, new McpCaller(accessor, new UserDirectory(host.Io, host.Watcher)));
+        }
+
+        McpException refused = await Assert.ThrowsExactlyAsync<McpException>(() =>
+            Tools(McpAuth.ReadValue).TestScript([new McpTestQuery("app.dev.test")], DevScript, cancellationToken: CancellationToken.None));
+        Assert.Contains("read-write", refused.Message);
+        string stored = await Tools(McpAuth.ReadValue).TestScript([new McpTestQuery("app.dev.test")], includeLists: false, cancellationToken: CancellationToken.None);
+        Assert.DoesNotContain("127.0.0.1", stored, "Without a draft, the stored chain runs.");
+        string draft = await Tools(McpAuth.WriteValue).TestScript([new McpTestQuery("app.dev.test")], DevScript, includeLists: false, cancellationToken: CancellationToken.None);
+        Assert.Contains("127.0.0.1", draft, "A read-write token runs the draft.");
     }
 
     private const string DevScript = """

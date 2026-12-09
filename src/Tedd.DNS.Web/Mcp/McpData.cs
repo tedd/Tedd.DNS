@@ -29,7 +29,7 @@ public sealed class McpData(DnsData data, GravityService gravity, ILogger<McpDat
 
     /// <summary>The properties of a subscribed list that the download service writes. A client cannot set them.</summary>
     private static readonly string[] ListStateProperties =
-        ["LastUpdated", "EntryCount", "InvalidCount", "Status", "FailureCount", "FailingSince", "NextAttempt", "GaveUp"];
+        ["LastUpdated", "EntryCount", "InvalidCount", "DetectedSyntax", "Status", "FailureCount", "FailingSince", "NextAttempt", "GaveUp"];
 
     public static string Serialize(object? value) => JsonSerializer.Serialize(value, Json);
 
@@ -187,8 +187,18 @@ public sealed class McpData(DnsData data, GravityService gravity, ILogger<McpDat
         if (list.GiveUpDays is < 0 or > 365) throw new McpException("GiveUpDays must be from 0 (never) to 365.");
         if ((await data.Lists.GetAllAsync(cancellationToken)).Any(l => l.Id != list.Id && string.Equals(l.Address, list.Address, StringComparison.OrdinalIgnoreCase)))
             throw new McpException("This list is subscribed already.");
+        // As the list page: a syntax that the format does not have becomes Lines, and only Custom keeps a Pattern.
+        list.Syntax = ListParser.Effective(list.Format, list.Syntax);
+        list.Pattern = list.Syntax == ListSyntax.Custom ? list.Pattern.Trim() : "";
+        if (list.Syntax == ListSyntax.Custom)
+        {
+            ListParser.CreateCustom(list.Pattern, out string? patternError);
+            if (patternError is not null) throw new McpException("The Pattern is not valid: " + patternError);
+        }
 
-        bool download = stored is null || !string.Equals(stored.Address, list.Address, StringComparison.Ordinal) || stored.Format != list.Format || (list.Enabled && !stored.Enabled);
+        // A change of the way the lines are read gives other entries: the list is downloaded again.
+        bool download = stored is null || !string.Equals(stored.Address, list.Address, StringComparison.Ordinal) || stored.Format != list.Format
+            || stored.Kind != list.Kind || stored.Syntax != list.Syntax || stored.Pattern != list.Pattern || (list.Enabled && !stored.Enabled);
         bool formatChanged = stored is not null && stored.Format != list.Format;
         list.UpdateEvery ??= SubscribedList.DefaultUpdateEvery;
         // A change by a person starts the schedule again: a list that gave up gets new attempts.
