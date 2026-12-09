@@ -385,7 +385,7 @@ public sealed class SubscribedListTests
         await host.Io.SetValueAsync(host.Data.Lists.StoreName, "odd", $$"""{"Address":"{{file.Replace('\\', '/')}}2","Kind":"Allow","Enabled":false,"GroupIds":["default"]}""");
 
         GravityService gravity = Service(host, clock);
-        // Until the database update, the list uses the default interval of one day: it is not due after 47 hours either way.
+        // Until the database update, the list uses the default interval of 7 days: it is not due after 47 hours either way.
         Assert.AreEqual(2, await gravity.ApplyLegacyIntervalAsync());
         Assert.AreEqual(0, await gravity.ApplyLegacyIntervalAsync(), "The step can run again without a change.");
         Assert.AreEqual(0, await gravity.UpdateDueAsync());

@@ -33,7 +33,7 @@ public sealed class DataUpgradeService(IDnsIoModule io, UserDirectory users, Sto
     public static IReadOnlyList<DataUpgradeStep> Steps { get; } =
     [
         new(1, "An interval for each list",
-            "Each subscribed list gets its own download interval. Lists from an older version get the former global interval (the setting lists.updateHours, default 7 days). Until this step, such lists use an interval of 1 day."),
+            "Each subscribed list gets its own download interval. Lists from an older version get the former global interval (the setting lists.updateHours, default 7 days). Until this step, such lists use the default interval of 7 days."),
         new(2, "A new reader for the subscribed lists",
             "Each list gets a syntax: hosts file, filter list (Adblock Plus, AdGuard), one entry for each line, or a custom regular expression. The default is to detect the syntax at each download. The step downloads again each list that is turned on and reads it with the new reader. Differences: the names after the address of a hosts line are all entries, not only the first one; on a block list, the exception rules \"@@||name^\" of a filter list are not entries any more, and filter rules with modifiers other than \"$important\" are ignored, as AdGuard does. A list that cannot be downloaded keeps its entries and is tried again on its schedule; the step does not wait for it."),
     ];

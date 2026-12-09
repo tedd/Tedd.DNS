@@ -89,7 +89,7 @@ public enum ListIntervalUnit
 /// <summary>A list of domains, wildcard patterns, or regular expressions from a URL or a file that the server downloads at intervals.</summary>
 public sealed class SubscribedList : IEntity
 {
-    public const int DefaultUpdateEvery = 1;
+    public const int DefaultUpdateEvery = 7;
     public const ListIntervalUnit DefaultUpdateUnit = ListIntervalUnit.Days;
     public const int DefaultRetryMinutes = 10;
     public const int DefaultGiveUpDays = 7;
