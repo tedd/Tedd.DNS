@@ -65,6 +65,7 @@
 .settings-list-item.invalid { border-color: var(--blocked); }
 .settings-list-item > .mono { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font-size: .88rem; }
 .settings-list-item .settings-up { transform: rotate(90deg); }
+.settings-roots { display: grid; grid-template-columns: repeat(auto-fill, minmax(21rem, 1fr)); }
 .settings-list-order {color: var(--muted); font-size: .8rem; font-variant-numeric: tabular-nums; width: 1.2rem; text-align: right; flex: none; }
 .settings-rules { display: flex; flex-direction: column; gap: .6rem; padding: 1rem 1.1rem; border-bottom: 1px solid var(--border); }
 .settings-rule { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) auto; gap: .35rem .6rem; align-items: start; }

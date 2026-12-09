@@ -69,6 +69,17 @@ public sealed class McpAdminWriteTools(McpData data, ScriptService scripts, IDns
                 foreach (string server in servers)
                     if (SettingsDnsRules.ValidateServer(server) is { } error) return $"{server}: {error}";
                 return null;
+            case DnsConfigKeys.Resolution:
+                return value.Trim().ToLowerInvariant() is DnsConfigKeys.ResolutionForward or DnsConfigKeys.ResolutionRecursive ? null : "server.resolution must be forward or recursive.";
+            case DnsConfigKeys.RootServers:
+                string[] roots = SettingsDnsRules.SplitRoots(value);
+                foreach (string root in roots)
+                    if (SettingsDnsRules.ValidateRoot(root) is { } rootError) return rootError;
+                // Empty is valid: it means the root servers of IANA.
+                return null;
+            case DnsConfigKeys.RecursionDnssec or DnsConfigKeys.RecursionIPv6:
+                return IsBool(value) ? null : $"{key} must be true or false.";
+            case DnsConfigKeys.RecursionMinimiseLabels: return Range(0, 127);
             case UiConfigKeys.ConditionalForwarding:
                 List<SettingsForwardLine> lines = SettingsDnsRules.ParseForwarding(value);
                 return SettingsDnsRules.ValidateForwarding(lines) ? null : string.Join("; ", lines.Where(l => l.Error is not null).Select(l => $"{l.Raw}: {l.Error}"));

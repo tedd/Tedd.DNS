@@ -416,12 +416,36 @@ public interface IDnsScriptHost
     /// <summary>The name of this server in a cluster.</summary>
     string NodeName { get; }
 
-    /// <summary>The DNS client for the configured upstream servers, with the response cache if it is on.</summary>
+    /// <summary>
+    /// The DNS client of the resolution mode (<see cref="DnsConfigKeys.Resolution"/>): <see cref="ForwardClient"/> in
+    /// mode "forward", <see cref="GetRootClient"/> in mode "recursive". With the response cache if it is on.
+    /// </summary>
     IDnsClient Client { get; }
+
+    /// <summary>The DNS client for the configured upstream servers (<see cref="DnsConfigKeys.Upstreams"/>) in both resolution modes, with the response cache if it is on.</summary>
+    IDnsClient ForwardClient { get; }
+
+    /// <summary>
+    /// The DNS client that resolves from the root servers (<see cref="DnsConfigKeys.RootServers"/>) in both resolution
+    /// modes, with the response cache if it is on. Each zone on the way has a step cache with the same settings.
+    /// </summary>
+    /// <param name="dnssec">
+    /// True: validate DNSSEC, and answer "server failure" for a bogus answer. False: do not validate. Null: the setting
+    /// <see cref="DnsConfigKeys.RecursionDnssec"/>.
+    /// </param>
+    IDnsClient GetRootClient(bool? dnssec = null);
+
+    /// <summary>
+    /// Resolves a question from the root servers and validates DNSSEC, whatever the setting, and gives the answer with
+    /// its status (secure, insecure, bogus, or indeterminate) to the script, which decides what to send. A bogus answer
+    /// is returned too. The answer has the DNSSEC records. <see cref="DnsScriptResponse.SetMessage"/> sends it.
+    /// </summary>
+    ValueTask<DnssecResult> ResolveValidatedAsync(DnsName name, DnsRecordType type, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// A DNS client for other servers, for example <c>"10.0.0.1, tls://9.9.9.9#dns.quad9.net"</c>. The server keeps one
-    /// client for each server text and disposes it; scripts must not dispose it.
+    /// client for each server text and disposes it; scripts must not dispose it. The text "root" gives
+    /// <see cref="GetRootClient"/> with the DNSSEC setting.
     /// </summary>
     IDnsClient GetClient(string servers);
 
@@ -610,8 +634,29 @@ public static class DnsConfigKeys
     public const string Listen = "server.listen";
     /// <summary>The DNS-over-HTTPS endpoints (address:port), separated like <see cref="Listen"/>. Default: none.</summary>
     public const string DohListen = "server.doh";
-    /// <summary>The upstream servers for <see cref="IDnsScriptHost.Client"/>. Default <see cref="DefaultUpstreams"/>.</summary>
+    /// <summary>The upstream servers for <see cref="IDnsScriptHost.ForwardClient"/>. Default <see cref="DefaultUpstreams"/>.</summary>
     public const string Upstreams = "server.upstreams";
+    /// <summary>
+    /// The resolution mode of <see cref="IDnsScriptHost.Client"/>: "forward" (default) sends the questions to the
+    /// upstream servers; "recursive" resolves them from the root servers.
+    /// </summary>
+    public const string Resolution = "server.resolution";
+    /// <summary>
+    /// The root servers for the recursive resolution: IP addresses with an optional port, separated like <see cref="Listen"/>.
+    /// An absent or empty value means the root servers of IANA (RootServerHints.Default), so that a later update of that
+    /// list applies.
+    /// </summary>
+    public const string RootServers = "recursion.rootServers";
+    /// <summary>"true" or "false" (default): validate DNSSEC in the recursive resolution, and answer "server failure" for a bogus answer.</summary>
+    public const string RecursionDnssec = "recursion.dnssec";
+    /// <summary>"true" or "false" (default): use the IPv6 addresses of the root servers and of the name servers.</summary>
+    public const string RecursionIPv6 = "recursion.ipv6";
+    /// <summary>
+    /// QNAME minimisation: a name server gets only the labels that it needs, for names of up to this number of labels
+    /// (the root servers get one label, the servers of a top-level domain two). Longer names go in full. Default
+    /// <see cref="DefaultMinimiseLabels"/>; 0 is off.
+    /// </summary>
+    public const string RecursionMinimiseLabels = "recursion.minimiseLabels";
     /// <summary>The interval of the synchronization token poll in seconds. Default 60.</summary>
     public const string SyncSeconds = "server.syncSeconds";
     /// <summary>What a request gets that no script handled: "refused" (default), "servfail", or "drop".</summary>
@@ -653,6 +698,12 @@ public static class DnsConfigKeys
 
     public const string DefaultListen = "*";
     public const string DefaultUpstreams = "1.1.1.1, 1.0.0.1, 8.8.8.8";
+    /// <summary>The value of <see cref="Resolution"/> for the upstream servers (the default).</summary>
+    public const string ResolutionForward = "forward";
+    /// <summary>The value of <see cref="Resolution"/> for the resolution from the root servers.</summary>
+    public const string ResolutionRecursive = "recursive";
+    /// <summary>The default of <see cref="RecursionMinimiseLabels"/>: the root, the top-level domain, and the domain below it.</summary>
+    public const int DefaultMinimiseLabels = 3;
     /// <summary>The default of <see cref="CacheStaleSeconds"/>: one day.</summary>
     public const long DefaultCacheStaleSeconds = 86_400;
 }

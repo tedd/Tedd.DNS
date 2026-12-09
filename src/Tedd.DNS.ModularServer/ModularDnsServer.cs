@@ -35,11 +35,24 @@ public sealed class ModularDnsServerOptions
 
     /// <summary>True: <see cref="ModularDnsServer.DisposeAsync"/> also disposes the storage module.</summary>
     public bool OwnsIoModule { get; set; }
+
+    /// <summary>Creates the client for one name server address of the recursive resolution. Null uses UDP with TCP fallback. For tests.</summary>
+    public Func<IPEndPoint, IDnsClient>? RecursionTransportFactory { get; set; }
+
+    /// <summary>The DS records of the root zone for DNSSEC validation. Null uses the trust anchors of IANA. For tests.</summary>
+    public IReadOnlyList<DsRecordData>? RootTrustAnchors { get; set; }
 }
 
 /// <summary>A snapshot of the counters of a <see cref="ModularDnsServer"/>.</summary>
+/// <remarks>
+/// The cache counters are those of the response cache of the resolution mode in use. The recursion counters are those
+/// of the resolution from the root servers: the known zones, the entries of the step caches, the steps (from a step
+/// cache or not), the steps that went to a name server, and the DNSSEC results.
+/// </remarks>
 public sealed record ModularServerStatistics(DateTimeOffset StartedAt, long Requests, IReadOnlyList<long> ByStatus, long ScriptErrors,
-    long LogRecordsWritten, long LogRecordsDropped, int CacheEntries, long CacheHits, long CacheMisses, int OpenTcpConnections, long SyncPolls, long ScriptReloads)
+    long LogRecordsWritten, long LogRecordsDropped, int CacheEntries, long CacheHits, long CacheMisses, int OpenTcpConnections, long SyncPolls, long ScriptReloads,
+    bool Recursive = false, int RecursionZones = 0, int StepCacheEntries = 0, long Steps = 0, long StepServerQueries = 0,
+    long DnssecSecure = 0, long DnssecInsecure = 0, long DnssecBogus = 0, long DnssecIndeterminate = 0)
 {
     public long this[DnsQueryStatus status] => ByStatus[(int)status];
     public long Blocked => this[DnsQueryStatus.BlockedList] + this[DnsQueryStatus.BlockedExact] + this[DnsQueryStatus.BlockedRegex];
@@ -77,8 +90,17 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     private readonly long[] _byStatus = new long[16];
 
     private volatile ScriptGeneration _generation;
+    /// <summary>The client of the resolution mode: <see cref="_forward"/> or <see cref="_root"/>.</summary>
     private volatile IDnsClient _client;
-    private CachingDnsClient? _cache;
+    /// <summary>The response cache of <see cref="_client"/>, or null.</summary>
+    private volatile CachingDnsClient? _cache;
+    /// <summary>The upstream servers, with the response cache if it is on.</summary>
+    private volatile IDnsClient _forward;
+    private CachingDnsClient? _forwardCache;
+    /// <summary>The resolution from the root servers: the recursive resolver, its DNSSEC layer, and the client of each with the response cache if it is on.</summary>
+    private volatile RootClients? _root;
+    private string _rootKey = "";
+    private bool _recursive, _rootDnssec;
     /// <summary>The options of every response cache of the server, changed in place when the configuration changes.</summary>
     private readonly DnsCacheOptions _cacheOptions = new();
     private string _clientKey = "";
@@ -102,7 +124,35 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         _config = new ServerConfig(io);
         _log = new QueryLogWriter(io, _logger);
         _generation = ScriptGeneration.Empty(this);
-        _client = new DnsClient(DnsConfigKeys.DefaultUpstreams.Split(ListSeparators, StringSplitOptions.RemoveEmptyEntries));
+        _client = _forward = new DnsClient(DnsConfigKeys.DefaultUpstreams.Split(ListSeparators, StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    /// <summary>The recursive resolver and the clients that scripts get for it, with and without DNSSEC validation.</summary>
+    private sealed class RootClients(RecursiveDnsClient resolver, ValidatingDnsClient validating, IDnsClient plain, IDnsClient secure) : IAsyncDisposable
+    {
+        public RecursiveDnsClient Resolver => resolver;
+        public ValidatingDnsClient Validating => validating;
+        /// <summary>Without validation, with the response cache if it is on.</summary>
+        public IDnsClient Plain => plain;
+        /// <summary>With validation, with the response cache if it is on.</summary>
+        public IDnsClient Secure => secure;
+
+        public int Flush(DnsNamePattern pattern)
+        {
+            int removed = (plain as CachingDnsClient)?.Remove(pattern) ?? 0;
+            removed += (secure as CachingDnsClient)?.Remove(pattern) ?? 0;
+            removed += resolver.Remove(pattern);
+            validating.Validator.ClearCache();
+            return removed;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (plain is CachingDnsClient) await plain.DisposeAsync().ConfigureAwait(false);
+            if (secure is CachingDnsClient) await secure.DisposeAsync().ConfigureAwait(false);
+            await validating.DisposeAsync().ConfigureAwait(false);
+            await resolver.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     /// <summary>The storage module.</summary>
@@ -110,8 +160,29 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     public string NodeName => _options.NodeName;
     /// <summary>The configuration values with the local copy that the server uses.</summary>
     public IDnsScriptConfig Config => _config;
-    /// <summary>The DNS client for the configured upstream servers.</summary>
+    /// <summary>The DNS client of the resolution mode: the upstream servers, or the resolution from the root servers.</summary>
     public IDnsClient Client => _client;
+    /// <summary>The DNS client for the configured upstream servers, in both resolution modes.</summary>
+    public IDnsClient ForwardClient => _forward;
+    /// <summary>True if the resolution mode is "recursive": <see cref="Client"/> resolves from the root servers.</summary>
+    public bool IsRecursive => _recursive;
+    /// <summary>The root servers in use by the recursive resolution, or empty before the configuration is read.</summary>
+    public IReadOnlyList<IPEndPoint> RootServers => _root?.Resolver.RootServers ?? [];
+
+    /// <summary>The DNS client that resolves from the root servers, in both resolution modes.</summary>
+    /// <param name="dnssec">Validate DNSSEC; null for the setting <see cref="DnsConfigKeys.RecursionDnssec"/>.</param>
+    public IDnsClient GetRootClient(bool? dnssec = null)
+    {
+        RootClients root = _root ?? throw new InvalidOperationException("The recursive resolution is not available: the list of root servers is not valid.");
+        return dnssec ?? _rootDnssec ? root.Secure : root.Plain;
+    }
+
+    /// <summary>Resolves from the root servers and validates DNSSEC, and returns the answer with its validation status.</summary>
+    public ValueTask<DnssecResult> ResolveValidatedAsync(DnsName name, DnsRecordType type, CancellationToken cancellationToken = default)
+    {
+        RootClients root = _root ?? throw new InvalidOperationException("The recursive resolution is not available: the list of root servers is not valid.");
+        return root.Validating.ResolveAsync(name, type, cancellationToken);
+    }
     public DateTimeOffset StartedAt { get; private set; }
     public bool IsRunning => Volatile.Read(ref _started) == 1 && !_stop.IsCancellationRequested;
     /// <summary>The bound DNS endpoints. Empty if the listeners are off or failed to start.</summary>
@@ -185,7 +256,8 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         await _log.DisposeAsync().ConfigureAwait(false);
         foreach (IDnsClient client in _clients.Values) await client.DisposeAsync().ConfigureAwait(false);
         _clients.Clear();
-        await _client.DisposeAsync().ConfigureAwait(false);
+        await _forward.DisposeAsync().ConfigureAwait(false);
+        if (_root is { } root) await root.DisposeAsync().ConfigureAwait(false);
         _logger.LogInformation("The modular DNS server '{Node}' stopped.", NodeName);
     }
 
@@ -234,12 +306,28 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
             }
             if (replacement is not null)
             {
-                IDnsClient old = _client;
-                _client = replacement;
-                _cache = cache;
+                IDnsClient old = _forward;
+                _forward = replacement;
+                _forwardCache = cache;
                 _clientKey = clientKey;
                 DisposeLater(old);
             }
+        }
+
+        ApplyRecursion(cacheEnabled);
+        _rootDnssec = _config.GetBoolean(DnsConfigKeys.RecursionDnssec, false);
+        bool recursive = _config.Get(DnsConfigKeys.Resolution, DnsConfigKeys.ResolutionForward).Trim().Equals(DnsConfigKeys.ResolutionRecursive, StringComparison.OrdinalIgnoreCase);
+        if (recursive && _root is null) _logger.LogError("The resolution mode is 'recursive', but no list of root servers is valid. The upstream servers answer until the list is corrected.");
+        _recursive = recursive && _root is not null;
+        if (_recursive)
+        {
+            _client = GetRootClient();
+            _cache = _client as CachingDnsClient;
+        }
+        else
+        {
+            _client = _forward;
+            _cache = _forwardCache;
         }
 
         // A new value of the flush key is a request to flush; the value at start was handled before this server ran.
@@ -265,7 +353,7 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     }
 
     /// <summary>Disposes a replaced client after the requests that still use it have ended.</summary>
-    private void DisposeLater(IDnsClient client) => _ = Task.Run(async () =>
+    private void DisposeLater(IAsyncDisposable client) => _ = Task.Run(async () =>
     {
         try
         {
@@ -276,6 +364,48 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         }
         await client.DisposeAsync().ConfigureAwait(false);
     });
+
+    /// <summary>
+    /// Builds the recursive resolver again after a change of the root servers, the IPv6 switch, the minimisation, or the
+    /// cache switch. A list that is not valid keeps the previous resolver.
+    /// </summary>
+    private void ApplyRecursion(bool cacheEnabled)
+    {
+        string roots = _config.Get(DnsConfigKeys.RootServers, "");
+        if (string.IsNullOrWhiteSpace(roots)) roots = RootServerHints.DefaultText;
+        bool ipv6 = _config.GetBoolean(DnsConfigKeys.RecursionIPv6, false);
+        int minimise = Math.Clamp(_config.GetInt32(DnsConfigKeys.RecursionMinimiseLabels, DnsConfigKeys.DefaultMinimiseLabels), 0, 127);
+        string rootKey = $"{roots}|{ipv6}|{minimise}|{cacheEnabled}";
+        if (rootKey == _rootKey) return;
+        RootClients replacement;
+        try
+        {
+            var options = new RecursiveDnsClientOptions
+            {
+                UseIPv6 = ipv6,
+                MinimiseLabels = minimise,
+                // Each step has a cache with the settings of the response cache, and the same limit for all steps together.
+                StepCache = cacheEnabled ? _cacheOptions : null,
+                TransportFactory = _options.RecursionTransportFactory,
+            };
+            options.RootServers.AddRange(RootServerHints.Parse(roots));
+            var resolver = new RecursiveDnsClient(options);
+            var validating = new ValidatingDnsClient(resolver, _options.RootTrustAnchors);
+            replacement = cacheEnabled
+                ? new RootClients(resolver, validating, new CachingDnsClient(resolver, _cacheOptions, ownsInner: false), new CachingDnsClient(validating, _cacheOptions, ownsInner: false))
+                : new RootClients(resolver, validating, resolver, validating);
+        }
+        catch (Exception e) when (e is FormatException or ArgumentException)
+        {
+            _logger.LogError("The root servers '{Roots}' are not valid: {Reason}. {Previous}", roots, e.Message,
+                _root is null ? "The recursive resolution is not available." : "The previous root servers stay in use.");
+            return;
+        }
+        RootClients? old = _root;
+        _root = replacement;
+        _rootKey = rootKey;
+        if (old is not null) DisposeLater(old);
+    }
 
     /// <summary>Builds a client from a server list. Entries with an https scheme use DNS over HTTPS; several kinds are tried in order.</summary>
     private static IDnsClient CreateClient(string servers)
@@ -294,7 +424,8 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     }
 
     /// <summary>
-    /// Removes the cached answers of the names that match the pattern from the response cache of this server and from
+    /// Removes the cached answers of the names that match the pattern from the response caches of this server (of the
+    /// upstream servers, and of the resolution from the root servers with its step caches and delegations) and from
     /// the caches of the upstream servers that scripts chose. To flush on all servers of a cluster, store the request in
     /// <see cref="DnsConfigKeys.CacheFlush"/> instead.
     /// </summary>
@@ -302,7 +433,8 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     public int FlushCache(DnsNamePattern pattern)
     {
         ArgumentNullException.ThrowIfNull(pattern);
-        int removed = _cache?.Remove(pattern) ?? 0;
+        int removed = _forwardCache?.Remove(pattern) ?? 0;
+        removed += _root?.Flush(pattern) ?? 0;
         foreach (IDnsClient client in _clients.Values)
             if (client is CachingDnsClient cache) removed += cache.Remove(pattern);
         return removed;
@@ -311,11 +443,12 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     internal IDnsClient GetClient(string servers)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(servers);
+        if (servers.Trim().Equals("root", StringComparison.OrdinalIgnoreCase)) return GetRootClient();
         return _clients.GetOrAdd(servers.Trim(), static (text, options) =>
         {
             IDnsClient client = CreateClient(text);
             return options is not null ? new CachingDnsClient(client, options) : client;
-        }, _cache is not null ? _cacheOptions : null);
+        }, _forwardCache is not null ? _cacheOptions : null);
     }
 
     /// <summary>Reads the cache settings into <paramref name="options"/>.</summary>
@@ -637,8 +770,11 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         long scriptErrors = 0;
         foreach (LoadedScript script in _generation.All) scriptErrors += Interlocked.Read(ref script.Errors);
         CachingDnsClient? cache = _cache;
+        RootClients? root = _root;
         return new ModularServerStatistics(StartedAt, Interlocked.Read(ref _requests), byStatus, scriptErrors, _log.RecordsWritten, _log.RecordsDropped,
-            cache?.Count ?? 0, cache?.Hits ?? 0, cache?.Misses ?? 0, _dns?.OpenTcpConnections ?? 0, Interlocked.Read(ref _polls), Interlocked.Read(ref _reloads));
+            cache?.Count ?? 0, cache?.Hits ?? 0, cache?.Misses ?? 0, _dns?.OpenTcpConnections ?? 0, Interlocked.Read(ref _polls), Interlocked.Read(ref _reloads),
+            _recursive, root?.Resolver.ZoneCount ?? 0, root?.Resolver.StepCacheCount ?? 0, root?.Resolver.StepQueries ?? 0, root?.Resolver.ServerQueries ?? 0,
+            root?.Validating.SecureCount ?? 0, root?.Validating.InsecureCount ?? 0, root?.Validating.BogusCount ?? 0, root?.Validating.IndeterminateCount ?? 0);
     }
 
     // ----- The request path -----

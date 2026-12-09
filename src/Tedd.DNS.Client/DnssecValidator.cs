@@ -70,6 +70,12 @@ public sealed class DnssecValidator
     /// <summary>The validation time. Null uses the system clock. Tests set a fixed time.</summary>
     public DateTimeOffset? ValidationTime { get; set; }
 
+    /// <summary>The number of zones whose validated keys (or validation failure) are cached.</summary>
+    public int CachedKeyCount => _keyCache.Count;
+
+    /// <summary>Removes the cached keys of all zones.</summary>
+    public void ClearCache() => _keyCache.Clear();
+
     /// <summary>Queries with the DO and CD bits and validates the response.</summary>
     public async ValueTask<DnssecResult> QueryAsync(DnsName name, DnsRecordType type, CancellationToken cancellationToken = default)
     {

@@ -98,7 +98,11 @@
                 <dt><code>Host.Timers</code></dt>
                 <dd><code>Add(name, interval)</code>, <code>Get(name)</code>, <code>Remove(name)</code>. The shortest interval is 10 ms.</dd>
                 <dt><code>Host.Client</code>, <code>Host.GetClient(servers)</code></dt>
-                <dd>The DNS client for the upstream servers of the settings (with the cache), or for servers that you name: <code>Host.GetClient("10.0.0.1, tls://9.9.9.9#dns.quad9.net")</code>. <code>await client.QueryAsync(name, type)</code> asks a question of your own.</dd>
+                <dd>The DNS client of the resolution mode of the settings (with the cache): the upstream servers, or the resolution from the root servers. Or a client for servers that you name: <code>Host.GetClient("10.0.0.1, tls://9.9.9.9#dns.quad9.net")</code>. <code>await client.QueryAsync(name, type)</code> asks a question of your own.</dd>
+                <dt><code>Host.ForwardClient</code>, <code>Host.GetRootClient(dnssec)</code></dt>
+                <dd>The upstream servers, and the resolution from the root servers, in both resolution modes: a script can send some names to the root servers and others to the upstream servers. <code>dnssec</code>: <code>true</code> validates and answers SERVFAIL for a bogus answer, <code>false</code> does not validate, <code>null</code> (default) follows the setting. <code>Host.GetClient("root")</code> is the root client with the setting.</dd>
+                <dt><code>await Host.ResolveValidatedAsync(name, type)</code></dt>
+                <dd>Resolves from the root servers and validates DNSSEC, whatever the setting. The result has the answer (<code>Response</code>) and its <code>Status</code>: <code>Secure</code>, <code>Insecure</code>, <code>Bogus</code>, or <code>Indeterminate</code>, with the <code>Reason</code>. The script decides what to send, for example <code>response.SetMessage(result.Response)</code>.</dd>
                 <dt><code>Host.Log</code></dt>
                 <dd><code>Write(request, response)</code> adds a record to the query log.</dd>
                 <dt><code>Host.Shared</code>, <code>Host.TouchSyncTokenAsync(name)</code></dt>

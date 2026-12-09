@@ -251,6 +251,46 @@
                     </div>
                 </div>
             </div>
+            @if (statistics.Steps != 0 || statistics.Recursive)
+            {
+                <div class="settings-note">
+                    <h3 class="settings-subhead">Resolution from the root servers</h3>
+                    <div class="settings-counts">
+                        <div class="settings-count">
+                            <div class="settings-count-value">@Number(statistics.RecursionZones)</div>
+                            <div class="settings-count-label">Known zones</div>
+                        </div>
+                        <div class="settings-count">
+                            <div class="settings-count-value">@Number(statistics.StepCacheEntries)</div>
+                            <div class="settings-count-label">Answers in the step caches</div>
+                        </div>
+                        <div class="settings-count">
+                            <div class="settings-count-value">@Number(statistics.Steps)</div>
+                            <div class="settings-count-label">Steps</div>
+                        </div>
+                        <div class="settings-count">
+                            <div class="settings-count-value">@Number(statistics.StepServerQueries)</div>
+                            <div class="settings-count-label">Asked a name server</div>
+                        </div>
+                        <div class="settings-count">
+                            <div class="settings-count-value">@Percent(statistics.Steps - statistics.StepServerQueries, statistics.Steps)</div>
+                            <div class="settings-count-label">Step cache hit rate</div>
+                        </div>
+                        <div class="settings-count">
+                            <div class="settings-count-value">@Number(statistics.DnssecSecure)</div>
+                            <div class="settings-count-label">DNSSEC secure</div>
+                        </div>
+                        <div class="settings-count">
+                            <div class="settings-count-value">@Number(statistics.DnssecInsecure)</div>
+                            <div class="settings-count-label">DNSSEC insecure</div>
+                        </div>
+                        <div class="settings-count">
+                            <div class="settings-count-value">@Number(statistics.DnssecBogus + statistics.DnssecIndeterminate)</div>
+                            <div class="settings-count-label">DNSSEC failed</div>
+                        </div>
+                    </div>
+                </div>
+            }
             <div class="settings-note">
                 <h3 class="settings-subhead">Log, store and scripts</h3>
                 <div class="settings-counts">

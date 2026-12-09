@@ -1,7 +1,9 @@
 // @order 90000
-// Built-in: sends each request that no earlier script answered to the upstream servers ("server.upstreams").
+// Built-in: sends each request that no earlier script answered to Host.Client: the upstream servers ("server.upstreams"),
+// or with the resolution mode "recursive" ("server.resolution") the resolution from the root servers ("recursion.rootServers").
 // Conditional forwarding ("forward.conditional", one rule for each line: domain=server[,server]) sends the
-// requests for a domain and its subdomains to other servers, for example a home router for "home.lan".
+// requests for a domain and its subdomains to other servers, for example a home router for "home.lan". The server "root"
+// resolves the domain from the root servers in either mode.
 public sealed class Forward : DnsScript
 {
     private sealed record Rule(string Domain, IDnsClient Client);

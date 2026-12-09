@@ -77,6 +77,10 @@ internal sealed class ScriptHost(ModularDnsServer server, ScriptGeneration gener
     public string ScriptName => scriptName;
     public string NodeName => server.NodeName;
     public IDnsClient Client => server.Client;
+    public IDnsClient ForwardClient => server.ForwardClient;
+    public IDnsClient GetRootClient(bool? dnssec = null) => server.GetRootClient(dnssec);
+    public ValueTask<DnssecResult> ResolveValidatedAsync(DnsName name, DnsRecordType type, CancellationToken cancellationToken = default)
+        => server.ResolveValidatedAsync(name, type, cancellationToken);
     public IDnsScriptConfig Config => server.ConfigStore;
     public IDnsQueryLog Log => server.QueryLog;
     public IDnsScriptTimers Timers => TimerSet;

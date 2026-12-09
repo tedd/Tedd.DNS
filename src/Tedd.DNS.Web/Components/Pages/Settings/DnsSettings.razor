@@ -6,8 +6,103 @@
     <SettingsScriptNotice Script="forward" Effect="No question goes to the upstream servers, and the conditional forwarding has no effect, until the script is on again." />
     <SettingsScriptNotice Script="ratelimit" Effect="The rate limit has no effect until the script is on again." />
 
+    <SettingsCard Title="Resolution" Icon="globe" Sub="How this server finds the answers for names on the internet: from upstream resolvers, or itself from the root servers."
+                  Dirty="resolutionDraft.IsDirty" Busy="Busy" ChangedElsewhere="resolutionDraft.ChangedElsewhere" OnSave="SaveResolutionAsync" OnDiscard="() => Discard(resolutionDraft)">
+        <SettingsRow Name="Resolution mode" Key="@DnsConfigKeys.Resolution"
+                     Help="Scripts can use both ways in both modes: Host.ForwardClient for the upstream servers, Host.GetRootClient() for the root servers. A conditional forwarding rule with the server 'root' resolves its domain from the root servers.">
+            <div class="settings-options" role="radiogroup" aria-label="Resolution mode">
+                @foreach ((string value, string title, string text) in ResolutionOptions)
+                {
+                    <label class="settings-option @(resolution.Value == value ? "on" : "")">
+                        <input type="radio" name="dns-resolution" checked="@(resolution.Value == value)" @onchange="() => resolution.Value = value" />
+                        <span>
+                            <span class="settings-option-title">@title</span> <code>@value</code>
+                            <span class="settings-option-text" style="display:block">@text</span>
+                        </span>
+                    </label>
+                }
+            </div>
+        </SettingsRow>
+        <SettingsRow Name="DNSSEC validation" Key="@DnsConfigKeys.RecursionDnssec"
+                     Help="For the resolution from the root servers: check the signatures of the answers, from the root trust anchors of IANA down to the name. An answer with a wrong or missing signature in a signed zone becomes SERVFAIL; a correct signed answer gets the AD bit. Answers from unsigned zones are not changed. A client that sets the CD bit gets the answer without the check. Scripts can check each answer with Host.ResolveValidatedAsync.">
+            <Toggle Value="dnssec.IsOn" ValueChanged="value => dnssec.IsOn = value" Label="DNSSEC validation">@(dnssec.IsOn ? "On" : "Off")</Toggle>
+        </SettingsRow>
+        <SettingsRow Name="Root servers" For="dns-root-new" Key="@DnsConfigKeys.RootServers" Error="@rootServers.Error">
+            <HelpContent>
+                The servers where the resolution of each name starts. They give the servers of the top-level domains, which give the servers of the domains, and so on.
+                Each step has a cache with the settings of the answer cache below, so a later question for the same domain starts at the closest known step.
+                Forms: <code>198.41.0.4</code>, <code>[2001:503:ba3e::2:30]</code>, <code>192.0.2.1:5353</code>. Change the list only for a private root (for example in a closed network) or for tests.
+            </HelpContent>
+            <ChildContent>
+                @if (rootServers.Value.Length == 0)
+                {
+                    <p class="field-hint" style="margin:0 0 .5rem">The 13 root servers of IANA. While the list is not changed, an update of this list in a new version of Tedd.DNS applies without a change here.</p>
+                }
+                else
+                {
+                    <div class="alert alert-warn" style="margin:0 0 .5rem"><Icon Name="alert" /><span>The list is changed. A new version of Tedd.DNS does not change it. <button type="button" class="btn btn-ghost btn-sm" @onclick="RestoreRoots">Use the root servers of IANA</button></span></div>
+                }
+                @if (roots.Count == 0)
+                {
+                    <div class="alert alert-warn" style="margin:0 0 .5rem"><Icon Name="alert" /><span>No root server is in the list. Add one, or use the root servers of IANA.</span></div>
+                }
+                else
+                {
+                    <ol class="settings-list settings-roots">
+                        @foreach (RootLine line in roots)
+                        {
+                            string? error = SettingsDnsRules.ValidateRoot(line.Text);
+                            bool unused = error is null && !ipv6.IsOn && SettingsDnsRules.IsIPv6Root(line.Text);
+                            <li class="settings-list-item @(error is null ? "" : "invalid")" title="@error" @key="line">
+                                <input class="input input-sm mono" aria-label="Root server address" autocomplete="off" spellcheck="false" @bind="line.Text" @bind:event="oninput" @bind:after="SyncRoots" />
+                                @if (error is not null)
+                                {
+                                    <span class="badge badge-blocked">Not valid</span>
+                                }
+                                else
+                                {
+                                    <span class="badge badge-muted hide-narrow">@(SettingsDnsRules.RootName(line.Text)?.Replace(".root-servers.net", "") ?? "Custom")</span>
+                                    @if (unused)
+                                    {
+                                        <span class="badge badge-muted" title="IPv6 is off: this address is not used.">IPv6 off</span>
+                                    }
+                                }
+                                <button type="button" class="btn btn-ghost btn-icon btn-sm" @onclick="() => RemoveRoot(line)" title="Remove" aria-label="Remove the root server @line.Text"><Icon Name="x" /></button>
+                            </li>
+                        }
+                    </ol>
+                }
+                <form class="input-group" style="margin-top:.5rem" @onsubmit="AddRoots">
+                    <input id="dns-root-new" class="input mono @(newRootError is null ? "" : "invalid")" placeholder="198.41.0.4" autocomplete="off" spellcheck="false" @bind="newRoot" @bind:event="oninput" />
+                    <button type="submit" class="btn" disabled="@string.IsNullOrWhiteSpace(newRoot)"><Icon Name="plus" /> Add</button>
+                </form>
+                @if (newRootError is not null)
+                {
+                    <div class="field-error" role="alert">@newRootError</div>
+                }
+            </ChildContent>
+        </SettingsRow>
+        <SettingsAdvanced Title="Recursive resolution" Open="@(minimise.Error is not null)">
+            <SettingsRow Name="IPv6" Key="@DnsConfigKeys.RecursionIPv6"
+                         Help="Use the IPv6 addresses of the root servers and of the name servers too. Turn this on only if this server has an IPv6 connection to the internet; else each IPv6 address costs a timeout.">
+                <Toggle Value="ipv6.IsOn" ValueChanged="value => ipv6.IsOn = value" Label="IPv6">@(ipv6.IsOn ? "On" : "Off")</Toggle>
+            </SettingsRow>
+            <SettingsRow Name="Minimise names up to" For="dns-minimise" Key="@DnsConfigKeys.RecursionMinimiseLabels" Error="@minimise.Error"
+                         Help="QNAME minimisation (RFC 9156): a server gets only the part of the name that it needs. With 3, a root server sees only 'com' of 'www.shop.example.com', a server of 'com' only 'example.com', and a server of 'example.com' first 'shop.example.com'. Longer names go to the servers in full, which saves one question for each further label. 0 sends the full name to every server.">
+                <div class="settings-inline">
+                    <input id="dns-minimise" class="input @(minimise.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="minimise.Value" @bind:event="oninput" />
+                    <span class="settings-unit">labels (0 to 127; 0 = off)</span>
+                </div>
+            </SettingsRow>
+        </SettingsAdvanced>
+    </SettingsCard>
+
     <SettingsCard Title="Upstream DNS servers" Icon="server" Sub="The resolvers that answer the questions for names on the internet."
                   Dirty="upstreamDraft.IsDirty" Busy="Busy" ChangedElsewhere="upstreamDraft.ChangedElsewhere" OnSave="SaveUpstreamsAsync" OnDiscard="() => Discard(upstreamDraft)">
+        @if (resolution.Stored == DnsConfigKeys.ResolutionRecursive)
+        {
+            <div class="alert" style="margin-bottom:.8rem"><Icon Name="info" /><span>The resolution mode is "from the root servers". The upstream servers answer only for scripts that ask them (Host.ForwardClient), and for conditional forwarding rules that name them.</span></div>
+        }
         <div class="settings-note">
             <p>
                 Select the servers of one or more public resolvers, or add the address of another server below. For most networks, the two IPv4 addresses of one resolver are enough.
@@ -103,7 +198,8 @@
                 for example <code>home.lan</code> or <code>fritz.box</code> with the address of your router, so that the query log can show device names.
                 For the reverse lookup of the addresses 192.168.1.x, the domain is <code>1.168.192.in-addr.arpa</code>.
             </p>
-            <p class="muted">If two rules match, the rule with the longer domain is used. Blocking and the local DNS records come before these rules.</p>
+            <p class="muted">If two rules match, the rule with the longer domain is used. Blocking and the local DNS records come before these rules.
+                The server <code>root</code> resolves the domain from the root servers, also when the resolution mode is "upstream servers".</p>
             <span class="setting-key">@UiConfigKeys.ConditionalForwarding</span>
         </div>
         @if (rules.Exists(r => r.IsRule))
@@ -166,7 +262,7 @@
     <SettingsCard Title="Cache and server" Icon="database" Sub="The memory for answers, and options of the DNS server itself."
                   Dirty="engineDraft.IsDirty" Busy="Busy" ChangedElsewhere="engineDraft.ChangedElsewhere" OnSave="SaveEngineAsync" OnDiscard="() => Discard(engineDraft)">
         <SettingsRow Name="Answer cache" Key="@DnsConfigKeys.CacheEnabled"
-                     Help="Keep the answers of the upstream servers in memory for the time that each answer permits. This makes repeated questions fast. A change of this switch empties the cache.">
+                     Help="Keep the answers of the upstream servers in memory for the time that each answer permits. This makes repeated questions fast. The resolution from the root servers also keeps the answer of each step (root, top-level domain, domain) with these settings. A change of this switch empties the cache.">
             <Toggle Value="cacheEnabled.IsOn" ValueChanged="value => cacheEnabled.IsOn = value" Label="Answer cache">@(cacheEnabled.IsOn ? "On" : "Off")</Toggle>
         </SettingsRow>
         <SettingsRow Name="Cache size" For="cache-entries" Key="@DnsConfigKeys.CacheMaxEntries" Error="@cacheEntries.Error"
@@ -264,6 +360,18 @@
 }
 
 @code {
+    private static readonly (string Value, string Title, string Text)[] ResolutionOptions =
+    [
+        (DnsConfigKeys.ResolutionForward, "Upstream servers (default)", "Send each question to the upstream servers below. They resolve the name and see all questions."),
+        (DnsConfigKeys.ResolutionRecursive, "From the root servers", "Resolve each name itself: ask a root server, then the servers of the top-level domain, then those of the domain. No upstream resolver sees the questions; the first question for a domain is slower."),
+    ];
+
+    /// <summary>One line of the root server editor.</summary>
+    private sealed class RootLine
+    {
+        public string Text { get; set; } = "";
+    }
+
     private static readonly (string Value, string Title, string Text)[] UnhandledOptions =
     [
         ("refused", "Refuse (default)", "Answers REFUSED. The client asks its next DNS server."),
@@ -271,6 +379,11 @@
         ("drop", "No answer", "Sends nothing. The client waits until its time limit."),
     ];
 
+    private SettingsDraft resolutionDraft = default!;
+    private SettingsField resolution = default!, dnssec = default!, rootServers = default!, ipv6 = default!, minimise = default!;
+    private List<RootLine> roots = [];
+    private string newRoot = "";
+    private string? newRootError;
     private SettingsDraft upstreamDraft = default!, forwardDraft = default!, limitDraft = default!, engineDraft = default!;
     private SettingsField upstreams = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, cacheStale = default!, cacheQuickReply = default!, cacheQuick = default!, cacheRefreshAge = default!, unhandled = default!, syncSeconds = default!;
     private List<string> servers = [];
@@ -282,6 +395,13 @@
     protected override void OnInitialized()
     {
         base.OnInitialized();
+        resolutionDraft = NewDraft();
+        resolution = resolutionDraft.Add(DnsConfigKeys.Resolution, raw => raw?.Trim().ToLowerInvariant() == DnsConfigKeys.ResolutionRecursive ? DnsConfigKeys.ResolutionRecursive : DnsConfigKeys.ResolutionForward);
+        dnssec = resolutionDraft.ServerSwitch(DnsConfigKeys.RecursionDnssec, false);
+        // An absent or empty value means the root servers of IANA: the field is empty then, and the editor shows that list.
+        rootServers = resolutionDraft.Add(DnsConfigKeys.RootServers, raw => FormatRoots(SettingsDnsRules.SplitRoots(raw)));
+        ipv6 = resolutionDraft.ServerSwitch(DnsConfigKeys.RecursionIPv6, false);
+        minimise = resolutionDraft.Number(DnsConfigKeys.RecursionMinimiseLabels, DnsConfigKeys.DefaultMinimiseLabels);
         upstreamDraft = NewDraft();
         // An absent value means the default servers, so the page shows these as selected.
         upstreams = upstreamDraft.Add(DnsConfigKeys.Upstreams, raw => FormatServers(SettingsDnsRules.SplitServers(string.IsNullOrWhiteSpace(raw) ? DnsConfigKeys.DefaultUpstreams : raw)));
@@ -308,8 +428,75 @@
     // change of the store that the field followed, and after Discard.
     protected override void OnStoredValuesChanged()
     {
+        if (RootValue() != rootServers.Value)
+            roots = [.. (rootServers.Value.Length == 0 ? SettingsDnsRules.DefaultRoots : SettingsDnsRules.SplitRoots(rootServers.Value)).Select(text => new RootLine { Text = text })];
         if (FormatServers(servers) != upstreams.Value) servers = [.. SettingsDnsRules.SplitServers(upstreams.Value)];
         if (SettingsDnsRules.FormatForwarding(rules) != forwarding.Value) rules = SettingsDnsRules.ParseForwarding(forwarding.Value);
+    }
+
+    // ----- Resolution -----
+
+    /// <summary>The stored form of a root list: empty for the root servers of IANA in their order, else the entries with ", " between them.</summary>
+    private static string FormatRoots(IEnumerable<string> list)
+    {
+        string[] entries = [.. list.Select(e => e.Trim()).Where(e => e.Length != 0)];
+        return entries.SequenceEqual(SettingsDnsRules.DefaultRoots, StringComparer.OrdinalIgnoreCase) ? "" : string.Join(", ", entries);
+    }
+
+    /// <summary>The field value of the editor. An empty list is one space, so that it is not taken for the list of IANA; the save rejects it.</summary>
+    private string RootValue()
+    {
+        string value = FormatRoots(roots.Select(r => r.Text));
+        return value.Length == 0 && roots.All(r => string.IsNullOrWhiteSpace(r.Text)) ? " " : value;
+    }
+
+    private void SyncRoots()
+    {
+        rootServers.Value = RootValue();
+        rootServers.Error = null;
+    }
+
+    private void RemoveRoot(RootLine line)
+    {
+        roots.Remove(line);
+        SyncRoots();
+    }
+
+    private void AddRoots()
+    {
+        newRootError = null;
+        string[] entries = SettingsDnsRules.SplitRoots(newRoot);
+        if (entries.Select(SettingsDnsRules.ValidateRoot).FirstOrDefault(message => message is not null) is { } error)
+        {
+            newRootError = error;
+            return;
+        }
+        foreach (string entry in entries)
+            if (!roots.Exists(r => SettingsDnsRules.RootKey(r.Text) == SettingsDnsRules.RootKey(entry))) roots.Add(new RootLine { Text = entry });
+        newRoot = "";
+        SyncRoots();
+    }
+
+    private void RestoreRoots()
+    {
+        roots = [.. SettingsDnsRules.DefaultRoots.Select(text => new RootLine { Text = text })];
+        SyncRoots();
+    }
+
+    private async Task SaveResolutionAsync()
+    {
+        resolutionDraft.ClearErrors();
+        List<string> entries = [.. roots.Select(r => r.Text.Trim()).Where(t => t.Length != 0)];
+        if (entries.Count == 0) rootServers.Error = "Add at least one root server, or use the root servers of IANA.";
+        else if (entries.Select(SettingsDnsRules.ValidateRoot).FirstOrDefault(message => message is not null) is { } error) rootServers.Error = error;
+        else if (!ipv6.IsOn && entries.All(SettingsDnsRules.IsIPv6Root)) rootServers.Error = "All root servers have IPv6 addresses, and IPv6 is off. Add an IPv4 address, or turn IPv6 on.";
+        else rootServers.Value = FormatRoots(entries);
+        minimise.RequireNumber(0, 127);
+        if (resolutionDraft.HasErrors) return;
+        string message = resolution.Value == DnsConfigKeys.ResolutionRecursive
+            ? "The resolution settings are saved. The DNS server resolves from the root servers."
+            : "The resolution settings are saved. The DNS server sends the questions to the upstream servers.";
+        await SaveAsync(resolutionDraft, message);
     }
 
     // ----- Upstream servers -----
@@ -355,7 +542,7 @@
     {
         newServerError = null;
         string[] entries = SettingsDnsRules.SplitServers(newServer);
-        if (entries.Select(SettingsDnsRules.ValidateServer).FirstOrDefault(message => message is not null) is { } error)
+        if (entries.Select(server => SettingsDnsRules.ValidateServer(server)).FirstOrDefault(message => message is not null) is { } error)
         {
             newServerError = error;
             return;

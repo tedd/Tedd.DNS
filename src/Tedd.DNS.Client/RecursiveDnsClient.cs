@@ -1,0 +1,669 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+
+namespace Tedd.DNS.Client;
+
+/// <summary>Options for <see cref="RecursiveDnsClient"/>.</summary>
+public sealed class RecursiveDnsClientOptions
+{
+    /// <summary>The root servers. Empty uses <see cref="RootServerHints.Default"/>.</summary>
+    public List<IPEndPoint> RootServers { get; } = [];
+
+    /// <summary>Use IPv6 addresses of the root servers and of the name servers. The default is false.</summary>
+    public bool UseIPv6 { get; set; }
+
+    /// <summary>
+    /// The options of the step caches: each zone (the root, each top-level domain, each other zone) has a response
+    /// cache with these options. Null turns the step caches off. The client reads the values at each lookup.
+    /// <see cref="DnsCacheOptions.MaxEntries"/> limits the entries of all step caches together.
+    /// </summary>
+    public DnsCacheOptions? StepCache { get; set; } = new();
+
+    /// <summary>
+    /// QNAME minimisation (RFC 9156) for the names of up to this number of labels. A server gets only the labels that
+    /// it needs: a root server gets "com" for "www.example.com", a server of "com" gets "example.com". Longer names go
+    /// to the servers in full, which saves a query for each further label. The default is 3; 0 turns minimisation off.
+    /// </summary>
+    public int MinimiseLabels { get; set; } = 3;
+
+    /// <summary>The time to wait for one server. The default is 1.5 seconds.</summary>
+    public TimeSpan Timeout { get; set; } = TimeSpan.FromMilliseconds(1500);
+
+    /// <summary>The number of servers of one zone that one step tries. The default is 3.</summary>
+    public int MaxServersPerStep { get; set; } = 3;
+
+    /// <summary>The largest number of step queries for one request, the lookups of name server addresses included. The default is 100.</summary>
+    public int MaxQueriesPerRequest { get; set; } = 100;
+
+    /// <summary>The largest number of CNAME records in one answer chain. The default is 12.</summary>
+    public int MaxCnameChain { get; set; } = 12;
+
+    /// <summary>The largest depth of lookups of name server addresses that the referral did not give (glueless delegations). The default is 4.</summary>
+    public int MaxGluelessDepth { get; set; } = 4;
+
+    /// <summary>The largest number of known zones. The least recently used zones are removed first. The default is 20000.</summary>
+    public int MaxZones { get; set; } = 20_000;
+
+    /// <summary>Creates the client for one server address. Null uses a <see cref="DnsClient"/> over UDP with TCP fallback. For tests.</summary>
+    public Func<IPEndPoint, IDnsClient>? TransportFactory { get; set; }
+
+    /// <summary>The clock, or null for the system clock. For tests.</summary>
+    public TimeProvider? TimeProvider { get; set; }
+}
+
+/// <summary>
+/// A recursive resolver: it resolves each question from the root servers down through the delegations, as a resolver
+/// of an internet provider does, without an upstream resolver.
+/// </summary>
+/// <remarks>
+/// <para>Each zone that the resolver visits keeps its servers (from the referral of its parent) for the TTL of the NS
+/// records, and a step cache (a <see cref="CachingDnsClient"/>) of the answers of these servers. A later question below
+/// the same zone starts at the closest known zone and reuses the cached steps.</para>
+/// <para>The client answers with the DO bit of the request: with DO, the response has the DNSSEC records. It does not
+/// validate; <see cref="ValidatingDnsClient"/> on top of it does.</para>
+/// <para>The response has RA set and AA clear. The answer section has the complete CNAME chain; a negative answer has
+/// the SOA record (and with DO the NSEC or NSEC3 records) of the zone that gave it.</para>
+/// </remarks>
+public sealed class RecursiveDnsClient : IDnsClient
+{
+    private sealed class Zone
+    {
+        public required DnsName Name;
+        public volatile IPEndPoint[] Addresses = [];
+        public volatile DnsName[] NameServers = [];
+        public long ExpiresAt;
+        public long LastUsed;
+        public required IDnsClient Client;
+        public CachingDnsClient? Cache;
+    }
+
+    /// <summary>Sends a step query to the servers of one zone, the fastest first.</summary>
+    private sealed class ZoneClient(RecursiveDnsClient owner, Zone zone) : IDnsClient
+    {
+        public async ValueTask<int> QueryAsync(ReadOnlyMemory<byte> query, Memory<byte> responseBuffer, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref owner._serverQueries);
+            IPEndPoint[] addresses = owner.Order(zone.Addresses);
+            if (addresses.Length == 0) throw new DnsClientException($"No address of a name server of {Display(zone.Name)} is known.");
+            int tries = Math.Min(addresses.Length, Math.Max(1, owner._options.MaxServersPerStep));
+            DnsClientException? failure = null;
+            for (int i = 0; i < tries; i++)
+            {
+                IPEndPoint server = addresses[i];
+                long start = Stopwatch.GetTimestamp();
+                try
+                {
+                    int length = await owner.GetTransport(server).QueryAsync(query, responseBuffer, cancellationToken).ConfigureAwait(false);
+                    owner.RecordTime(server, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                    var code = (DnsResponseCode)(responseBuffer.Span[3] & 0x0F);
+                    if (code is DnsResponseCode.ServerFailure or DnsResponseCode.NotImplemented or DnsResponseCode.Refused)
+                    {
+                        failure = new DnsClientException($"The name server {server} of {Display(zone.Name)} answered {code.ToMnemonic()}.");
+                        continue;
+                    }
+                    return length;
+                }
+                catch (DnsClientException e)
+                {
+                    owner.RecordTime(server, owner._options.Timeout.TotalMilliseconds * 2);
+                    failure = e;
+                }
+            }
+            throw failure ?? new DnsClientException($"No name server of {Display(zone.Name)} answered.");
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class Transport(IDnsClient client)
+    {
+        public readonly IDnsClient Client = client;
+        public long LastUsed;
+    }
+
+    /// <summary>The state of one request: the query budget, and the names whose addresses are being looked up.</summary>
+    private sealed class Context(bool dnssecOk)
+    {
+        public readonly bool DnssecOk = dnssecOk;
+        public int Queries;
+        public int GluelessDepth;
+        public readonly HashSet<DnsName> Resolving = [];
+    }
+
+    /// <summary>The result of one resolution: the response code, the answer chain, and the authority records of a negative answer.</summary>
+    private readonly record struct Resolution(DnsResponseCode Code, List<DnsRecord> Answers, List<DnsRecord> Authority);
+
+    private const int MaxTransports = 4096;
+    private const int MaxSteps = 64;
+
+    private readonly RecursiveDnsClientOptions _options;
+    private readonly TimeProvider _time;
+    private readonly Zone _root;
+    private readonly ConcurrentDictionary<DnsName, Zone> _zones = new();
+    private readonly ConcurrentDictionary<IPEndPoint, Transport> _transports = new();
+    private readonly ConcurrentDictionary<IPEndPoint, double> _serverTimes = new();
+    private long _requests, _stepQueries, _serverQueries, _failures, _nextBoundCheck;
+    private int _trimming;
+    private volatile bool _disposed;
+
+    public RecursiveDnsClient(RecursiveDnsClientOptions? options = null)
+    {
+        _options = options ?? new RecursiveDnsClientOptions();
+        _time = _options.TimeProvider ?? TimeProvider.System;
+        IPEndPoint[] roots = _options.RootServers.Count != 0
+            ? [.. _options.RootServers]
+            : [.. RootServerHints.Default.Select(h => new IPEndPoint(h.IPv4, 53)).Concat(RootServerHints.Default.Select(h => new IPEndPoint(h.IPv6, 53)))];
+        roots = [.. roots.Where(UsesFamily)];
+        if (roots.Length == 0)
+            throw new ArgumentException(_options.UseIPv6 ? "The list of root servers is empty." : "The list of root servers has no IPv4 address, and IPv6 is off.", nameof(options));
+        _root = CreateZone(DnsName.Root);
+        _root.Addresses = roots;
+        _root.ExpiresAt = long.MaxValue;
+    }
+
+    /// <summary>The options. A change of the step cache options applies to the next lookup.</summary>
+    public RecursiveDnsClientOptions Options => _options;
+
+    /// <summary>The root servers in use.</summary>
+    public IReadOnlyList<IPEndPoint> RootServers => _root.Addresses;
+
+    /// <summary>The requests that this client resolved.</summary>
+    public long Requests => Interlocked.Read(ref _requests);
+    /// <summary>The steps of all requests: one for each question to the servers of a zone, from the step cache or not.</summary>
+    public long StepQueries => Interlocked.Read(ref _stepQueries);
+    /// <summary>The steps that went to the name servers: the step cache did not have the answer.</summary>
+    public long ServerQueries => Interlocked.Read(ref _serverQueries);
+    /// <summary>The requests that failed: no answer, a loop, or a limit.</summary>
+    public long Failures => Interlocked.Read(ref _failures);
+    /// <summary>The known zones, the root included.</summary>
+    public int ZoneCount => _zones.Count + 1;
+    /// <summary>The entries of all step caches.</summary>
+    public int StepCacheCount => (_root.Cache?.Count ?? 0) + _zones.Values.Sum(z => z.Cache?.Count ?? 0);
+
+    private long Now
+    {
+        get
+        {
+            long timestamp = _time.GetTimestamp(), frequency = _time.TimestampFrequency;
+            return timestamp / frequency * 1000 + timestamp % frequency * 1000 / frequency;
+        }
+    }
+
+    private bool UsesFamily(IPEndPoint endPoint) => _options.UseIPv6 || endPoint.AddressFamily == AddressFamily.InterNetwork;
+
+    private static string Display(DnsName name) => name.IsRoot ? "the root zone" : name.ToString();
+
+    private Zone CreateZone(DnsName name)
+    {
+        var zone = new Zone { Name = name, Client = null! };
+        IDnsClient servers = new ZoneClient(this, zone);
+        if (_options.StepCache is { } cacheOptions) zone.Client = zone.Cache = new CachingDnsClient(servers, cacheOptions, ownsInner: true, _time);
+        else zone.Client = servers;
+        return zone;
+    }
+
+    // ----- Request -----
+
+    public async ValueTask<int> QueryAsync(ReadOnlyMemory<byte> query, Memory<byte> responseBuffer, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!DnsMessage.TryParse(query.Span, out DnsMessage? request)) throw new DnsClientException("The query is not a valid DNS message.");
+        Interlocked.Increment(ref _requests);
+        var response = new DnsMessage
+        {
+            Id = request.Id,
+            IsResponse = true,
+            OpCode = request.OpCode,
+            RecursionDesired = request.RecursionDesired,
+            RecursionAvailable = true,
+            CheckingDisabled = request.CheckingDisabled,
+        };
+        response.Questions.AddRange(request.Questions);
+        bool dnssecOk = request.Edns?.DnssecOk == true;
+        if (request.Edns is not null) response.Edns = new DnsEdns { DnssecOk = dnssecOk };
+
+        if (request.OpCode != DnsOpCode.Query) response.ResponseCode = DnsResponseCode.NotImplemented;
+        else if (request.Questions.Count != 1) response.ResponseCode = DnsResponseCode.FormatError;
+        else if (request.Questions[0].Class != DnsClass.IN || request.Questions[0].Type is DnsRecordType.AXFR or DnsRecordType.IXFR)
+            response.ResponseCode = DnsResponseCode.Refused;
+        else
+        {
+            DnsQuestion question = request.Questions[0];
+            Resolution result;
+            try
+            {
+                result = await ResolveAsync(question.Name, question.Type, new Context(dnssecOk), cancellationToken).ConfigureAwait(false);
+            }
+            catch (DnsClientException)
+            {
+                Interlocked.Increment(ref _failures);
+                throw;
+            }
+            response.ResponseCode = result.Code;
+            response.Answers.AddRange(result.Answers);
+            response.Authorities.AddRange(result.Authority);
+            if (!dnssecOk)
+            {
+                response.Answers.RemoveAll(r => IsDnssecType(r.Type) && r.Type != question.Type);
+                response.Authorities.RemoveAll(r => IsDnssecType(r.Type));
+            }
+        }
+        return response.Write(responseBuffer.Span);
+    }
+
+    private static bool IsDnssecType(DnsRecordType type) => type is DnsRecordType.RRSIG or DnsRecordType.NSEC or DnsRecordType.NSEC3;
+
+    /// <summary>Resolves a name and follows the CNAME records to other zones.</summary>
+    private async ValueTask<Resolution> ResolveAsync(DnsName name, DnsRecordType type, Context context, CancellationToken cancellationToken)
+    {
+        var answers = new List<DnsRecord>();
+        var seen = new HashSet<DnsName> { name };
+        DnsName current = name;
+        for (int hop = 0; ; hop++)
+        {
+            DnsMessage step = await ResolveAtAuthorityAsync(current, type, context, cancellationToken).ConfigureAwait(false);
+            if (step.ResponseCode is not (DnsResponseCode.NoError or DnsResponseCode.NameError)) return new Resolution(step.ResponseCode, answers, []);
+
+            // DNAME records above the name come first; then the chain from the name in this answer.
+            foreach (DnsRecord record in step.Answers)
+                if (record.Type == DnsRecordType.DNAME && current.IsSubdomainOf(record.Name) && current != record.Name) AddWithSignatures(answers, step, record.Name, DnsRecordType.DNAME);
+            DnsName target = current;
+            bool final = false;
+            for (int i = 0; i <= _options.MaxCnameChain; i++)
+            {
+                if (step.Answers.Exists(r => r.Name == target && (r.Type == type || type == DnsRecordType.ANY)))
+                {
+                    if (type == DnsRecordType.ANY) foreach (DnsRecord r in step.Answers.Where(r => r.Name == target)) AddOnce(answers, r);
+                    else AddWithSignatures(answers, step, target, type);
+                    final = true;
+                    break;
+                }
+                DnsRecord? cname = step.Answers.Find(r => r.Name == target && r.Type == DnsRecordType.CNAME);
+                if (cname?.Data is not NameRecordData data) break;
+                AddWithSignatures(answers, step, target, DnsRecordType.CNAME);
+                target = data.Target;
+                if (!seen.Add(target)) throw new DnsClientException($"The CNAME records of {name} form a loop.");
+            }
+            if (final) return new Resolution(DnsResponseCode.NoError, answers, []);
+            if (target == current || step.ResponseCode == DnsResponseCode.NameError)
+            {
+                // A negative answer for the end of the chain: the SOA record and the denial records of its zone.
+                List<DnsRecord> authority = step.Authorities.FindAll(r => r.Type is DnsRecordType.SOA or DnsRecordType.NSEC or DnsRecordType.NSEC3
+                    || r.Data is RrsigRecordData { TypeCovered: DnsRecordType.SOA or DnsRecordType.NSEC or DnsRecordType.NSEC3 });
+                return new Resolution(step.ResponseCode, answers, authority);
+            }
+            if (hop >= _options.MaxCnameChain) throw new DnsClientException($"The CNAME chain of {name} is longer than {_options.MaxCnameChain}.");
+            current = target;
+        }
+    }
+
+    private static void AddOnce(List<DnsRecord> list, DnsRecord record)
+    {
+        if (!list.Exists(r => r.Name == record.Name && r.Type == record.Type && r.Data.Equals(record.Data))) list.Add(record);
+    }
+
+    private static void AddWithSignatures(List<DnsRecord> list, DnsMessage step, DnsName owner, DnsRecordType type)
+    {
+        foreach (DnsRecord record in step.Answers)
+        {
+            if (record.Name != owner) continue;
+            if (record.Type == type || record.Data is RrsigRecordData rrsig && rrsig.TypeCovered == type) AddOnce(list, record);
+        }
+    }
+
+    /// <summary>
+    /// Asks the servers that are authoritative for the name, from the closest known zone down through the referrals.
+    /// Type DS goes to the servers of the parent zone. Returns the answer of the authoritative servers.
+    /// </summary>
+    private async ValueTask<DnsMessage> ResolveAtAuthorityAsync(DnsName name, DnsRecordType type, Context context, CancellationToken cancellationToken)
+    {
+        bool parentSide = type == DnsRecordType.DS && !name.IsRoot;
+        DnsName anchor = parentSide ? name.GetParent() : name;
+        Zone zone = FindZone(anchor);
+        int labels = name.LabelCount;
+        int revealed = zone.Name.LabelCount;
+        bool full = false, nxdomainRetry = false;
+        for (int step = 0; step < MaxSteps; step++)
+        {
+            int next = Math.Max(revealed, zone.Name.LabelCount) + 1;
+            bool minimise = !full && next <= _options.MinimiseLabels && next < labels;
+            DnsName stepName = minimise ? name.GetSuffix(next) : name;
+            DnsRecordType stepType = minimise ? DnsRecordType.NS : type;
+            DnsMessage response = await QueryZoneAsync(zone, stepName, stepType, context, cancellationToken).ConfigureAwait(false);
+
+            if (response.ResponseCode is not (DnsResponseCode.NoError or DnsResponseCode.NameError))
+            {
+                if (!minimise) return response;
+                full = true;
+                continue;
+            }
+            if (TryGetReferral(response, zone.Name, anchor, out DnsName child, out List<DnsRecord>? nameServers))
+            {
+                zone = await EnterZoneAsync(child, nameServers, response, zone, context, cancellationToken).ConfigureAwait(false);
+                revealed = zone.Name.LabelCount;
+                full = false;
+                continue;
+            }
+            if (minimise)
+            {
+                if (response.ResponseCode == DnsResponseCode.NameError)
+                {
+                    // Some servers answer NXDOMAIN for a name without records that has names below it: ask for the full name once.
+                    if (nxdomainRetry) return response;
+                    nxdomainRetry = full = true;
+                    continue;
+                }
+                List<DnsRecord> cut = response.Answers.FindAll(r => r.Type == DnsRecordType.NS && r.Name == stepName);
+                if (response.IsAuthoritative && cut.Count != 0 && (!parentSide || stepName != name))
+                {
+                    // The same servers serve the parent and the child zone.
+                    zone = await EnterZoneAsync(stepName, cut, response, zone, context, cancellationToken).ConfigureAwait(false);
+                    revealed = zone.Name.LabelCount;
+                    continue;
+                }
+                // No zone cut at this name: show one more label to the same servers.
+                revealed = next;
+                continue;
+            }
+            if (response.IsAuthoritative || response.Answers.Count != 0 || response.ResponseCode == DnsResponseCode.NameError
+                || response.Authorities.Exists(r => r.Type == DnsRecordType.SOA))
+                return response;
+            throw new DnsClientException($"The servers of {Display(zone.Name)} gave no answer and no referral for {name}.");
+        }
+        throw new DnsClientException($"The resolution of {name} took more than {MaxSteps} steps.");
+    }
+
+    /// <summary>
+    /// Finds a referral: NS records in the authority section for a zone strictly below the zone that answered and at or
+    /// above the name. Records of another zone are not accepted (bailiwick).
+    /// </summary>
+    private static bool TryGetReferral(DnsMessage response, DnsName zone, DnsName anchor, out DnsName child, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out List<DnsRecord>? nameServers)
+    {
+        child = default;
+        nameServers = null;
+        if (response.ResponseCode != DnsResponseCode.NoError || response.Answers.Exists(r => r.Type != DnsRecordType.RRSIG)) return false;
+        foreach (DnsRecord record in response.Authorities)
+        {
+            if (record.Type != DnsRecordType.NS || record.Name == zone || !record.Name.IsSubdomainOf(zone) || !anchor.IsSubdomainOf(record.Name)) continue;
+            child = record.Name;
+            DnsName owner = child;
+            nameServers = response.Authorities.FindAll(r => r.Type == DnsRecordType.NS && r.Name == owner);
+            return true;
+        }
+        return false;
+    }
+
+    // ----- Zones -----
+
+    /// <summary>The closest zone at or above the name with known servers, or the root.</summary>
+    private Zone FindZone(DnsName name)
+    {
+        long now = Now;
+        for (DnsName candidate = name; !candidate.IsRoot; candidate = candidate.GetParent())
+        {
+            if (_zones.TryGetValue(candidate, out Zone? zone) && now < Volatile.Read(ref zone.ExpiresAt) && zone.Addresses.Length != 0)
+            {
+                Volatile.Write(ref zone.LastUsed, now);
+                return zone;
+            }
+        }
+        return _root;
+    }
+
+    /// <summary>Stores a delegation from a referral and returns the zone with the addresses of its servers.</summary>
+    private async ValueTask<Zone> EnterZoneAsync(DnsName child, List<DnsRecord> nameServers, DnsMessage response, Zone parent, Context context, CancellationToken cancellationToken)
+    {
+        long now = Now;
+        uint maxTtl = _options.StepCache?.MaxTtl ?? 86_400;
+        uint ttl = Math.Clamp(nameServers.Min(r => r.Ttl), 5, Math.Max(5u, maxTtl));
+        DnsName[] names = [.. nameServers.Select(r => r.Data).OfType<NameRecordData>().Select(d => d.Target).Distinct()];
+        if (names.Length == 0) throw new DnsClientException($"The referral for {child} has no name server.");
+
+        // Glue: addresses of the name servers, only for names inside the zone that answered.
+        var addresses = new List<IPEndPoint>();
+        foreach (DnsRecord record in response.Additionals.Concat(response.Answers))
+        {
+            if (!record.Name.IsSubdomainOf(parent.Name) || !names.Contains(record.Name)) continue;
+            IPEndPoint? endPoint = record.Data switch
+            {
+                ARecordData a => new IPEndPoint(a.Address, 53),
+                AaaaRecordData aaaa => new IPEndPoint(aaaa.Address, 53),
+                _ => null,
+            };
+            if (endPoint is not null && UsesFamily(endPoint) && !addresses.Contains(endPoint)) addresses.Add(endPoint);
+        }
+
+        Zone zone = _zones.GetOrAdd(child.Clone(), CreateZone);
+        Volatile.Write(ref zone.LastUsed, now);
+        bool known = now < Volatile.Read(ref zone.ExpiresAt) && zone.Addresses.Length != 0;
+        if (known && addresses.Count == 0) return zone;
+        if (addresses.Count == 0) addresses = await ResolveNameServersAsync(child, names, context, cancellationToken).ConfigureAwait(false);
+        zone.NameServers = names;
+        zone.Addresses = [.. addresses];
+        Volatile.Write(ref zone.ExpiresAt, now + ttl * 1000L);
+        TrimZones();
+        return zone;
+    }
+
+    /// <summary>Looks up the addresses of the name servers of a glueless delegation until one has an address.</summary>
+    private async ValueTask<List<IPEndPoint>> ResolveNameServersAsync(DnsName zone, DnsName[] names, Context context, CancellationToken cancellationToken)
+    {
+        if (context.GluelessDepth >= _options.MaxGluelessDepth)
+            throw new DnsClientException($"The name servers of {zone} need more than {_options.MaxGluelessDepth} nested address lookups.");
+        var addresses = new List<IPEndPoint>();
+        DnsClientException? failure = null;
+        context.GluelessDepth++;
+        try
+        {
+            foreach (DnsName name in names)
+            {
+                // A name server inside the zone itself needs glue; without it the lookup would loop.
+                if (name.IsSubdomainOf(zone) || !context.Resolving.Add(name)) continue;
+                try
+                {
+                    foreach (DnsRecordType type in _options.UseIPv6 ? [DnsRecordType.A, DnsRecordType.AAAA] : new[] { DnsRecordType.A })
+                    {
+                        Resolution result = await ResolveAsync(name, type, context, cancellationToken).ConfigureAwait(false);
+                        foreach (DnsRecord record in result.Answers)
+                        {
+                            if (record.Data is ARecordData a) addresses.Add(new IPEndPoint(a.Address, 53));
+                            else if (record.Data is AaaaRecordData aaaa) addresses.Add(new IPEndPoint(aaaa.Address, 53));
+                        }
+                    }
+                }
+                catch (DnsClientException e)
+                {
+                    failure = e;
+                }
+                finally
+                {
+                    context.Resolving.Remove(name);
+                }
+                if (addresses.Count != 0) break;
+            }
+        }
+        finally
+        {
+            context.GluelessDepth--;
+        }
+        if (addresses.Count == 0)
+            throw new DnsClientException($"No address of a name server of {zone} is known{(failure is null ? "" : ": " + failure.Message)}.", failure);
+        return addresses;
+    }
+
+    /// <summary>Sends one step query to the servers of a zone through the step cache of the zone.</summary>
+    private async ValueTask<DnsMessage> QueryZoneAsync(Zone zone, DnsName name, DnsRecordType type, Context context, CancellationToken cancellationToken)
+    {
+        if (++context.Queries > _options.MaxQueriesPerRequest)
+            throw new DnsClientException($"The resolution needs more than {_options.MaxQueriesPerRequest} queries.");
+        Interlocked.Increment(ref _stepQueries);
+        Volatile.Write(ref zone.LastUsed, Now);
+        byte[] query = ArrayPool<byte>.Shared.Rent(DnsQuery.MaxLength);
+        byte[] response = ArrayPool<byte>.Shared.Rent(DnsMessage.MaxLength);
+        try
+        {
+            int queryLength = DnsQuery.Write(query, name, type, recursionDesired: false, dnssecOk: context.DnssecOk);
+            int length = await zone.Client.QueryAsync(query.AsMemory(0, queryLength), response, cancellationToken).ConfigureAwait(false);
+            if (!DnsMessage.TryParse(response.AsSpan(0, length), out DnsMessage? message))
+                throw new DnsClientException($"A name server of {Display(zone.Name)} sent a response that is not valid.");
+            if (message.IsTruncated) throw new DnsClientException($"The response of a name server of {Display(zone.Name)} is truncated.");
+            return message;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(query);
+            ArrayPool<byte>.Shared.Return(response);
+            CheckStepCacheBound();
+        }
+    }
+
+    /// <summary>Removes the least recently used zones when there are too many.</summary>
+    private void TrimZones()
+    {
+        int max = Math.Max(16, _options.MaxZones);
+        if (_zones.Count <= max || Interlocked.Exchange(ref _trimming, 1) != 0) return;
+        try
+        {
+            int target = max - Math.Max(1, max / 10);
+            foreach (KeyValuePair<DnsName, Zone> pair in _zones.OrderBy(p => Volatile.Read(ref p.Value.LastUsed)).Take(_zones.Count - target).ToList())
+                RemoveZone(pair);
+        }
+        finally
+        {
+            Volatile.Write(ref _trimming, 0);
+        }
+    }
+
+    /// <summary>At most once per second: when the step caches together hold more than the limit, removes the least recently used zones.</summary>
+    private void CheckStepCacheBound()
+    {
+        if (_options.StepCache is not { } cacheOptions) return;
+        long now = Now, due = Volatile.Read(ref _nextBoundCheck);
+        if (now < due || Interlocked.CompareExchange(ref _nextBoundCheck, now + 1000, due) != due) return;
+        int max = Math.Max(16, cacheOptions.MaxEntries);
+        int total = StepCacheCount;
+        if (total <= max || Interlocked.Exchange(ref _trimming, 1) != 0) return;
+        try
+        {
+            int target = max - Math.Max(1, max / 10);
+            foreach (KeyValuePair<DnsName, Zone> pair in _zones.OrderBy(p => Volatile.Read(ref p.Value.LastUsed)).ToList())
+            {
+                if (total <= target) break;
+                total -= pair.Value.Cache?.Count ?? 0;
+                RemoveZone(pair);
+            }
+            if (total > target) _root.Cache?.Clear();
+        }
+        finally
+        {
+            Volatile.Write(ref _trimming, 0);
+        }
+    }
+
+    private void RemoveZone(KeyValuePair<DnsName, Zone> pair)
+    {
+        if (_zones.TryRemove(pair)) _ = pair.Value.Client.DisposeAsync().AsTask();
+    }
+
+    // ----- Servers -----
+
+    private IDnsClient GetTransport(IPEndPoint server)
+    {
+        long now = Now;
+        if (!_transports.TryGetValue(server, out Transport? transport))
+        {
+            transport = _transports.GetOrAdd(server, endPoint => new Transport(_options.TransportFactory?.Invoke(endPoint) ?? CreateTransport(endPoint)));
+            if (_transports.Count > MaxTransports) TrimTransports(now);
+        }
+        Volatile.Write(ref transport.LastUsed, now);
+        return transport.Client;
+    }
+
+    private IDnsClient CreateTransport(IPEndPoint server)
+    {
+        var options = new DnsClientOptions
+        {
+            Timeout = _options.Timeout,
+            Attempts = 1,
+            FailoverOnServerFailure = false,
+            MaxConcurrentQueriesPerServer = 64,
+            MaxTcpConnectionsPerServer = 4,
+        };
+        options.Servers.Add(new DnsServerAddress(server));
+        return new DnsClient(options);
+    }
+
+    /// <summary>Disposes the transports that were not used for a minute, after the queries that still use them have ended.</summary>
+    private void TrimTransports(long now)
+    {
+        var removed = new List<IDnsClient>();
+        foreach (KeyValuePair<IPEndPoint, Transport> pair in _transports)
+            if (now - Volatile.Read(ref pair.Value.LastUsed) > 60_000 && _transports.TryRemove(pair)) removed.Add(pair.Value.Client);
+        if (removed.Count == 0) return;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            foreach (IDnsClient client in removed) await client.DisposeAsync().ConfigureAwait(false);
+        });
+    }
+
+    /// <summary>Updates the smoothed response time of a server. A failure counts as twice the timeout.</summary>
+    private void RecordTime(IPEndPoint server, double milliseconds)
+        => _serverTimes.AddOrUpdate(server, milliseconds, (_, old) => old * 0.7 + milliseconds * 0.3);
+
+    /// <summary>The servers by smoothed response time; a server without a time gets a small random time, so that each is tried.</summary>
+    private IPEndPoint[] Order(IPEndPoint[] servers)
+    {
+        if (servers.Length <= 1) return servers;
+        var keys = new double[servers.Length];
+        for (int i = 0; i < servers.Length; i++)
+            keys[i] = _serverTimes.TryGetValue(servers[i], out double time) ? time : Random.Shared.NextDouble() * 5;
+        IPEndPoint[] ordered = [.. servers];
+        Array.Sort(keys, ordered);
+        return ordered;
+    }
+
+    // ----- Cache control -----
+
+    /// <summary>Removes all delegations and the entries of all step caches. The root servers stay.</summary>
+    public void Clear()
+    {
+        _root.Cache?.Clear();
+        foreach (KeyValuePair<DnsName, Zone> pair in _zones) RemoveZone(pair);
+    }
+
+    /// <summary>
+    /// Removes the step cache entries of the names that match the pattern, and the delegations of the zones whose name
+    /// matches. "*" removes everything (but the root servers).
+    /// </summary>
+    /// <returns>The number of removed entries and delegations.</returns>
+    public int Remove(DnsNamePattern pattern)
+    {
+        ArgumentNullException.ThrowIfNull(pattern);
+        int removed = _root.Cache?.Remove(pattern) ?? 0;
+        foreach (KeyValuePair<DnsName, Zone> pair in _zones)
+        {
+            if (pattern.IsMatch(pair.Key))
+            {
+                removed += 1 + (pair.Value.Cache?.Count ?? 0);
+                RemoveZone(pair);
+            }
+            else removed += pair.Value.Cache?.Remove(pattern) ?? 0;
+        }
+        return removed;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        await _root.Client.DisposeAsync().ConfigureAwait(false);
+        foreach (Zone zone in _zones.Values) await zone.Client.DisposeAsync().ConfigureAwait(false);
+        _zones.Clear();
+        foreach (Transport transport in _transports.Values) await transport.Client.DisposeAsync().ConfigureAwait(false);
+        _transports.Clear();
+    }
+}

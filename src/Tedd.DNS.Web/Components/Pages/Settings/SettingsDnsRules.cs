@@ -51,9 +51,16 @@ public static class SettingsDnsRules
 
     private static bool IsHttps(string server) => server.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>The server entry of a conditional forwarding rule that sends the questions to the root servers (recursive resolution).</summary>
+    public const string RootEntry = "root";
+
+    public static bool IsRoot(string server) => server.Trim().Equals(RootEntry, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Checks one server as the DNS server reads it. Returns null if it is valid, else the reason.</summary>
-    public static string? ValidateServer(string server)
+    /// <param name="allowRoot">Accept "root", which a conditional forwarding rule can use for the recursive resolution.</param>
+    public static string? ValidateServer(string server, bool allowRoot = false)
     {
+        if (IsRoot(server)) return allowRoot ? null : "'root' is a server only in a conditional forwarding rule. To resolve all names from the root servers, select the resolution mode 'From the root servers'.";
         if (IsHttps(server))
             return Uri.TryCreate(server, UriKind.Absolute, out Uri? uri) && uri.Host.Length > 0 ? null : $"'{server}' is not an https address such as https://dns.example/dns-query.";
         try
@@ -102,6 +109,68 @@ public static class SettingsDnsRules
         return Resolvers.FirstOrDefault(resolver => resolver.All.Any(entry => ServerKey(entry) == key))?.Name;
     }
 
+    // ----- Root servers -----
+
+    /// <summary>The entries of a stored list of root servers. Comments ("#" to the end of a line) are left out.</summary>
+    public static string[] SplitRoots(string? text) =>
+        [.. (text ?? "").Split('\n').Select(line => line.IndexOf('#') is int hash and >= 0 ? line[..hash] : line).SelectMany(SplitServers)];
+
+    /// <summary>Checks one root server entry. Returns null if it is valid, else the reason.</summary>
+    public static string? ValidateRoot(string entry)
+    {
+        try
+        {
+            RootServerHints.ParseEntry(entry);
+            return null;
+        }
+        catch (FormatException e)
+        {
+            return e.Message;
+        }
+    }
+
+    /// <summary>A text that is equal for two spellings of the same root server, for example "198.41.0.4" and "198.41.0.4:53".</summary>
+    public static string RootKey(string entry)
+    {
+        try
+        {
+            return RootServerHints.ParseEntry(entry).ToString();
+        }
+        catch (FormatException)
+        {
+            return entry.Trim();
+        }
+    }
+
+    /// <summary>The name of the root server of IANA with this address, for example "a.root-servers.net", or null.</summary>
+    public static string? RootName(string entry)
+    {
+        try
+        {
+            System.Net.IPEndPoint endPoint = RootServerHints.ParseEntry(entry);
+            return endPoint.Port == 53 ? RootServerHints.NameOf(endPoint.Address) : null;
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+    }
+
+    public static bool IsIPv6Root(string entry)
+    {
+        try
+        {
+            return RootServerHints.ParseEntry(entry).AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6;
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The root servers of IANA, one entry for each address: the IPv4 addresses first.</summary>
+    public static string[] DefaultRoots { get; } = SplitServers(RootServerHints.DefaultText);
+
     // ----- Conditional forwarding -----
 
     /// <summary>Reads the stored value: one rule for each line, "domain=server[,server]". A line that starts with "#" or has no "=" is not a rule.</summary>
@@ -133,7 +202,8 @@ public static class SettingsDnsRules
             if (DnsData.ToHostName(line.Domain) is not { } domain) line.Error = "Enter a domain name such as home.lan or 168.192.in-addr.arpa.";
             else if (!seen.Add(domain = domain.ToLowerInvariant())) line.Error = $"There are two rules for {domain}. Put all servers in one rule.";
             else if (servers.Length == 0) line.Error = "Enter the address of at least one DNS server.";
-            else if (servers.Select(ValidateServer).FirstOrDefault(message => message is not null) is { } error) line.Error = error;
+            else if (servers.Select(server => ValidateServer(server, allowRoot: true)).FirstOrDefault(message => message is not null) is { } error) line.Error = error;
+            else if (servers.Length > 1 && servers.Any(IsRoot)) line.Error = "'root' resolves from the root servers; it cannot be combined with other servers in one rule.";
             else line.Domain = domain;
             valid &= line.Error is null;
         }

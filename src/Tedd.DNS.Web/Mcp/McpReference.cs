@@ -143,6 +143,16 @@ public static class McpReference
             Then OnResponseAsync of each class runs, for example to log or change the response.
             A request that no script handles gets the answer of the setting "server.unhandled" (default: REFUSED).
 
+            ## Resolution
+            - Host.Client: the client of the resolution mode ("server.resolution": "forward" or "recursive"), with the cache.
+            - Host.ForwardClient: the upstream servers ("server.upstreams") in both modes.
+            - Host.GetRootClient(dnssec: null|true|false): the resolution from the root servers ("recursion.rootServers") in
+              both modes; null takes "recursion.dnssec". Host.GetClient("root") is the same with the setting.
+              Example: await response.ForwardAsync(Host.GetRootClient(), cancellationToken: cancellationToken);
+            - await Host.ResolveValidatedAsync(name, type): resolves from the root servers, always validates DNSSEC, and returns
+              a DnssecResult (Response, Status: Secure/Insecure/Bogus/Indeterminate, Reason). The script decides: for example
+              response.SetMessage(result.Response) or response.SetServerFailure().
+
             ## Rules
             - The built-in scripts ("builtin.*") are read-only. save_script refuses a name that starts with "builtin.".
             - To change what a built-in script does: take_over_builtin. It copies the code to a user script (default name

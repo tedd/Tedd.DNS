@@ -80,8 +80,22 @@
                             }
                         </dd>
                     }
+                    <dt>Resolution</dt>
+                    <dd>
+                        @if (server?.IsRecursive == true)
+                        {
+                            <span>From the root servers</span>
+                            <span class="badge @(Settings.Get(DnsConfigKeys.RecursionDnssec, "false") == "true" ? "badge-ok" : "badge-muted")">DNSSEC @(Settings.Get(DnsConfigKeys.RecursionDnssec, "false") == "true" ? "validated" : "not validated")</span>
+                        }
+                        else
+                        {
+                            <span>Upstream servers</span>
+                        }
+                    </dd>
                     <dt>Upstream servers</dt>
                     <dd class="mono">@Settings.Get(DnsConfigKeys.Upstreams, DnsConfigKeys.DefaultUpstreams)</dd>
+                    <dt>Root servers</dt>
+                    <dd class="mono">@(string.IsNullOrWhiteSpace(Settings.Get(DnsConfigKeys.RootServers, "")) ? "The root servers of IANA" : Settings.Get(DnsConfigKeys.RootServers, ""))</dd>
                     <dt>Blocking</dt>
                     <dd>
                         @if (Settings.IsBlockingActive)
