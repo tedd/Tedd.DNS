@@ -12,6 +12,15 @@
 //   - a delegation (NS records below the zone name) gives a referral to the name servers of the delegation;
 //   - a CNAME record is followed in all zones, and upstream if its target is in no zone.
 // A zone file with an error is not loaded: a zone with missing records would give wrong NXDOMAIN answers.
+//
+// Settings (zones.paths is on the page Zones of the web interface; each setting is on the page Settings > All):
+//   zones.paths        the files and directories, for example:
+//                        C:\dns\zones
+//                        example.com=/etc/bind/db.example.com
+//   zones.pollSeconds  the time between two looks at the files, 1 to 3600 seconds (default 5).
+// The trace of the script tells which zones were loaded, and why a zone or a file was not.
+// The script runs after the local records (order 10000) and before the blocking (order 20000), so a name of a zone
+// is never blocked. Answers have the status "Local" in the query log.
 public sealed class Zones : DnsScript
 {
     private const string Store = "rt.zones", PathsKey = "zones.paths", PollKey = "zones.pollSeconds", Timer = "files";
@@ -65,7 +74,9 @@ public sealed class Zones : DnsScript
     }
 
     private IKeyValueStore _store = null!;
+    // Zone name → zone. Build replaces the whole table, so a request always sees a complete set of zones.
     private volatile Dictionary<string, Zone> _zones = new(StringComparer.Ordinal);
+    // Only one Build at a time: the store, the settings, and the timer can each start one.
     private readonly Lock _gate = new();
     // The files of the last read, and the state of the disk that the last look showed if it was not that of the last read.
     private DnsZoneFileSet? _files;
@@ -73,6 +84,7 @@ public sealed class Zones : DnsScript
     private string? _changed;
     private int _pollSeconds;
 
+    /// <summary>Runs one time when the script is loaded: opens the store of the page Zones, reads the settings, and loads all zones.</summary>
     public override async ValueTask StartupAsync(CancellationToken cancellationToken)
     {
         _store = await Host.GetStoreAsync(Store, cancellationToken);
@@ -96,6 +108,10 @@ public sealed class Zones : DnsScript
         return changed;
     }
 
+    /// <summary>
+    /// Runs when data changes. A change of the store "rt.zones", or of the setting "zones.paths", loads all zones again.
+    /// A change of "zones.pollSeconds" only changes the timer.
+    /// </summary>
     public override ValueTask OnSyncAsync(DnsSyncEvent syncEvent, CancellationToken cancellationToken)
     {
         // StartupAsync has read the store and the settings already when the server reports the tokens at startup.
@@ -104,8 +120,10 @@ public sealed class Zones : DnsScript
         return default;
     }
 
+    /// <summary>Runs each "zones.pollSeconds" seconds (the timer "files"): looks at the zone files on disk for a change.</summary>
     public override ValueTask OnTimerAsync(IDnsScriptTimer timer, CancellationToken cancellationToken)
     {
+        // The signature is made from the sizes and times of the files and the file sets of the directories. No file content is read.
         if (_files is not { } files) return default;
         string now = files.ReadSignature();
         if (now == files.Signature) _changed = null;
@@ -115,15 +133,22 @@ public sealed class Zones : DnsScript
         return default;
     }
 
+    /// <summary>The key of a name in the tables: lower case, without the last period. DnsScriptRequest.QuestionName has the same form.</summary>
     private static string Key(DnsName name) => name.ToLowerInvariant().ToString(false);
 
+    /// <summary>
+    /// Loads all zones of the store and of the files into a new table, then replaces the old table. Requests use the old
+    /// table until the new one is complete.
+    /// </summary>
     private void Build()
     {
         lock (_gate)
         {
             var zones = new Dictionary<string, Zone>(StringComparer.Ordinal);
+            // The names of the zones of the store, so that a file with the same zone name is refused.
             var names = new List<DnsName>();
             int count = 0;
+            // The zones of the page Zones: key = zone name, value = the text of the zone file.
             foreach (KeyValuePair<string, string> pair in _store.GetAll())
             {
                 if (!DnsName.TryParse(pair.Key, out DnsName origin))
@@ -195,8 +220,10 @@ public sealed class Zones : DnsScript
         }
     }
 
+    /// <summary>Runs for each request. A name in no zone goes on to the next script; this script answers each name in a zone.</summary>
     public override ValueTask OnRequestAsync(DnsScriptRequest request, DnsScriptResponse response, CancellationToken cancellationToken)
     {
+        // One read of the field: a Build at the same time does not change the table that this request uses.
         Dictionary<string, Zone> zones = _zones;
         if (zones.Count == 0 || !request.HasQuestion || request.QuestionClass != DnsClass.IN) return default;
         // A name in no zone costs one table lookup for each label, and no memory.
@@ -204,15 +231,21 @@ public sealed class Zones : DnsScript
         return zone is null ? default : AnswerAsync(request, response, zones, zone, cancellationToken);
     }
 
+    /// <summary>
+    /// Makes the answer for a name in the zone: a referral, NXDOMAIN, no data, or the records. A CNAME record is followed
+    /// to its target, in this zone, in another zone, or upstream.
+    /// </summary>
     private async ValueTask AnswerAsync(DnsScriptRequest request, DnsScriptResponse response, Dictionary<string, Zone> zones, Zone zone, CancellationToken cancellationToken)
     {
         DnsRecordType type = request.QuestionType;
         DnsMessage reply = DnsMessage.CreateResponse(request.Message);
         reply.IsAuthoritative = true;
         reply.RecursionAvailable = true;
+        // The name of the current step: the asked name, then the target of each CNAME record.
         DnsName owner = reply.Questions[0].Name;
         string name = request.QuestionNameString;
 
+        // At most 8 CNAME records in a chain, so that a loop (a CNAME to a CNAME to the first name) ends.
         for (int hop = 0; hop < 8; hop++)
         {
             // Other servers have the data at and below a delegation. Only the DS record of the delegation itself is data of this zone.
@@ -239,9 +272,11 @@ public sealed class Zones : DnsScript
                 break;
             }
 
+            // A question for the CNAME record itself, or for all types (ANY), gets the records as they are: no follow.
             DnsRecord? alias = type is DnsRecordType.CNAME or DnsRecordType.ANY ? null : Array.Find(records, r => r.Type == DnsRecordType.CNAME);
             if (alias is null)
             {
+                // The records of the asked type. None: no data, with the SOA record so that resolvers can cache the empty answer.
                 int before = reply.Answers.Count;
                 foreach (DnsRecord record in records)
                     if (record.Type == type || type == DnsRecordType.ANY) reply.Answers.Add(record);
@@ -249,9 +284,11 @@ public sealed class Zones : DnsScript
                 break;
             }
 
+            // Put the CNAME record in the answer, then continue with its target.
             reply.Answers.Add(alias);
             owner = ((NameRecordData)alias.Data).Target;
             name = Key(owner);
+            // The target is in a zone of this server (this zone or another one): the next step answers from that zone.
             if (FindZone(zones, name) is { } next)
             {
                 zone = next;

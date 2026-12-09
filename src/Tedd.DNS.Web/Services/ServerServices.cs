@@ -204,17 +204,27 @@ public sealed class ScriptService(IDnsIoModule io, DnsServerHost host)
     public const string Template = """
         // A script is a C# class that derives from DnsScript. The server creates one object of it; fields are
         // shared by all requests. Lower "Order" numbers run first; the built-in scripts use 5000 to 99000.
+        //
+        // The server calls OnRequestAsync of each script in order, until one script gives an answer (a Set... method
+        // of the response). A script that returns without an answer passes the request to the next script.
+        // Many requests run at the same time: protect a field that requests change (a lock, Interlocked, or a
+        // concurrent collection). The built-in scripts are examples: open one and read its comments.
         public sealed class MyScript : DnsScript
         {
+            // Runs one time when the script is loaded, before the first request. Read settings, stores, and lists here.
             public override ValueTask StartupAsync(CancellationToken cancellationToken)
             {
+                // Host.Trace writes a line to the page Tools > Script trace.
                 Host.Trace("MyScript started.");
                 return default;
             }
 
+            // Runs for each request that no earlier script answered.
             public override ValueTask OnRequestAsync(DnsScriptRequest request, DnsScriptResponse response, CancellationToken cancellationToken)
             {
+                // QuestionName is the asked name in lower case without the last period, for example "www.blocked.example".
                 // Answer "blocked.example" and its subdomains with NXDOMAIN; leave all other names to the next script.
+                // The status (here BlockedExact) is shown in the query log.
                 if (request.QuestionName.EndsWith("blocked.example")) response.SetNxDomain(DnsQueryStatus.BlockedExact);
                 return default;
             }
