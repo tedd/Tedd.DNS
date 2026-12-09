@@ -7,7 +7,7 @@ namespace Tedd.DNS.Modular;
 /// behaviour of <see cref="IDnsIoModule"/>. The data is lost when the process ends.
 /// </summary>
 [DnsIoModule("memory")]
-public sealed class MemoryIoModule : IDnsIoModule
+public sealed class MemoryIoModule : IDnsIoModule, IDnsCacheStore
 {
     private readonly Lock _lock = new();
     private readonly Dictionary<string, string> _config = new(StringComparer.Ordinal);
@@ -16,6 +16,7 @@ public sealed class MemoryIoModule : IDnsIoModule
     private readonly Dictionary<string, List<ListEntry>> _lists = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _tokens = new(StringComparer.Ordinal);
     private readonly List<QueryLogBatch> _log = [];
+    private readonly Dictionary<(string Cache, string Key), DnsCacheRow> _cache = [];
     private long _nextId;
 
     public string Name => "memory";
@@ -301,6 +302,53 @@ public sealed class MemoryIoModule : IDnsIoModule
     public ValueTask<long> PurgeQueryLogAsync(long writtenBefore, CancellationToken cancellationToken = default)
     {
         lock (_lock) return new((long)_log.RemoveAll(b => b.WrittenAt < writtenBefore));
+    }
+
+    public ValueTask<long> WriteCacheAsync(IReadOnlyList<DnsCacheRow> rows, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        if (rows.Count == 0) return new(0L);
+        foreach (DnsCacheRow row in rows)
+        {
+            DnsStoreNames.Validate(row.Cache);
+            DnsStoreNames.ValidateKey(row.Key);
+            ArgumentNullException.ThrowIfNull(row.Response);
+        }
+        lock (_lock)
+        {
+            long version = Touch(DnsSyncTokens.Cache);
+            foreach (DnsCacheRow row in rows) _cache[(row.Cache, row.Key)] = row with { Version = version };
+            return new(version);
+        }
+    }
+
+    public ValueTask<IReadOnlyList<DnsCacheRow>> ReadCacheAsync(long afterVersion, CancellationToken cancellationToken = default)
+    {
+        lock (_lock) return new([.. _cache.Values.Where(r => r.Version > afterVersion).OrderBy(r => r.Version)]);
+    }
+
+    public ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<string>? keys, CancellationToken cancellationToken = default)
+    {
+        DnsStoreNames.Validate(cache);
+        lock (_lock)
+        {
+            if (keys is not null) return new(keys.Distinct(StringComparer.Ordinal).Count(k => _cache.Remove((cache, k))));
+            int removed = 0;
+            foreach ((string, string) key in _cache.Keys.Where(k => k.Cache == cache).ToArray())
+                if (_cache.Remove(key)) removed++;
+            return new(removed);
+        }
+    }
+
+    public ValueTask<long> PurgeCacheAsync(long expiredBefore, CancellationToken cancellationToken = default)
+    {
+        lock (_lock)
+        {
+            long removed = 0;
+            foreach (KeyValuePair<(string, string), DnsCacheRow> pair in _cache.Where(p => p.Value.ExpiresAt < expiredBefore).ToArray())
+                if (_cache.Remove(pair.Key)) removed++;
+            return new(removed);
+        }
     }
 
     public ValueTask DisposeAsync() => default;

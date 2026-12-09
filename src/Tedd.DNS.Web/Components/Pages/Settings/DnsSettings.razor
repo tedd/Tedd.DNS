@@ -278,12 +278,28 @@
             </div>
         </SettingsRow>
         <SettingsRow Name="Grace period after expiry" For="cache-stale" Key="@DnsConfigKeys.CacheStaleSeconds" Error="@cacheStale.Error"
-                     Help="How long an expired answer stays in the cache. A question for an expired answer goes to the upstream servers first; only if they do not answer, or answer with a server failure, the old answer is sent, with a time to live of 30 seconds. 0 removes an answer when it expires. The cache is in memory, so a restart empties it.">
+                     Help="How long an expired answer stays in the cache. A question for an expired answer goes to the upstream servers first; only if they do not answer, or answer with a server failure, the old answer is sent, with a time to live of 30 seconds. 0 removes an answer when it expires.">
             <div class="settings-inline">
                 <input id="cache-stale" class="input @(cacheStale.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheStale.Value" @bind:event="oninput" />
                 <span class="settings-unit">seconds (0 to 3155760000; 86400 is one day)</span>
             </div>
         </SettingsRow>
+        <SettingsRow Name="Keep and share the cache" Key="@DnsConfigKeys.CacheShare"
+                     Help="@(Host.Io is IDnsCacheStore
+                         ? "Also write the cached answers to the database, so that the cache stays after a restart and the DNS servers on the same database share their answers. The answers stay in memory: a reply never waits for the database. The changed answers are written together after the write delay, and the other servers read them at their next poll."
+                         : $"The storage module '{Host.Io.Name}' has no shared cache store, so the cache is only in memory and a restart empties it. The database modules have one.")">
+            <Toggle Value="cacheShare.IsOn" ValueChanged="value => cacheShare.IsOn = value" Label="Keep and share the cache">@(cacheShare.IsOn ? "On" : "Off")</Toggle>
+        </SettingsRow>
+        @if (cacheShare.IsOn && Host.Io is IDnsCacheStore)
+        {
+            <SettingsRow Name="Write delay" For="cache-share-write" Key="@DnsConfigKeys.CacheShareWriteSeconds" Error="@cacheShareWrite.Error"
+                         Help="The time between two writes of the changed answers to the database. A longer delay gives fewer, larger writes; the other servers get the answers later.">
+                <div class="settings-inline">
+                    <input id="cache-share-write" class="input @(cacheShareWrite.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheShareWrite.Value" @bind:event="oninput" />
+                    <span class="settings-unit">seconds (1 to 86400)</span>
+                </div>
+            </SettingsRow>
+        }
         <SettingsRow Name="Quick reply" Key="@DnsConfigKeys.CacheQuickReply"
                      Help="Send the answer from the cache at once, and ask the upstream servers for a new answer in the background for the next question. This applies to an answer that expired a short time ago, and to an answer that is older than the refresh age.">
             <Toggle Value="cacheQuickReply.IsOn" ValueChanged="value => cacheQuickReply.IsOn = value" Label="Quick reply">@(cacheQuickReply.IsOn ? "On" : "Off")</Toggle>
@@ -489,7 +505,7 @@
     private string newRoot = "";
     private string? newRootError;
     private SettingsDraft upstreamDraft = default!, forwardDraft = default!, limitDraft = default!, engineDraft = default!;
-    private SettingsField upstreams = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, cacheStale = default!, cacheQuickReply = default!, cacheQuick = default!, cacheRefreshAge = default!, unhandled = default!, syncSeconds = default!;
+    private SettingsField upstreams = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, cacheStale = default!, cacheQuickReply = default!, cacheQuick = default!, cacheRefreshAge = default!, cacheShare = default!, cacheShareWrite = default!, unhandled = default!, syncSeconds = default!;
     private SettingsDraft dohDraft = default!;
     private SettingsField dohEnabled = default!, dohListen = default!, dohProtocols = default!;
     private string dohState = "";
@@ -524,6 +540,8 @@
         cacheQuickReply = engineDraft.ServerSwitch(DnsConfigKeys.CacheQuickReply, false);
         cacheQuick = engineDraft.Number(DnsConfigKeys.CacheQuickReplySeconds, 3_600);
         cacheRefreshAge = engineDraft.Number(DnsConfigKeys.CacheRefreshAgeSeconds, 3_600);
+        cacheShare = engineDraft.ServerSwitch(DnsConfigKeys.CacheShare, true);
+        cacheShareWrite = engineDraft.Number(DnsConfigKeys.CacheShareWriteSeconds, 10);
         unhandled = engineDraft.Add(DnsConfigKeys.Unhandled, raw => raw?.Trim().ToLowerInvariant() switch { "servfail" => "servfail", "drop" => "drop", _ => "refused" });
         syncSeconds = engineDraft.Number(DnsConfigKeys.SyncSeconds, 60);
         dohDraft = NewDraft();
@@ -799,6 +817,7 @@
             cacheQuick.RequireNumber(1, MaxCacheSeconds);
             cacheRefreshAge.RequireNumber(0, MaxCacheSeconds);
         }
+        if (cacheShare.IsOn) cacheShareWrite.RequireNumber(1, 86_400);
         syncSeconds.RequireNumber(1, 86_400);
         if (engineDraft.HasErrors) return;
         await SaveAsync(engineDraft, "The cache and server options are saved.");

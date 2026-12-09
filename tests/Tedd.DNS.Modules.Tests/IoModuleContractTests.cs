@@ -8,7 +8,7 @@ namespace Tedd.DNS.Modules.Tests;
 /// The contract of <see cref="IDnsIoModule"/>. Each storage module has one derived class that supplies a new empty store
 /// for each test.
 /// </summary>
-public abstract class IoModuleContractTests
+public abstract partial class IoModuleContractTests
 {
     /// <summary>All test data of this project is below this directory.</summary>
     protected static readonly string WorkRoot = Path.Combine(

@@ -691,6 +691,13 @@ public static class DnsConfigKeys
     /// <summary>The interval in seconds of the removal of responses past their grace period. Default 60.</summary>
     public const string CacheCleanupSeconds = "cache.cleanupSeconds";
     /// <summary>
+    /// "true" (default) or "false": keep the response cache in the storage module, so that it stays over a restart and the
+    /// servers of a cluster share it. Only for a storage module that has a shared cache store (the database modules).
+    /// </summary>
+    public const string CacheShare = "cache.share";
+    /// <summary>The delay in seconds between two writes of the changed responses to the storage module. Default 10.</summary>
+    public const string CacheShareWriteSeconds = "cache.shareWriteSeconds";
+    /// <summary>
     /// A request to flush the response caches: a unique value, a space, and a name pattern ("*" for all answers; see
     /// DnsNamePattern). Each server flushes when the value changes; the value that a server finds at start does nothing.
     /// </summary>

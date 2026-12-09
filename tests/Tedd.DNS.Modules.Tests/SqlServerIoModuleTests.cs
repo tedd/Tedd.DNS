@@ -53,7 +53,7 @@ public sealed class SqlServerIoModuleTests : IoModuleContractTests
     protected override async ValueTask<string> CreateStoreAsync()
     {
         if (s_connectionString is null) Assert.Inconclusive(s_unavailable ?? "SQL Server LocalDB is not available.");
-        await ExecuteAsync(s_connectionString, "DROP TABLE IF EXISTS dns_config, dns_script, dns_kv, dns_list, dns_sync, dns_querylog", Cancellation);
+        await ExecuteAsync(s_connectionString, "DROP TABLE IF EXISTS dns_config, dns_script, dns_kv, dns_list, dns_sync, dns_querylog, dns_cache", Cancellation);
         return s_connectionString;
     }
 

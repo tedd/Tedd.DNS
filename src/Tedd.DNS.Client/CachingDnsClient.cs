@@ -54,6 +54,13 @@ public sealed class DnsCacheOptions
     public long CleanupSeconds { get; set; } = 60;
 }
 
+/// <summary>A cached response with wall clock times, for the transfer of a cache to a store or to another server.</summary>
+/// <param name="Key">The cache key: lower-case question name in wire format, type, class, and one octet of flags.</param>
+/// <param name="Response">The response as received.</param>
+/// <param name="StoredAt">The time the response was received, in Unix milliseconds.</param>
+/// <param name="ExpiresAt">The time the response expires, in Unix milliseconds.</param>
+public readonly record struct DnsCachedResponse(byte[] Key, byte[] Response, long StoredAt, long ExpiresAt);
+
 /// <summary>
 /// A response cache in front of another client. The key is the question name, type, class, and the DO and CD bits.
 /// A hit copies the stored response to the caller's buffer, sets the caller's identifier, and lowers every TTL by
@@ -120,6 +127,8 @@ public sealed class CachingDnsClient : IDnsClient
     private readonly ConcurrentDictionary<byte[], Entry> _entries = new(new KeyComparer());
     private readonly ConcurrentDictionary<byte[], Entry>.AlternateLookup<ReadOnlySpan<byte>> _lookup;
     private readonly CancellationTokenSource _lifetime = new();
+    /// <summary>The entries stored since the last <see cref="TakeChanges"/>, or null if the changes are not tracked.</summary>
+    private volatile ConcurrentDictionary<byte[], Entry>? _changes;
     private long _hits, _misses, _staleHits, _refreshes, _refreshFailures;
     private long _nextCleanupAt;
     private int _evicting, _activeRefreshes;
@@ -170,6 +179,60 @@ public sealed class CachingDnsClient : IDnsClient
     /// </summary>
     public IDnsClient Upstream { get; }
 
+    /// <summary>
+    /// True: the cache records the responses it stores from the inner client, for <see cref="TakeChanges"/>. Responses that
+    /// <see cref="Import"/> adds are not recorded. The default is false.
+    /// </summary>
+    public bool TrackChanges
+    {
+        get => _changes is not null;
+        set => _changes = value ? _changes ?? new ConcurrentDictionary<byte[], Entry>(new KeyComparer()) : null;
+    }
+
+    /// <summary>
+    /// Moves the responses stored since the last call to <paramref name="output"/>, one for each key, and forgets them.
+    /// A response that was removed or replaced since it was stored is left out.
+    /// </summary>
+    /// <returns>The number of added responses.</returns>
+    public int TakeChanges(ICollection<DnsCachedResponse> output)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        ConcurrentDictionary<byte[], Entry>? changes = _changes;
+        if (changes is null || changes.IsEmpty) return 0;
+        long now = Now, unixNow = _time.GetUtcNow().ToUnixTimeMilliseconds();
+        int added = 0;
+        foreach (KeyValuePair<byte[], Entry> pair in changes)
+        {
+            // Removes the pair only if it is unchanged: a response stored during this call stays for the next call.
+            if (!changes.TryRemove(pair)) continue;
+            if (!_entries.TryGetValue(pair.Key, out Entry? current) || !ReferenceEquals(current, pair.Value)) continue;
+            output.Add(new DnsCachedResponse(pair.Key, current.Response, unixNow - (now - current.StoredAt), unixNow - (now - current.ExpiresAt)));
+            added++;
+        }
+        return added;
+    }
+
+    /// <summary>
+    /// Adds a response from a store or from another server. The response is not added if it is past its grace period,
+    /// or if the cache has a response for the key that was stored at the same time or later.
+    /// </summary>
+    /// <returns>True if the response was added.</returns>
+    public bool Import(DnsCachedResponse response)
+    {
+        byte[]? key = response.Key, message = response.Response;
+        if (key is null || key.Length is < 6 or > MaxKeyLength || message is null || !DnsHeader.TryRead(message, out _)) return false;
+        if (response.ExpiresAt <= response.StoredAt) return false;
+        long now = Now, unixNow = _time.GetUtcNow().ToUnixTimeMilliseconds();
+        // The clocks of two servers can differ: a time in the future is now.
+        long storedAt = now - Math.Max(0, unixNow - response.StoredAt);
+        long expiresAt = now + Math.Clamp(response.ExpiresAt - unixNow, -(long.MaxValue / 4), (long)_options.MaxTtl * 1000);
+        if (now >= expiresAt && IsPastRetention(expiresAt, now, RetentionMilliseconds)) return false;
+        if (_lookup.TryGetValue(key, out Entry? existing) && existing.StoredAt >= storedAt) return false;
+        if (_entries.Count >= _options.MaxEntries) Evict();
+        _entries[key] = new Entry { Response = message, StoredAt = storedAt, ExpiresAt = expiresAt };
+        return true;
+    }
+
     /// <summary>Removes all entries.</summary>
     public void Clear() => _entries.Clear();
 
@@ -185,7 +248,12 @@ public sealed class CachingDnsClient : IDnsClient
 
     /// <summary>Removes the entries of the names that match the pattern, for all types.</summary>
     /// <returns>The number of removed entries.</returns>
-    public int Remove(DnsNamePattern pattern)
+    public int Remove(DnsNamePattern pattern) => Remove(pattern, null);
+
+    /// <summary>Removes the entries of the names that match the pattern, for all types.</summary>
+    /// <param name="removedKeys">Receives the keys of the removed entries, or null.</param>
+    /// <returns>The number of removed entries.</returns>
+    public int Remove(DnsNamePattern pattern, ICollection<byte[]>? removedKeys)
     {
         ArgumentNullException.ThrowIfNull(pattern);
         int removed = 0;
@@ -193,14 +261,22 @@ public sealed class CachingDnsClient : IDnsClient
         {
             // Not Clear: an entry stored during the removal stays, and the count is exact.
             foreach (byte[] key in _entries.Keys)
-                if (_entries.TryRemove(key, out _)) removed++;
+                if (_entries.TryRemove(key, out _))
+                {
+                    removed++;
+                    removedKeys?.Add(key);
+                }
             return removed;
         }
         Span<char> text = stackalloc char[DnsNameWire.MaxPresentationLength];
         foreach (byte[] key in _entries.Keys)
         {
             if (!DnsNameWire.TryFormat(key.AsSpan(0, key.Length - 5), text, out int written, false)) continue;
-            if (pattern.IsMatch(text[..written]) && _entries.TryRemove(key, out _)) removed++;
+            if (pattern.IsMatch(text[..written]) && _entries.TryRemove(key, out _))
+            {
+                removed++;
+                removedKeys?.Add(key);
+            }
         }
         return removed;
     }
@@ -218,10 +294,12 @@ public sealed class CachingDnsClient : IDnsClient
     /// <summary>Seconds to milliseconds, with negative values as 0 and no overflow.</summary>
     private static long ToMilliseconds(long seconds) => seconds <= 0 ? 0 : seconds >= long.MaxValue / 1000 ? long.MaxValue / 2 : seconds * 1000;
 
-    /// <summary>How long an expired entry stays: the longer of the grace period and the quick reply window.</summary>
-    private long RetentionMilliseconds => Math.Max(ToMilliseconds(_options.StaleSeconds), ToMilliseconds(_options.QuickReplyStaleSeconds));
+    /// <summary>How long an expired entry stays, in milliseconds: the longer of the grace period and the quick reply window.</summary>
+    public long RetentionMilliseconds => Math.Max(ToMilliseconds(_options.StaleSeconds), ToMilliseconds(_options.QuickReplyStaleSeconds));
 
-    private static bool IsPastRetention(Entry entry, long now, long retention) => now - entry.ExpiresAt >= retention;
+    private static bool IsPastRetention(Entry entry, long now, long retention) => IsPastRetention(entry.ExpiresAt, now, retention);
+
+    private static bool IsPastRetention(long expiresAt, long now, long retention) => now - expiresAt >= retention;
 
     /// <summary>
     /// Builds the cache key of a query: lower-case question name, type, class, and one octet with the EDNS, DO, and CD bits.
@@ -440,7 +518,12 @@ public sealed class CachingDnsClient : IDnsClient
         long now = Now;
         if (_entries.Count >= _options.MaxEntries) Evict();
         else Cleanup(now);
-        _entries[key[..keyLength].ToArray()] = new Entry { Response = response.ToArray(), StoredAt = now, ExpiresAt = now + ttl * 1000L };
+        byte[] stored = key[..keyLength].ToArray();
+        var entry = new Entry { Response = response.ToArray(), StoredAt = now, ExpiresAt = now + ttl * 1000L };
+        _entries[stored] = entry;
+        // The writer of a shared store takes the change later: the answer to the client does not wait for the store.
+        // A newer response of the same key replaces the older one, which then is not written.
+        if (_changes is { } changes) changes[stored] = entry;
     }
 
     /// <summary>At most once per <see cref="DnsCacheOptions.CleanupSeconds"/>, removes the entries past their grace period.</summary>

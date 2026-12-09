@@ -107,6 +107,8 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     private string _clientKey = "";
     /// <summary>The last value of <see cref="DnsConfigKeys.CacheFlush"/> that this server read, or null before the first read.</summary>
     private string? _cacheFlush;
+    /// <summary>The response caches in the shared cache store of the storage module, or null if they are not shared.</summary>
+    private volatile CacheSharing? _sharing;
     private string _listenKey = "";
     private string _dohKey = "";
     private DnsServer? _dns;
@@ -139,10 +141,11 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         /// <summary>With validation, with the response cache if it is on.</summary>
         public IDnsClient Secure => secure;
 
-        public int Flush(DnsNamePattern pattern)
+        public int Flush(DnsNamePattern pattern, CacheSharing? sharing)
         {
-            int removed = (plain as CachingDnsClient)?.Remove(pattern) ?? 0;
-            removed += (secure as CachingDnsClient)?.Remove(pattern) ?? 0;
+            int removed = sharing is not null
+                ? sharing.Remove(CacheSharing.Root, plain as CachingDnsClient, pattern) + sharing.Remove(CacheSharing.RootDnssec, secure as CachingDnsClient, pattern)
+                : ((plain as CachingDnsClient)?.Remove(pattern) ?? 0) + ((secure as CachingDnsClient)?.Remove(pattern) ?? 0);
             removed += resolver.Remove(pattern);
             validating.Validator.ClearCache();
             return removed;
@@ -236,6 +239,7 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         StartedAt = DateTimeOffset.UtcNow;
         await _config.ReloadAsync(cancellationToken).ConfigureAwait(false);
         await ApplyConfigAsync(startListeners: false, cancellationToken).ConfigureAwait(false);
+        if (_sharing is { } sharing) await LoadSharedCacheAsync(sharing, cancellationToken).ConfigureAwait(false);
 
         foreach (SyncToken token in await Io.GetSyncTokensAsync(cancellationToken).ConfigureAwait(false)) _knownTokens[token.Name] = token.Version;
         await ReloadScriptsAsync(cancellationToken).ConfigureAwait(false);
@@ -265,6 +269,8 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         _generation = ScriptGeneration.Empty(this);
         await generation.UnloadAsync(TimeSpan.Zero).ConfigureAwait(false);
         await _log.DisposeAsync().ConfigureAwait(false);
+        // The last write of the shared cache runs before the caches are disposed, with its own time limit: _stop is cancelled.
+        if (Interlocked.Exchange(ref _sharing, null) is { } sharing) await sharing.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         foreach (IDnsClient client in _clients.Values) await client.DisposeAsync().ConfigureAwait(false);
         _clients.Clear();
         await _forward.DisposeAsync().ConfigureAwait(false);
@@ -326,6 +332,7 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         }
 
         ApplyRecursion(cacheEnabled);
+        ApplySharing(cacheEnabled);
         _rootDnssec = _config.GetBoolean(DnsConfigKeys.RecursionDnssec, false);
         bool recursive = _config.Get(DnsConfigKeys.Resolution, DnsConfigKeys.ResolutionForward).Trim().Equals(DnsConfigKeys.ResolutionRecursive, StringComparison.OrdinalIgnoreCase);
         if (recursive && _root is null) _logger.LogError("The resolution mode is 'recursive', but no list of root servers is valid. The upstream servers answer until the list is corrected.");
@@ -452,8 +459,9 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     public int FlushCache(DnsNamePattern pattern)
     {
         ArgumentNullException.ThrowIfNull(pattern);
-        int removed = _forwardCache?.Remove(pattern) ?? 0;
-        removed += _root?.Flush(pattern) ?? 0;
+        CacheSharing? sharing = _sharing;
+        int removed = sharing is not null ? sharing.Remove(CacheSharing.Forward, _forwardCache, pattern) : _forwardCache?.Remove(pattern) ?? 0;
+        removed += _root?.Flush(pattern, sharing) ?? 0;
         foreach (IDnsClient client in _clients.Values)
             if (client is CachingDnsClient cache) removed += cache.Remove(pattern);
         return removed;
@@ -468,6 +476,46 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
             IDnsClient client = CreateClient(text);
             return options is not null ? new CachingDnsClient(client, options) : client;
         }, _forwardCache is not null ? _cacheOptions : null);
+    }
+
+    /// <summary>
+    /// Starts or stops the shared cache (<see cref="DnsConfigKeys.CacheShare"/>) and gives it the current caches. The
+    /// caches of the upstream servers that scripts choose are not shared.
+    /// </summary>
+    private void ApplySharing(bool cacheEnabled)
+    {
+        bool share = cacheEnabled && Io is IDnsCacheStore && _config.GetBoolean(DnsConfigKeys.CacheShare, true);
+        if (!share)
+        {
+            if (Interlocked.Exchange(ref _sharing, null) is { } old) _ = old.StopAsync(TimeSpan.FromSeconds(5));
+            return;
+        }
+        CacheSharing? sharing = _sharing;
+        bool created = sharing is null;
+        sharing ??= new CacheSharing((IDnsCacheStore)Io, _logger,
+            () => TimeSpan.FromSeconds(Math.Clamp(_config.GetInt32(DnsConfigKeys.CacheShareWriteSeconds, 10), 1, 86_400)));
+        sharing.Attach(CacheSharing.Forward, _forwardCache);
+        sharing.Attach(CacheSharing.Root, _root?.Plain as CachingDnsClient);
+        sharing.Attach(CacheSharing.RootDnssec, _root?.Secure as CachingDnsClient);
+        if (!created) return;
+        _sharing = sharing;
+        // At start, StartAsync loads the cache before the listeners open. A server that runs loads it in the background.
+        if (_pollLoop is not null) _ = Task.Run(() => LoadSharedCacheAsync(sharing, _stop.Token));
+    }
+
+    /// <summary>Reads the shared cache and starts its writer. A failure leaves the caches empty and the server running.</summary>
+    private async Task LoadSharedCacheAsync(CacheSharing sharing, CancellationToken cancellationToken)
+    {
+        try
+        {
+            int added = await sharing.ReadAsync(cancellationToken).ConfigureAwait(false);
+            _logger.LogInformation("Loaded {Count} cached responses from the storage module.", added);
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(e, "The response cache could not be loaded from the storage module. The cache starts empty.");
+        }
+        sharing.Start();
     }
 
     /// <summary>Reads the cache settings into <paramref name="options"/>.</summary>
@@ -816,6 +864,10 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
                         await ApplyConfigAsync(startListeners: true, cancellationToken).ConfigureAwait(false);
                     }
                     else if (token.Name == DnsSyncTokens.Scripts) scriptsChanged = true;
+                    else if (token.Name == DnsSyncTokens.Cache)
+                    {
+                        if (_sharing is { } sharing) await sharing.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    }
                     else if (token.Name.StartsWith(DnsSyncTokens.KeyValuePrefix, StringComparison.Ordinal))
                     {
                         if (_stores.TryGetValue(token.Name[DnsSyncTokens.KeyValuePrefix.Length..], out Lazy<Task<CachedKeyValueStore>>? store))
@@ -854,6 +906,16 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     {
         if (_pollSignal.CurrentCount == 0) _pollSignal.Release();
     }
+
+    /// <summary>
+    /// Writes the changed responses of the shared cache (<see cref="DnsConfigKeys.CacheShare"/>) now, without the wait for
+    /// the write delay. Does nothing if the cache is not shared.
+    /// </summary>
+    public Task WriteSharedCacheAsync(CancellationToken cancellationToken = default) =>
+        _sharing is { } sharing ? sharing.WriteAsync(cancellationToken) : Task.CompletedTask;
+
+    /// <summary>True if the response caches are kept in the shared cache store of the storage module.</summary>
+    public bool IsCacheShared => _sharing is not null;
 
     /// <summary>Stores all buffered query log records now.</summary>
     public ValueTask FlushLogAsync(CancellationToken cancellationToken = default) => _log.FlushAsync(cancellationToken);

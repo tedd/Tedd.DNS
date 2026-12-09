@@ -46,6 +46,9 @@ public sealed class SqlDialectTests
         CREATE TABLE IF NOT EXISTS "dns_list" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "store" TEXT NOT NULL, "v" TEXT NOT NULL)
         CREATE INDEX IF NOT EXISTS "ix_dns_list" ON "dns_list" ("store", "id")
         CREATE TABLE IF NOT EXISTS "dns_sync" ("name" TEXT NOT NULL, "version" INTEGER NOT NULL, CONSTRAINT "pk_dns_sync" PRIMARY KEY ("name"))
+        CREATE TABLE IF NOT EXISTS "dns_cache" ("store" TEXT NOT NULL, "k" TEXT NOT NULL, "stored_at" INTEGER NOT NULL, "expires_at" INTEGER NOT NULL, "v" TEXT NOT NULL, "version" INTEGER NOT NULL, CONSTRAINT "pk_dns_cache" PRIMARY KEY ("store", "k"))
+        CREATE INDEX IF NOT EXISTS "ix_dns_cache_version" ON "dns_cache" ("version")
+        CREATE INDEX IF NOT EXISTS "ix_dns_cache_expires" ON "dns_cache" ("expires_at")
         CREATE TABLE IF NOT EXISTS "dns_querylog" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "written_at" INTEGER NOT NULL, "records" INTEGER NOT NULL, "data" BLOB NOT NULL)
         CREATE INDEX IF NOT EXISTS "ix_dns_querylog" ON "dns_querylog" ("written_at")
         INSERT INTO "dns_config" ("k", "v") VALUES (@k0, @v0) ON CONFLICT ("k") DO UPDATE SET "v" = excluded."v"
@@ -63,6 +66,7 @@ public sealed class SqlDialectTests
         IF OBJECT_ID(N'[dns_kv]', N'U') IS NULL CREATE TABLE [dns_kv] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, [store] NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL, [k] NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, [v] NVARCHAR(MAX) NOT NULL, CONSTRAINT [ux_dns_kv] UNIQUE NONCLUSTERED ([store], [k]))
         IF OBJECT_ID(N'[dns_list]', N'U') IS NULL CREATE TABLE [dns_list] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, [store] NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL, [v] NVARCHAR(MAX) COLLATE Latin1_General_100_BIN2 NOT NULL, INDEX [ix_dns_list] NONCLUSTERED ([store], [id]))
         IF OBJECT_ID(N'[dns_sync]', N'U') IS NULL CREATE TABLE [dns_sync] ([name] NVARCHAR(140) COLLATE Latin1_General_100_BIN2 NOT NULL, [version] BIGINT NOT NULL, CONSTRAINT [pk_dns_sync] PRIMARY KEY ([name]))
+        IF OBJECT_ID(N'[dns_cache]', N'U') IS NULL CREATE TABLE [dns_cache] ([store] NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL, [k] NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, [stored_at] BIGINT NOT NULL, [expires_at] BIGINT NOT NULL, [v] NVARCHAR(MAX) NOT NULL, [version] BIGINT NOT NULL, CONSTRAINT [pk_dns_cache] PRIMARY KEY ([store], [k]), INDEX [ix_dns_cache_version] NONCLUSTERED ([version]), INDEX [ix_dns_cache_expires] NONCLUSTERED ([expires_at]))
         IF OBJECT_ID(N'[dns_querylog]', N'U') IS NULL CREATE TABLE [dns_querylog] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, [written_at] BIGINT NOT NULL, [records] INT NOT NULL, [data] VARBINARY(MAX) NOT NULL, INDEX [ix_dns_querylog] NONCLUSTERED ([written_at]))
         MERGE [dns_config] WITH (HOLDLOCK) AS t USING (VALUES (@k0, @v0)) AS s ([k], [v]) ON t.[k] = s.[k] COLLATE Latin1_General_100_BIN2 WHEN MATCHED THEN UPDATE SET t.[v] = s.[v] WHEN NOT MATCHED THEN INSERT ([k], [v]) VALUES (s.[k], s.[v]);
         MERGE [dns_script] WITH (HOLDLOCK) AS t USING (VALUES (@name0, @code0, @enabled0, @sort_order0, @read_only0, @modified0)) AS s ([name], [code], [enabled], [sort_order], [read_only], [modified]) ON t.[name] = s.[name] COLLATE Latin1_General_100_BIN2 WHEN MATCHED THEN UPDATE SET t.[code] = s.[code], t.[enabled] = s.[enabled], t.[sort_order] = s.[sort_order], t.[read_only] = s.[read_only], t.[modified] = s.[modified] WHEN NOT MATCHED THEN INSERT ([name], [code], [enabled], [sort_order], [read_only], [modified]) VALUES (s.[name], s.[code], s.[enabled], s.[sort_order], s.[read_only], s.[modified]);
@@ -79,6 +83,7 @@ public sealed class SqlDialectTests
         CREATE TABLE IF NOT EXISTS `dns_kv` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `store` VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `k` VARCHAR(400) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `v` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, UNIQUE KEY `ux_dns_kv` (`store`, `k`)) ENGINE=InnoDB
         CREATE TABLE IF NOT EXISTS `dns_list` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `store` VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `v` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, KEY `ix_dns_list` (`store`, `id`)) ENGINE=InnoDB
         CREATE TABLE IF NOT EXISTS `dns_sync` (`name` VARCHAR(140) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `version` BIGINT NOT NULL, CONSTRAINT `pk_dns_sync` PRIMARY KEY (`name`)) ENGINE=InnoDB
+        CREATE TABLE IF NOT EXISTS `dns_cache` (`store` VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `k` VARCHAR(400) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `stored_at` BIGINT NOT NULL, `expires_at` BIGINT NOT NULL, `v` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `version` BIGINT NOT NULL, CONSTRAINT `pk_dns_cache` PRIMARY KEY (`store`, `k`), KEY `ix_dns_cache_version` (`version`), KEY `ix_dns_cache_expires` (`expires_at`)) ENGINE=InnoDB
         CREATE TABLE IF NOT EXISTS `dns_querylog` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `written_at` BIGINT NOT NULL, `records` INT NOT NULL, `data` LONGBLOB NOT NULL, KEY `ix_dns_querylog` (`written_at`)) ENGINE=InnoDB
         INSERT INTO `dns_config` (`k`, `v`) VALUES (@k0, @v0) ON DUPLICATE KEY UPDATE `v` = VALUES(`v`)
         INSERT INTO `dns_script` (`name`, `code`, `enabled`, `sort_order`, `read_only`, `modified`) VALUES (@name0, @code0, @enabled0, @sort_order0, @read_only0, @modified0) ON DUPLICATE KEY UPDATE `code` = VALUES(`code`), `enabled` = VALUES(`enabled`), `sort_order` = VALUES(`sort_order`), `read_only` = VALUES(`read_only`), `modified` = VALUES(`modified`)
@@ -97,6 +102,9 @@ public sealed class SqlDialectTests
         CREATE TABLE IF NOT EXISTS "dns_list" ("id" BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "store" VARCHAR(128) COLLATE "C" NOT NULL, "v" TEXT COLLATE "C" NOT NULL)
         CREATE INDEX IF NOT EXISTS "ix_dns_list" ON "dns_list" ("store", "id")
         CREATE TABLE IF NOT EXISTS "dns_sync" ("name" VARCHAR(140) COLLATE "C" NOT NULL, "version" BIGINT NOT NULL, CONSTRAINT "pk_dns_sync" PRIMARY KEY ("name"))
+        CREATE TABLE IF NOT EXISTS "dns_cache" ("store" VARCHAR(128) COLLATE "C" NOT NULL, "k" VARCHAR(400) COLLATE "C" NOT NULL, "stored_at" BIGINT NOT NULL, "expires_at" BIGINT NOT NULL, "v" TEXT NOT NULL, "version" BIGINT NOT NULL, CONSTRAINT "pk_dns_cache" PRIMARY KEY ("store", "k"))
+        CREATE INDEX IF NOT EXISTS "ix_dns_cache_version" ON "dns_cache" ("version")
+        CREATE INDEX IF NOT EXISTS "ix_dns_cache_expires" ON "dns_cache" ("expires_at")
         CREATE TABLE IF NOT EXISTS "dns_querylog" ("id" BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "written_at" BIGINT NOT NULL, "records" INTEGER NOT NULL, "data" BYTEA NOT NULL)
         CREATE INDEX IF NOT EXISTS "ix_dns_querylog" ON "dns_querylog" ("written_at")
         INSERT INTO "dns_config" ("k", "v") VALUES (@k0, @v0) ON CONFLICT ("k") DO UPDATE SET "v" = excluded."v"

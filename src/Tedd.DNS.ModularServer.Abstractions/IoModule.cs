@@ -37,6 +37,8 @@ public static class DnsSyncTokens
     public const string Config = "config";
     /// <summary>Changes when a script is saved or deleted.</summary>
     public const string Scripts = "scripts";
+    /// <summary>Changes when <see cref="IDnsCacheStore.WriteCacheAsync"/> stores responses. Its version is the version of the written rows.</summary>
+    public const string Cache = "cache";
     /// <summary>The prefix of the token of a key-value store: <c>kv:&lt;store&gt;</c>.</summary>
     public const string KeyValuePrefix = "kv:";
     /// <summary>The prefix of the token of a value list: <c>list:&lt;store&gt;</c>.</summary>
@@ -162,6 +164,48 @@ public interface IDnsIoModule : IAsyncDisposable
     /// <summary>Deletes the blocks with a flush time earlier than <paramref name="writtenBefore"/> (Unix milliseconds).</summary>
     /// <returns>The number of deleted blocks.</returns>
     ValueTask<long> PurgeQueryLogAsync(long writtenBefore, CancellationToken cancellationToken = default);
+}
+
+/// <summary>One cached DNS response in the shared response cache of <see cref="IDnsCacheStore"/>.</summary>
+/// <param name="Cache">The cache that the response belongs to, for example "forward". A valid store name.</param>
+/// <param name="Key">The cache key as text (Base64): question name, type, class, and flags. Case-sensitive.</param>
+/// <param name="StoredAt">The time the response was received, in Unix milliseconds.</param>
+/// <param name="ExpiresAt">The time the response expires, in Unix milliseconds.</param>
+/// <param name="Response">The response message as text (Base64).</param>
+/// <param name="Version">The version of the <see cref="DnsSyncTokens.Cache"/> token of the write that stored the row. The module sets it.</param>
+public readonly record struct DnsCacheRow(string Cache, string Key, long StoredAt, long ExpiresAt, string Response, long Version = 0);
+
+/// <summary>
+/// A shared store for the response cache of the servers of a cluster. A storage module that implements this interface in
+/// addition to <see cref="IDnsIoModule"/> lets the servers keep their cached responses over a restart and share them.
+/// </summary>
+/// <remarks>
+/// <para>The servers keep the cache in memory and write the changed responses in batches. A write changes the token
+/// <see cref="DnsSyncTokens.Cache"/>; the other servers then read the rows with a later version (a delta) at their next poll.</para>
+/// <para>The writes of all servers must get ascending versions in the order of their commits, so that a reader that has read
+/// up to a version never misses a row with a lower version.</para>
+/// </remarks>
+public interface IDnsCacheStore
+{
+    /// <summary>
+    /// Adds the rows, or replaces the row with the same cache and key (an upsert: one row per cache and key, also when
+    /// several servers write the same response). All rows of one call get one new version of the token.
+    /// </summary>
+    /// <param name="rows">Rows with different cache and key. <see cref="DnsCacheRow.Version"/> is ignored.</param>
+    /// <returns>The version of the written rows, or 0 if <paramref name="rows"/> is empty.</returns>
+    ValueTask<long> WriteCacheAsync(IReadOnlyList<DnsCacheRow> rows, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads the rows with a version later than <paramref name="afterVersion"/>, in ascending version order.</summary>
+    ValueTask<IReadOnlyList<DnsCacheRow>> ReadCacheAsync(long afterVersion, CancellationToken cancellationToken = default);
+
+    /// <summary>Deletes rows of one cache. The token keeps its version.</summary>
+    /// <param name="keys">The keys to delete, or null for all rows of the cache.</param>
+    /// <returns>The number of deleted rows.</returns>
+    ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<string>? keys, CancellationToken cancellationToken = default);
+
+    /// <summary>Deletes the rows that expired before <paramref name="expiredBefore"/> (Unix milliseconds). The token keeps its version.</summary>
+    /// <returns>The number of deleted rows.</returns>
+    ValueTask<long> PurgeCacheAsync(long expiredBefore, CancellationToken cancellationToken = default);
 }
 
 /// <summary>Validation of store, script, token, and configuration key names. One rule set makes a name valid in every module.</summary>
