@@ -183,6 +183,28 @@ public sealed class CachingDnsClient : IDnsClient
             if (key.AsSpan(0, key.Length - 5).SequenceEqual(lower)) _entries.TryRemove(key, out _);
     }
 
+    /// <summary>Removes the entries of the names that match the pattern, for all types.</summary>
+    /// <returns>The number of removed entries.</returns>
+    public int Remove(DnsNamePattern pattern)
+    {
+        ArgumentNullException.ThrowIfNull(pattern);
+        int removed = 0;
+        if (pattern.MatchesAll)
+        {
+            // Not Clear: an entry stored during the removal stays, and the count is exact.
+            foreach (byte[] key in _entries.Keys)
+                if (_entries.TryRemove(key, out _)) removed++;
+            return removed;
+        }
+        Span<char> text = stackalloc char[DnsNameWire.MaxPresentationLength];
+        foreach (byte[] key in _entries.Keys)
+        {
+            if (!DnsNameWire.TryFormat(key.AsSpan(0, key.Length - 5), text, out int written, false)) continue;
+            if (pattern.IsMatch(text[..written]) && _entries.TryRemove(key, out _)) removed++;
+        }
+        return removed;
+    }
+
     /// <summary>The time in milliseconds of a monotonic clock.</summary>
     private long Now
     {

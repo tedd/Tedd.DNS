@@ -15,6 +15,9 @@
         <p class="page-lead">@(data is not null && scope.IsRestricted ? "The DNS queries of your own devices." : "The DNS queries of your network.")</p>
     </div>
     <div class="page-actions">
+        <AuthorizeView Policy="@AppRoles.Admin">
+            <a class="btn btn-sm" href="tools/cache" title="Remove all answers, or the answers of some names, from the DNS cache"><Icon Name="trash" /> Flush cache</a>
+        </AuthorizeView>
         <div class="btn-group" role="group" aria-label="Time range">
             @foreach (int option in new[] { 1, 6, 24 })
             {
@@ -95,7 +98,7 @@ else
                             <dt>Requests</dt>
                             <dd>@s.Requests.ToString("N0")</dd>
                             <dt>Cache</dt>
-                            <dd>@s.CacheEntries.ToString("N0") entries · @CacheRatio(s) hits</dd>
+                            <dd>@s.CacheEntries.ToString("N0") entries · @CacheRatio(s) hits<AuthorizeView Policy="@AppRoles.Admin"> · <a href="tools/cache">Flush</a></AuthorizeView></dd>
                             <dt>Average answer</dt>
                             <dd>@data.AverageMilliseconds.ToString("0.0") ms</dd>
                             <dt>Script errors</dt>

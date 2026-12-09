@@ -28,6 +28,7 @@ public static class SettingsCatalog
         new(DnsConfigKeys.CacheQuickReply, "\"true\" or \"false\": quick reply. Send the answer from the cache at once and fetch a new answer in the background.", "false", DnsPage, "DNS"),
         new(DnsConfigKeys.CacheQuickReplySeconds, "With quick reply: the longest time in seconds since expiry for an answer from the cache.", "3600", DnsPage, "DNS"),
         new(DnsConfigKeys.CacheRefreshAgeSeconds, "With quick reply: the age in seconds at which an answer that is not expired is fetched again in the background. 0 is off.", "3600", DnsPage, "DNS"),
+        new(DnsConfigKeys.CacheFlush, "The last request to flush the answer caches: a unique value, a space, and a name pattern. Each DNS server flushes when the value changes.", "(none)", "tools/cache", "Cache"),
         new(DnsConfigKeys.CacheCleanupSeconds, "The time in seconds between two removals of the answers past their grace period.", "60", DnsPage, "DNS"),
         new(DnsConfigKeys.LogEnabled, "\"true\" or \"false\": the query log.", "true", PrivacyPage, "Privacy and log"),
         new(DnsConfigKeys.LogFlushSeconds, "The time in seconds after which a DNS server stores the log records that it holds in memory (1 to 3600).", "5", PrivacyPage, "Privacy and log"),

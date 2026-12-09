@@ -1,0 +1,126 @@
+@page "/tools/cache"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@using Tedd.DNS.Client
+
+@inject DnsServerHost Host
+@inject SettingsService Settings
+@inject ToastService Toasts
+
+<PageTitle>Cache · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Cache</h1>
+        <p class="page-lead">Remove answers from the DNS cache. The next query for a removed name goes to the upstream servers again. Use it after a change of a DNS record outside this server.</p>
+    </div>
+</header>
+
+<div class="stack">
+    @if (!Settings.GetBoolean(DnsConfigKeys.CacheEnabled, true))
+    {
+        <div class="alert alert-warn" style="margin-bottom:0"><Icon Name="alert" /><span>The cache is off, so there are no answers to remove. Turn it on in <a href="settings/dns">Settings → DNS</a>.</span></div>
+    }
+
+    <section class="card">
+        <div class="card-head"><h2>State</h2></div>
+        <div class="card-body">
+            <dl class="facts" style="margin:0">
+                @if (statistics is { } s)
+                {
+                    <dt>Answers in the cache</dt>
+                    <dd>@s.CacheEntries.ToString("N0")</dd>
+                    <dt>Hits</dt>
+                    <dd>@s.CacheHits.ToString("N0") of @((s.CacheHits + s.CacheMisses).ToString("N0")) answers</dd>
+                }
+                else
+                {
+                    <dt>DNS server</dt>
+                    <dd>@(Host.IsEnabled ? "Starting" : "In other processes")</dd>
+                }
+                <dt>Other DNS servers</dt>
+                <dd>They flush when they next look at the store for changes (each @Settings.GetInt64(DnsConfigKeys.SyncSeconds, 60).ToString("N0") seconds).</dd>
+            </dl>
+        </div>
+    </section>
+
+    <section class="card">
+        <div class="card-head"><h2>Flush all answers</h2></div>
+        <div class="card-body">
+            <p style="margin-top:0">Removes each answer from the cache. Until the cache fills again, more queries go to the upstream servers.</p>
+            <button type="button" class="btn btn-danger" disabled="@busy" @onclick="() => confirmAll = true"><Icon Name="trash" /> Flush all answers</button>
+        </div>
+    </section>
+
+    <section class="card">
+        <div class="card-head"><h2>Flush some names</h2></div>
+        <form class="card-body" @onsubmit="FlushPatternAsync">
+            <div class="field">
+                <label for="cache-pattern">Name or pattern</label>
+                <input id="cache-pattern" class="input mono @(patternError is null ? "" : "invalid")" autocomplete="off" spellcheck="false" placeholder="*.example.com" @bind="patternText" @bind:event="oninput" aria-describedby="cache-pattern-hint" />
+                @if (patternError is not null)
+                {
+                    <span class="field-error" role="alert">@patternError</span>
+                }
+                <p class="field-hint" id="cache-pattern-hint">
+                    <code>example.com</code> removes the answers of this one name, for all record types.
+                    <code>*.example.com</code> removes example.com and all names below it.
+                    A <code>*</code> in another position matches any characters, dots included: <code>ads*.example.com</code>, <code>*tracker*</code>.
+                    Case is not significant.
+                </p>
+            </div>
+            <div class="form-actions">
+                <button type="submit" class="btn btn-primary" disabled="@busy"><Icon Name="trash" /> Flush</button>
+            </div>
+        </form>
+    </section>
+</div>
+
+<ConfirmDialog Open="confirmAll" Title="Flush all answers?" ConfirmText="Flush all answers" Danger="true" Busy="busy" OnConfirm="FlushAllAsync" OnCancel="() => confirmAll = false"
+               Message="Each answer is removed from the cache of this DNS server and of the other DNS servers that use this store." />
+
+@code {
+    private ModularServerStatistics? statistics;
+    private string patternText = "";
+    private string? patternError;
+    private bool busy, confirmAll;
+
+    protected override void OnInitialized() => statistics = Host.Server?.GetStatistics();
+
+    private async Task FlushAllAsync()
+    {
+        await FlushAsync(DnsNamePattern.All);
+        confirmAll = false;
+    }
+
+    private async Task FlushPatternAsync()
+    {
+        if (!DnsNamePattern.TryParse(patternText, out DnsNamePattern? pattern, out patternError)) return;
+        await FlushAsync(pattern);
+    }
+
+    private async Task FlushAsync(DnsNamePattern pattern)
+    {
+        busy = true;
+        try
+        {
+            // The DNS server of this process flushes now, for the count. The stored request makes the other DNS servers
+            // flush; this process reads it too, which removes the answers stored in the meantime.
+            int? removed = Host.Server?.FlushCache(pattern);
+            await Settings.SetAsync(DnsConfigKeys.CacheFlush, $"{Guid.NewGuid():N} {pattern.Text}");
+            await Host.NotifyChangedAsync();
+            string what = pattern.MatchesAll ? "all answers" : $"the answers for {pattern.Text}";
+            Toasts.Show(removed is { } count
+                ? $"{count:N0} {(count == 1 ? "answer" : "answers")} removed: {what}."
+                : $"The DNS servers flush {what} when they next look at the store.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The cache was not flushed: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+            statistics = Host.Server?.GetStatistics();
+        }
+    }
+}

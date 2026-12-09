@@ -635,6 +635,11 @@ public static class DnsConfigKeys
     public const string CacheRefreshAgeSeconds = "cache.refreshAgeSeconds";
     /// <summary>The interval in seconds of the removal of responses past their grace period. Default 60.</summary>
     public const string CacheCleanupSeconds = "cache.cleanupSeconds";
+    /// <summary>
+    /// A request to flush the response caches: a unique value, a space, and a name pattern ("*" for all answers; see
+    /// DnsNamePattern). Each server flushes when the value changes; the value that a server finds at start does nothing.
+    /// </summary>
+    public const string CacheFlush = "server.cacheFlush";
     /// <summary>"true" (default) or "false": the query log.</summary>
     public const string LogEnabled = "log.enabled";
     /// <summary>The interval of the query log flush in seconds. Default 5.</summary>

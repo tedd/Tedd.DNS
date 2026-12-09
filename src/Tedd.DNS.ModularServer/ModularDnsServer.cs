@@ -82,6 +82,8 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     /// <summary>The options of every response cache of the server, changed in place when the configuration changes.</summary>
     private readonly DnsCacheOptions _cacheOptions = new();
     private string _clientKey = "";
+    /// <summary>The last value of <see cref="DnsConfigKeys.CacheFlush"/> that this server read, or null before the first read.</summary>
+    private string? _cacheFlush;
     private string _listenKey = "";
     private DnsServer? _dns;
     private DohServer? _doh;
@@ -240,6 +242,20 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
             }
         }
 
+        // A new value of the flush key is a request to flush; the value at start was handled before this server ran.
+        string flush = _config.Get(DnsConfigKeys.CacheFlush, "");
+        if (_cacheFlush is not null && flush != _cacheFlush && flush.Length != 0)
+        {
+            string text = flush[(flush.IndexOf(' ') + 1)..];
+            if (DnsNamePattern.TryParse(text, out DnsNamePattern? pattern, out string? error))
+            {
+                int removed = FlushCache(pattern);
+                _logger.LogInformation("The response cache removed {Count} answers for the pattern '{Pattern}'.", removed, pattern.Text);
+            }
+            else _logger.LogWarning("The cache flush request '{Request}' is not valid: {Reason}", text, error);
+        }
+        _cacheFlush = flush;
+
         string listenKey = $"{_options.ListenOverride ?? _config.Get(DnsConfigKeys.Listen, DnsConfigKeys.DefaultListen)}|{_options.DohListenOverride ?? _config.Get(DnsConfigKeys.DohListen, "")}";
         if (startListeners && _options.StartListeners && listenKey != _listenKey)
         {
@@ -275,6 +291,21 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         }
         if (plain.Servers.Count != 0) parts.Insert(0, new DnsClient(plain));
         return parts.Count == 1 ? parts[0] : new FailoverDnsClient([.. parts]);
+    }
+
+    /// <summary>
+    /// Removes the cached answers of the names that match the pattern from the response cache of this server and from
+    /// the caches of the upstream servers that scripts chose. To flush on all servers of a cluster, store the request in
+    /// <see cref="DnsConfigKeys.CacheFlush"/> instead.
+    /// </summary>
+    /// <returns>The number of removed answers.</returns>
+    public int FlushCache(DnsNamePattern pattern)
+    {
+        ArgumentNullException.ThrowIfNull(pattern);
+        int removed = _cache?.Remove(pattern) ?? 0;
+        foreach (IDnsClient client in _clients.Values)
+            if (client is CachingDnsClient cache) removed += cache.Remove(pattern);
+        return removed;
     }
 
     internal IDnsClient GetClient(string servers)
