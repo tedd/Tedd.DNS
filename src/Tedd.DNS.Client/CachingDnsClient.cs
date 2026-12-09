@@ -148,7 +148,7 @@ public sealed class CachingDnsClient : IDnsClient
 
     /// <summary>Calls of <see cref="QueryAsync"/> that the cache answered without a wait: fresh, aged, or quick reply.</summary>
     public long Hits => Interlocked.Read(ref _hits);
-    /// <summary>Calls of <see cref="QueryAsync"/> that went to the inner client.</summary>
+    /// <summary>Queries that went to the inner client, through <see cref="QueryAsync"/> or <see cref="Upstream"/>.</summary>
     public long Misses => Interlocked.Read(ref _misses);
     /// <summary>Stale answers within the grace period after an upstream failure, from every lookup method.</summary>
     public long StaleHits => Interlocked.Read(ref _staleHits);
@@ -348,9 +348,11 @@ public sealed class CachingDnsClient : IDnsClient
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
+            // A stored response replaces the entry. If the response was not stored (for example TTL 0), the entry stays
+            // and must not stay locked: the next refresh waits only the retry delay.
+            Volatile.Write(ref entry.NextRefreshAt, Now + RefreshRetryMilliseconds);
             Interlocked.Decrement(ref _activeRefreshes);
         }
-        Volatile.Write(ref entry.NextRefreshAt, Now + RefreshRetryMilliseconds);
     }
 
     /// <summary>
@@ -366,7 +368,6 @@ public sealed class CachingDnsClient : IDnsClient
             Interlocked.Increment(ref _hits);
             return cached;
         }
-        Interlocked.Increment(ref _misses);
         int length;
         try
         {
@@ -393,6 +394,7 @@ public sealed class CachingDnsClient : IDnsClient
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> QueryUpstreamAsync(ReadOnlyMemory<byte> query, Memory<byte> responseBuffer, CancellationToken cancellationToken)
     {
+        Interlocked.Increment(ref _misses);
         int length = await _inner.QueryAsync(query, responseBuffer, cancellationToken).ConfigureAwait(false);
         Store(query.Span, responseBuffer.Span[..length]);
         return length;

@@ -232,6 +232,29 @@ public sealed class CacheStaleTests
     }
 
     [TestMethod]
+    public async Task ARefreshThatIsNotStored_DoesNotLockTheEntry()
+    {
+        var clock = new ManualClock();
+        var upstream = new FakeUpstream();
+        await using var cache = new CachingDnsClient(upstream, new DnsCacheOptions { QuickReplyStaleSeconds = 86_400 }, true, clock);
+
+        await QueryAsync(cache);
+        clock.Advance(TimeSpan.FromSeconds(120));
+        upstream.Ttl = 0;
+
+        await QueryAsync(cache);
+        await WaitForAsync(() => cache.Refreshes == 1 && cache.ActiveRefreshes == 0);
+        Assert.AreEqual(1, LastOctet(await QueryAsync(cache)), "The TTL 0 answer is not stored.");
+        Assert.AreEqual(2, upstream.Calls);
+
+        clock.Advance(TimeSpan.FromSeconds(31));
+        upstream.Ttl = 60;
+        await QueryAsync(cache);
+        await WaitForAsync(() => cache.Refreshes == 2);
+        Assert.AreEqual(3, upstream.Calls);
+    }
+
+    [TestMethod]
     public async Task OptionChanges_ApplyToTheNextLookup()
     {
         var clock = new ManualClock();
