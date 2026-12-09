@@ -502,7 +502,7 @@
 
     private static string SyntaxHint(ListSyntax syntax) => syntax switch
     {
-        ListSyntax.Auto => "At each download, the server looks at the first lines and selects the syntax. The list table shows the result.",
+        ListSyntax.Auto => "At each download, the server looks at the first lines and selects the syntax. The list table shows the result. A line in the form of a hosts file or a filter rule is read in that form, also in a list of the other syntax. With a syntax that you select, each line must have its form.",
         ListSyntax.Hosts => "An address and one or more names on each line: \"0.0.0.0 ads.example.com\". Each name is an entry. The server never uses the address; the blocking settings give the answer for a blocked name.",
         ListSyntax.Adblock => "Rules such as \"||ads.example.com^\" (the domain and its subdomains), also with \"$important\". Rules for parts of web pages, rules with other modifiers, and on a block list the exception rules \"@@||…^\" are ignored.",
         ListSyntax.Lines => "One entry for each line. Text after \" #\" is a comment.",
