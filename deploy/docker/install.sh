@@ -7,12 +7,15 @@
 #   ./install.sh --db mysql-existing     Store: a MySQL or MariaDB server that you already have. The script makes
 #                                        the database and the user in it.
 #
-# The script builds the image, makes a random setup key and (for MySQL) random passwords, writes them to
-# <folder>/.env, writes <folder>/compose.yaml, starts the containers, and prints the address of the web interface.
-# The containers start again after a restart of the computer (restart policy "unless-stopped").
+# The script downloads the image ghcr.io/tedd/tedd-dns:latest, makes a random setup key and (for MySQL) random
+# passwords, writes them to <folder>/.env, writes <folder>/compose.yaml, starts the containers, and prints the address
+# of the web interface. The containers start again after a restart of the computer (restart policy "unless-stopped").
+# With --build, the script builds the image from the source instead.
 #
-# A second run in the same folder keeps the keys and passwords of the first run. Thus it is also the update command.
+# A second run in the same folder keeps the keys and passwords of the first run and downloads the newest image. Thus it
+# is also the update command.
 #
+# The script needs no other file: it can run from a checkout or as a single downloaded file.
 # Run it as root or as a user who can use Docker. See INSTALL.md, section "Linux: one command".
 
 set -euo pipefail
@@ -24,7 +27,9 @@ db="sqlite"
 dir=""
 project="tedd-dns"
 source_dir=""
+build=false
 image=""
+registry_image="ghcr.io/tedd/tedd-dns:latest"
 dns_address=""
 dns_port="53"
 http_port="5380"
@@ -50,8 +55,11 @@ Store
 General
   --dir DIR              Folder for compose.yaml and .env. Default: /opt/tedd-dns for root, ~/tedd-dns for other users.
   --project NAME         Name of the Docker Compose project. Default: tedd-dns.
-  --source DIR|URL       The Tedd.DNS source for the image build. Default: the checkout that holds this script.
-  --image NAME           Use this image. No build.
+  --image NAME           Use this image. Default: ghcr.io/tedd/tedd-dns:latest. The script downloads the newest
+                         version of the image at each run; an image that is only on this computer is used as it is.
+  --build                Build the image tedd-dns:local from the source. No download.
+  --source DIR|URL       The source for --build. Default: the checkout that holds this script, or the main branch
+                         on GitHub.
   --dns-address ADDR     Publish DNS (port 53) on this address of the computer only. Default: all addresses; if a
                          local resolver holds port 53, the address of the network adapter.
   --dns-port PORT        Published DNS port. Default: 53.
@@ -84,7 +92,8 @@ while [ $# -gt 0 ]; do
     --db)               need_value "$@"; db="$2"; shift 2 ;;
     --dir)              need_value "$@"; dir="$2"; shift 2 ;;
     --project)          need_value "$@"; project="$2"; shift 2 ;;
-    --source)           need_value "$@"; source_dir="$2"; shift 2 ;;
+    --build)            build=true; shift ;;
+    --source)           need_value "$@"; source_dir="$2"; build=true; shift 2 ;;
     --image)            need_value "$@"; image="$2"; shift 2 ;;
     --dns-address)      need_value "$@"; dns_address="$2"; shift 2 ;;
     --dns-port)         need_value "$@"; dns_port="$2"; shift 2 ;;
@@ -103,6 +112,7 @@ while [ $# -gt 0 ]; do
 done
 
 case "$db" in sqlite|mysql|mysql-existing) ;; *) die "--db must be sqlite, mysql, or mysql-existing." ;; esac
+if $build && [ -n "$image" ]; then die "Use --image or --build (--source), not both."; fi
 
 # Names go into SQL statements and into a connection string, so only simple names are permitted.
 is_name()   { case "$1" in ''|*[!A-Za-z0-9_]*) return 1 ;; *) return 0 ;; esac; }
@@ -115,6 +125,7 @@ is_name "$mysql_admin_user" || die "--mysql-admin-user: use letters, digits, and
 is_simple "$mysql_host"     || die "--mysql-host is not a host name or an address."
 is_simple "$mysql_image"    || die "--mysql-image is not an image name."
 is_simple "$project"        || die "--project: use letters, digits, the hyphen, and the underscore only."
+[ -z "$image" ] || is_simple "$image" || die "--image is not an image name."
 for p in "$dns_port" "$http_port" "$https_port" "$mysql_port"; do is_port "$p" || die "'$p' is not a port number."; done
 [ -z "$dns_address" ] || is_simple "$dns_address" || die "--dns-address is not an address."
 
@@ -181,7 +192,7 @@ dns_publish="${dns_address:+$dns_address:}$dns_port"
 # ---------------------------------------------------------------------------------------------------------------------
 # Image
 # ---------------------------------------------------------------------------------------------------------------------
-if [ -z "$image" ]; then
+if $build; then
   image="tedd-dns:local"
   if [ -z "$source_dir" ]; then
     # The script is in deploy/docker of a checkout: build from that checkout. Otherwise Docker gets the source from GitHub.
@@ -195,8 +206,14 @@ if [ -z "$image" ]; then
   step "Build the image $image from $source_dir"
   docker build -t "$image" "$source_dir"
 else
-  step "Use the image $image"
-  docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
+  image="${image:-$registry_image}"
+  step "Download the image $image"
+  # A pull also gets a newer version of an image that is already on this computer. If the pull fails, an image that is
+  # on this computer (for example one that you built) is used as it is.
+  if ! docker pull "$image"; then
+    docker image inspect "$image" >/dev/null 2>&1 || die "Cannot download the image $image. Check the network connection, or use --build."
+    say "Note: the download failed. The image $image that is on this computer is used."
+  fi
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -386,6 +403,11 @@ done
 
 address="${dns_address:-$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }')}"
 address="${address:-<address of this computer>}"
+if $build; then
+  update_text="get the new source, then run this script again in the same way"
+else
+  update_text="run this script again in the same way (it downloads the newest image)"
+fi
 
 if ! $ready; then
   say ""
@@ -411,6 +433,6 @@ Next steps
 Commands
   Log        docker compose --project-directory $dir logs -f tedd-dns
   Stop       docker compose --project-directory $dir stop
-  Update     get the new source, then run this script again in the same way
+  Update     $update_text
   Remove     docker compose --project-directory $dir down      (add -v to delete the data also)
 EOF

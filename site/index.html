@@ -240,7 +240,7 @@ public sealed class DevNames : DnsScript
       <div class="one-command">
         <div class="one-command-text">
           <h3>Linux with Docker (recommended)</h3>
-          <p><code>deploy/docker/install.sh</code> builds the container image, generates a random setup key and database credentials in <code>.env</code>, starts the service, and prints the web UI URL.</p>
+          <p><code>install.sh</code> pulls the container image from <code>ghcr.io</code>, generates a random setup key and database credentials in <code>.env</code>, starts the service, and prints the web UI URL.</p>
           <ul class="store-options">
             <li><b>SQLite (default)</b><span>Single container with all data in one file. Ideal for a single server.</span></li>
             <li><b>--db mysql</b><span>Adds a managed MySQL container on a private Docker network.</span></li>
@@ -251,17 +251,16 @@ public sealed class DevNames : DnsScript
         </div>
         <div class="code-window">
           <div class="window-bar"><span></span><span></span><span></span><b>Shell · Linux with Docker</b><button type="button" data-copy-target="in-linux">Copy</button></div>
-          <pre><code id="in-linux">git clone https://github.com/tedd/Tedd.DNS.git
-cd Tedd.DNS
+          <pre><code id="in-linux">curl -fsSLO https://raw.githubusercontent.com/tedd/Tedd.DNS/deploy/deploy/docker/install.sh
 
 # Single container with SQLite storage:
-sudo bash deploy/docker/install.sh
+sudo bash install.sh
 
 # Or with a managed MySQL container:
-sudo bash deploy/docker/install.sh --db mysql
+sudo bash install.sh --db mysql
 
 # Or with an existing MySQL server:
-sudo bash deploy/docker/install.sh --db mysql-existing</code></pre>
+sudo bash install.sh --db mysql-existing</code></pre>
         </div>
       </div>
       <div class="example-grid three">

@@ -163,24 +163,26 @@ Requirement: Docker Engine 20.10 or later on Linux, or Docker Desktop.
 ### Linux: one command
 
 The script [`deploy/docker/install.sh`](deploy/docker/install.sh) does the complete installation on a Linux computer
-that has Docker with the Compose plugin. Get the source, then run the script with the store that you want:
+that has Docker with the Compose plugin. The script needs no other file. Download it, then run it with the store that
+you want:
 
 ```bash
-git clone https://github.com/tedd/Tedd.DNS.git
-cd Tedd.DNS
+curl -fsSLO https://raw.githubusercontent.com/tedd/Tedd.DNS/deploy/deploy/docker/install.sh
 ```
 
 | You want | Command |
 |---|---|
-| The smallest installation: one container, the data in one SQLite file | `sudo bash deploy/docker/install.sh` |
-| "Install MySQL for me": a MySQL container as the store | `sudo bash deploy/docker/install.sh --db mysql` |
-| "I already have MySQL": the script makes the database and the user in your server | `sudo bash deploy/docker/install.sh --db mysql-existing` |
+| The smallest installation: one container, the data in one SQLite file | `sudo bash install.sh` |
+| "Install MySQL for me": a MySQL container as the store | `sudo bash install.sh --db mysql` |
+| "I already have MySQL": the script makes the database and the user in your server | `sudo bash install.sh --db mysql-existing` |
 
-`sudo` is not necessary for a user who can use Docker (a member of the group `docker`).
+`sudo` is not necessary for a user who can use Docker (a member of the group `docker`). In a checkout of the
+repository, the same script is `deploy/docker/install.sh`.
 
 The script does these steps:
 
-1. It builds the image `tedd-dns:local` from the checkout.
+1. It downloads the image `ghcr.io/tedd/tedd-dns:latest`. With `--build`, it builds the image `tedd-dns:local` from
+   the source instead: from the checkout that holds the script, from `--source`, or else from GitHub.
 2. It makes a random setup key and, for MySQL, random passwords. It writes them to the file `.env` (mode 600) in the
    installation folder: `/opt/tedd-dns` for root, `~/tedd-dns` for other users, or the folder of `--dir`.
 3. It writes `compose.yaml` in the same folder and starts the containers with the restart policy `unless-stopped`.
@@ -188,8 +190,9 @@ The script does these steps:
 4. It waits until the web interface answers, then prints its address and the setup key. Continue with the
    [first-time setup](#first-time-setup).
 
-A second run in the same folder keeps the keys and the passwords. Thus it is also the update command: get the new
-source (`git pull`), then run the script again in the same way.
+A second run in the same folder keeps the keys and the passwords and downloads the newest image. Thus it is also the
+update command: run the script again in the same way. The container restarts only if the image changed. With
+`--build`, get the new source (`git pull`) first.
 
 **One container is the web server and the DNS service.** The image `web` has the DNS server and the web interface in
 one process, so they always use the same store. A change that you make in the web interface is active in that
@@ -219,7 +222,7 @@ password, and `GRANT` for that one database.
 publish the port on all addresses. The script then publishes DNS on the address of the network adapter only, and it
 tells you so. `--dns-address` selects the address, `--dns-port` another port.
 
-`bash deploy/docker/install.sh --help` shows all options. To remove the installation:
+`bash install.sh --help` shows all options. To remove the installation:
 `docker compose --project-directory /opt/tedd-dns down` (add `-v` to delete the data also).
 
 Tested on Ubuntu 24.04 (WSL 2) with Docker 29 and MySQL 8.4: the three commands, the first-time setup, a local record

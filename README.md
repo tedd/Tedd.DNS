@@ -186,13 +186,13 @@ Full instructions for Windows, Docker, and Kubernetes are in **[INSTALL.md](INST
 **Linux with Docker: one command**
 
 ```bash
-git clone https://github.com/tedd/Tedd.DNS.git && cd Tedd.DNS
-sudo bash deploy/docker/install.sh                        # one container, the data in a SQLite file
-sudo bash deploy/docker/install.sh --db mysql             # or: with a MySQL container as the store
-sudo bash deploy/docker/install.sh --db mysql-existing    # or: with the MySQL server that you already have
+curl -fsSLO https://raw.githubusercontent.com/tedd/Tedd.DNS/deploy/deploy/docker/install.sh
+sudo bash install.sh                        # one container, the data in a SQLite file
+sudo bash install.sh --db mysql             # or: with a MySQL container as the store
+sudo bash install.sh --db mysql-existing    # or: with the MySQL server that you already have
 ```
 
-The script builds the image, makes a random setup key and random database passwords in a `.env` file, starts the
+The script downloads the image `ghcr.io/tedd/tedd-dns`, makes a random setup key and random database passwords in a `.env` file, starts the
 containers as a service, and prints the address of the web interface. See
 [INSTALL.md](INSTALL.md#linux-one-command).
 
