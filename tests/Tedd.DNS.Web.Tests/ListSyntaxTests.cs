@@ -294,6 +294,39 @@ public sealed class ListSyntaxTests
         Assert.AreEqual(1, (await host.Data.Lists.GetAsync(list.Id))!.FailureCount);
     }
 
+    // ----- Several addresses -----
+
+    [TestMethod]
+    public void TheAddDialogReadsOneAddressForEachLine()
+    {
+        string root = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "list.txt"));
+        List<string> addresses = ListAddresses.Parse($"https://a.example/hosts.txt\r\n\n  # a comment\nhttp://b.example/list \nHTTPS://A.example/hosts.txt\n{root}\n", out string? error);
+        Assert.IsNull(error);
+        CollectionAssert.AreEqual(new[] { "https://a.example/hosts.txt", "http://b.example/list", root }, addresses, "An address that occurs again counts once.");
+
+        Assert.IsEmpty(ListAddresses.Parse("https://a.example/\nftp://b.example/list\n", out error));
+        Assert.AreEqual("Line 2: The server cannot read \"ftp:\" addresses. Use https, http, or a file on the server.", error);
+        Assert.IsEmpty(ListAddresses.Parse("relative/list.txt", out error));
+        StringAssert.StartsWith(error, "Enter a web address", "One address gets the message without a line number.");
+        Assert.IsEmpty(ListAddresses.Parse(" \n# only a comment\n", out error));
+        Assert.AreEqual("Enter the address of the list.", error);
+        Assert.IsEmpty(ListAddresses.Parse(string.Join("\n", Enumerable.Range(0, ListAddresses.MaxCount + 1).Select(i => $"https://l{i}.example/")), out error));
+        Assert.IsNotNull(error);
+    }
+
+    [TestMethod]
+    public async Task AnUpdateOfASetDownloadsOnlyTheListsOfTheSet()
+    {
+        using var directory = new SubscribedListTests.ListDirectory();
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        SubscribedList[] lists = [.. Enumerable.Range(0, 3).Select(i => new SubscribedList { Address = directory.Write($"l{i}.txt", $"l{i}.example\n"), UpdateEvery = 1 })];
+        foreach (SubscribedList list in lists) await host.Data.Lists.SaveAsync(list);
+        Assert.IsTrue(await Service(host).UpdateListsAsync([lists[0].Id, lists[2].Id]));
+        Assert.AreEqual((1, 0, 1), ((await host.Data.Lists.GetAsync(lists[0].Id))!.EntryCount, (await host.Data.Lists.GetAsync(lists[1].Id))!.EntryCount, (await host.Data.Lists.GetAsync(lists[2].Id))!.EntryCount));
+        Assert.AreEqual(Blocked, await host.AddressAsync("l2.example"));
+        Assert.AreEqual(Upstream, await host.AddressAsync("l1.example"));
+    }
+
     // ----- Database update -----
 
     private static (DataUpgradeService Upgrade, GravityService Gravity) Upgrade(WebTestHost host)

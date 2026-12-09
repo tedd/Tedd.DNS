@@ -74,7 +74,11 @@
 
     /// <summary>Updates one list, or all enabled lists, and shows the progress.</summary>
     /// <param name="listId">Null: all enabled lists.</param>
-    public async Task StartAsync(string? listId)
+    public Task StartAsync(string? listId) => StartListsAsync(listId is null ? null : [listId]);
+
+    /// <summary>Updates the lists of a set, or all enabled lists, and shows the progress.</summary>
+    /// <param name="listIds">Null: all enabled lists.</param>
+    public async Task StartListsAsync(IReadOnlyCollection<string>? listIds)
     {
         if (running) return;
         running = true;
@@ -83,7 +87,7 @@
         StateHasChanged();
         try
         {
-            if (await Gravity.UpdateAsync(listId, new Relay(this)))
+            if (await Gravity.UpdateListsAsync(listIds, new Relay(this)))
             {
                 int failed = rows.Count(r => r.IsError);
                 summary = rows.Count == 0 ? "No list is turned on, so there was nothing to download."

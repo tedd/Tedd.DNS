@@ -310,16 +310,22 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
     /// <param name="listId">Null: all enabled lists.</param>
     /// <param name="progress">Receives one message at the start and one at the end of each list.</param>
     /// <returns>False if another update runs in this process; nothing is done in that case.</returns>
-    public async Task<bool> UpdateAsync(string? listId = null, IProgress<GravityProgress>? progress = null, CancellationToken cancellationToken = default)
+    public Task<bool> UpdateAsync(string? listId = null, IProgress<GravityProgress>? progress = null, CancellationToken cancellationToken = default) =>
+        UpdateListsAsync(listId is null ? null : [listId], progress, cancellationToken);
+
+    /// <summary>Updates the enabled lists of a set, or all enabled lists, without a look at their schedule.</summary>
+    /// <param name="listIds">Null: all enabled lists.</param>
+    /// <returns>False if another update runs in this process; nothing is done in that case.</returns>
+    public async Task<bool> UpdateListsAsync(IReadOnlyCollection<string>? listIds, IProgress<GravityProgress>? progress = null, CancellationToken cancellationToken = default)
     {
         if (!await _lock.WaitAsync(0, cancellationToken)) return false;
         _running = true;
         try
         {
             List<SubscribedList> lists = await data.Lists.GetAllAsync(cancellationToken);
-            foreach (SubscribedList list in lists.Where(l => l.Enabled && (listId is null || l.Id == listId)).OrderBy(l => l.Address, StringComparer.OrdinalIgnoreCase))
+            foreach (SubscribedList list in lists.Where(l => l.Enabled && (listIds is null || listIds.Contains(l.Id))).OrderBy(l => l.Address, StringComparer.OrdinalIgnoreCase))
                 await UpdateListAsync(list, manual: true, progress, cancellationToken);
-            if (listId is null) LastRun = _time.GetUtcNow();
+            if (listIds is null) LastRun = _time.GetUtcNow();
             await data.RebuildRuntimeAsync(cancellationToken);
             return true;
         }

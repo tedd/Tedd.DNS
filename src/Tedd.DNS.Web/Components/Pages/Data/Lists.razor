@@ -173,14 +173,26 @@
         <ChildContent>
             <form id="list-form" @onsubmit="SaveAsync">
                 <div class="field">
-                    <label for="list-address">Address</label>
-                    <input id="list-address" class="input mono @(addressError is null ? "" : "invalid")" autocomplete="off" spellcheck="false" placeholder="https://example.org/hosts.txt" @ref="addressInput" @bind="editAddress" @bind:event="oninput" aria-describedby="list-address-hint" />
+                    @if (editing.Id.Length == 0)
+                    {
+                        <label for="list-address">Addresses</label>
+                        <textarea id="list-address" class="textarea mono @(addressError is null ? "" : "invalid")" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://example.org/hosts.txt" @ref="addressInput" @bind="editAddress" @bind:event="oninput" @bind:after="ClearPreview" aria-describedby="list-address-hint"></textarea>
+                    }
+                    else
+                    {
+                        <label for="list-address">Address</label>
+                        <input id="list-address" class="input mono @(addressError is null ? "" : "invalid")" autocomplete="off" spellcheck="false" placeholder="https://example.org/hosts.txt" @ref="addressInput" @bind="editAddress" @bind:event="oninput" @bind:after="ClearPreview" aria-describedby="list-address-hint" />
+                    }
                     @if (addressError is not null)
                     {
                         <span class="field-error" role="alert">@addressError</span>
                     }
                     <p class="field-hint" id="list-address-hint">
                         A web address (<code>https://…</code> or <code>http://…</code>), or a file on the server: a full path or <code>file://…</code>.
+                        @if (editing.Id.Length == 0)
+                        {
+                            <text> To add several lists, enter one address for each line. Each address becomes a list with the settings below. Lines that start with <code>#</code> are skipped, and so are lists that are subscribed already.</text>
+                        }
                     </p>
                 </div>
                 <div class="field">
@@ -247,7 +259,7 @@
                             }
                             Check the list
                         </button>
-                        <span class="field-hint" style="margin:0">Downloads the list and shows what the server reads from it. Nothing is stored.</span>
+                        <span class="field-hint" style="margin:0">Downloads the list@(AddressCount > 1 ? " of the first address" : "") and shows what the server reads from it. Nothing is stored.</span>
                     </div>
                     @if (previewError is not null)
                     {
@@ -540,10 +552,13 @@
         previewError = patternError = null;
     }
 
+    /// <summary>The number of addresses in the address field: more than one only in the add dialog.</summary>
+    private int AddressCount => editing is { Id.Length: 0 } ? editAddress.Split('\n').Count(l => l.Trim() is { Length: > 0 } t && t[0] != '#') : 1;
+
     private async Task PreviewAsync()
     {
-        string address = editAddress.Trim();
-        previewError = ValidateAddress(address);
+        string address = editing is { Id.Length: 0 } ? editAddress.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0 && l[0] != '#') ?? "" : editAddress.Trim();
+        previewError = ListAddresses.Validate(address);
         if (previewError is not null) return;
         if (EditSyntax == ListSyntax.Custom && ListParser.CreateCustom(editPattern, out patternError) is null) return;
         previewCancel?.Cancel();
@@ -606,6 +621,18 @@
         await updater.StartAsync(listId);
     }
 
+    private async Task UpdateListsAsync(IReadOnlyCollection<string> listIds)
+    {
+        if (busy || updater is null) return;
+        if (running)
+        {
+            Toasts.Error("An update of the lists runs at this time. Start the update again when it has ended.");
+            return;
+        }
+        running = true;
+        await updater.StartListsAsync(listIds);
+    }
+
     private async Task OnUpdateCompletedAsync()
     {
         running = Gravity.IsRunning;
@@ -659,15 +686,6 @@
         editing = null;
     }
 
-    /// <summary>Checks an address against the forms that the update service can open. Returns null if it is valid, else the reason.</summary>
-    private static string? ValidateAddress(string address)
-    {
-        if (address.Length == 0) return "Enter the address of the list.";
-        if (Uri.TryCreate(address, UriKind.Absolute, out Uri? uri))
-            return uri.Scheme is "http" or "https" || uri.IsFile ? null : $"The server cannot read \"{uri.Scheme}:\" addresses. Use https, http, or a file on the server.";
-        return Path.IsPathFullyQualified(address) ? null : "Enter a web address that starts with https:// or http://, or the full path of a file on the server.";
-    }
-
     /// <summary>Reads a whole number in a range from a field. Returns null with the reason if the text is not such a number.</summary>
     private static int? ReadNumber(string text, int minimum, int maximum, out string? error)
     {
@@ -680,9 +698,16 @@
     private async Task SaveAsync()
     {
         if (editing is null || Locked || lists is null) return;
-        string address = editAddress.Trim();
-        addressError = ValidateAddress(address);
-        if (addressError is null && lists.Any(l => l.Id != editing.Id && string.Equals(l.Address, address, StringComparison.OrdinalIgnoreCase))) addressError = "This list is subscribed already.";
+        bool isNew = editing.Id.Length == 0;
+        // The add dialog takes one address for each line; the edit dialog takes one address.
+        List<string> addresses;
+        if (isNew) addresses = ListAddresses.Parse(editAddress, out addressError);
+        else addresses = (addressError = ListAddresses.Validate(editAddress.Trim())) is null ? [editAddress.Trim()] : [];
+        List<string> known = [.. addresses.Where(a => lists.Any(l => l.Id != editing.Id && string.Equals(l.Address, a, StringComparison.OrdinalIgnoreCase)))];
+        if (addressError is null && known.Count == addresses.Count)
+            addressError = known.Count == 1 ? "This list is subscribed already." : "All these lists are subscribed already.";
+        addresses.RemoveAll(known.Contains);
+        string address = addresses.FirstOrDefault() ?? "";
         int? every = ReadNumber(editEvery, 0, 1000, out everyError);
         int? retry = ReadNumber(editRetry, 1, 1440, out retryError);
         int? giveUp = ReadNumber(editGiveUp, 0, 365, out giveUpError);
@@ -693,10 +718,10 @@
         if (addressError is not null || every is null || retry is null || giveUp is null || patternError is not null || editGroups.Count == 0) return;
 
         busy = true;
-        string? updateId = null;
+        List<string> updateIds = [];
+        int saved = 0;
         try
         {
-            bool isNew = editing.Id.Length == 0;
             bool download = isNew, formatChanged = false;
             void Apply(SubscribedList target)
             {
@@ -720,41 +745,54 @@
                 target.ClearFailures();
             }
 
-            SubscribedList? list;
             if (isNew)
             {
-                Apply(list = new SubscribedList());
-                await Data.Lists.SaveAsync(list);
+                // Each address becomes a list with the settings of the dialog.
+                foreach (string next in addresses)
+                {
+                    address = next;
+                    var added = new SubscribedList();
+                    Apply(added);
+                    await Data.Lists.SaveAsync(added);
+                    saved++;
+                    if (added.Enabled) updateIds.Add(added.Id);
+                }
+                await Data.RebuildRuntimeAsync();
+                string text = saved == 1 ? "The list was added." : $"{saved:N0} lists were added.";
+                if (known.Count > 0) text += $" {known.Count:N0} {(known.Count == 1 ? "list was" : "lists were")} subscribed already and {(known.Count == 1 ? "was" : "were")} not added: {string.Join(", ", known)}.";
+                if (updateIds.Count == 0 || known.Count > 0) Toasts.Show(text);
+                editing = null;
             }
             else
             {
                 // The update service of each server writes the counters and the status of a list, so only the
                 // properties of this dialog change in the stored object.
-                list = await Data.Lists.UpdateAsync(editing.Id, Apply);
+                SubscribedList? list = await Data.Lists.UpdateAsync(editing.Id, Apply);
                 if (list is null)
                 {
                     Toasts.Error("The list does not exist any more. Another person deleted it.");
                     editing = null;
                     return;
                 }
+                // The stored entries were read in the old format. They must not be used in the new one.
+                if (formatChanged) await Gravity.ClearAsync(list.Id);
+                await Data.RebuildRuntimeAsync();
+                if (download && list.Enabled) updateIds.Add(list.Id);
+                if (updateIds.Count == 0) Toasts.Show("The list was saved.");
+                editing = null;
             }
-            // The stored entries were read in the old format. They must not be used in the new one.
-            if (formatChanged) await Gravity.ClearAsync(list.Id);
-            await Data.RebuildRuntimeAsync();
-            if (download && list.Enabled) updateId = list.Id;
-            if (updateId is null) Toasts.Show(isNew ? "The list was added." : "The list was saved.");
-            editing = null;
         }
         catch (Exception e)
         {
-            Toasts.Error("The list was not saved: " + e.Message);
+            // The lists that were stored before the error stay; a second save skips them as subscribed already.
+            Toasts.Error((saved == 0 ? "The list was not saved: " : $"{saved:N0} of {addresses.Count:N0} lists were added. The next one was not saved: ") + e.Message);
         }
         finally
         {
             busy = false;
         }
         await LoadAsync();
-        if (updateId is not null) await UpdateAsync(updateId);
+        if (updateIds.Count > 0) await UpdateListsAsync(updateIds);
     }
 
     private async Task SetEnabledAsync(SubscribedList shown, bool enabled)
