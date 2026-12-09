@@ -347,6 +347,67 @@
         </SettingsAdvanced>
     </SettingsCard>
 
+    <SettingsCard Title="Emergency mode" Icon="alert" Sub="Keep answering names on the internet when the servers of a top-level domain or of a domain cannot be reached, for example during an attack on them or a break in the internet infrastructure."
+                  Dirty="emergencyDraft.IsDirty" Busy="Busy" ChangedElsewhere="emergencyDraft.ChangedElsewhere" OnSave="SaveEmergencyAsync" OnDiscard="() => Discard(emergencyDraft)">
+        <div class="alert" style="margin-bottom:.8rem">
+            <Icon Name="info" />
+            <span>
+                The answer cache keeps an answer only for the time that the answer permits, plus the grace period. Emergency mode also keeps a second copy of the most important data,
+                the <strong>emergency cache</strong>. In the emergency cache nothing expires, and the cache rules (size, grace period, flush) do not apply.
+                When a name server does not answer in time, or answers with a server failure, the DNS server looks deeper: it goes past the servers that failed,
+                directly to the last known name servers below them, or (with the level All) to the last known answer.
+                An answer from the emergency cache has a time to live of 30 seconds, so the devices ask again soon and get a fresh answer when the servers are back.
+            </span>
+        </div>
+        <SettingsRow Name="Enable Emergency Mode" Key="@DnsConfigKeys.EmergencyEnabled"
+                     Help="On: the DNS server fills the emergency cache from the answers that it gets, and uses it when the servers do not answer. Off: the emergency cache is not used and is emptied. The emergency cache is in memory only: a restart empties it, and it fills again from new answers.">
+            <Toggle Value="emergencyEnabled.IsOn" ValueChanged="value => emergencyEnabled.IsOn = value" Label="Enable Emergency Mode">@(emergencyEnabled.IsOn ? "On" : "Off")</Toggle>
+        </SettingsRow>
+        @if (emergencyEnabled.IsOn)
+        {
+            <SettingsRow Name="Levels to keep" Key="@DnsConfigKeys.EmergencyLevel"
+                         Help="Each level keeps the data of the level above it too. Levels 1 and 2 keep name servers, which the resolution from the root servers uses; in the resolution mode &quot;upstream servers&quot; only the level All has an effect, because the upstream resolvers do the resolution.">
+                <div class="settings-options" role="radiogroup" aria-label="Levels to keep">
+                    @foreach ((string value, string title, string text) in EmergencyLevels)
+                    {
+                        <label class="settings-option @(emergencyLevel.Value == value ? "on" : "")">
+                            <input type="radio" name="dns-emergency-level" checked="@(emergencyLevel.Value == value)" @onchange="() => emergencyLevel.Value = value" />
+                            <span>
+                                <span class="settings-option-title">@title</span> <code>@value</code>
+                                <span class="settings-option-text" style="display:block">@text</span>
+                            </span>
+                        </label>
+                    }
+                </div>
+                @if (emergencyLevel.Value != "1")
+                {
+                    <div class="alert alert-warn" style="margin:.5rem 0 0"><Icon Name="alert" /><span>
+                        Levels above 1 take up a lot of resources: the emergency cache grows with each domain that is resolved, and nothing in it expires.
+                        @if (emergencyLevel.Value == DnsConfigKeys.EmergencyLevelAll)
+                        {
+                            <strong>The level All essentially keeps every domain ever resolved in the cache for ever:</strong> <text>the memory grows until emergency mode is turned off or the server restarts.</text>
+                        }
+                    </span></div>
+                }
+            </SettingsRow>
+            <SettingsRow Name="Force Emergency Mode" Key="@DnsConfigKeys.EmergencyForce"
+                         Help="Off (normal): the emergency cache is used only after the normal way failed. A server must first time out (1.5 seconds for each server, up to 3 servers for each step), so such an answer can take several seconds. On: the emergency cache is used at once, without a question to the servers that it replaces and without the delay. Turn this on during a known outage, and off again after it, because the kept data can be out of date.">
+                <Toggle Value="emergencyForce.IsOn" ValueChanged="value => emergencyForce.IsOn = value" Label="Force Emergency Mode">@(emergencyForce.IsOn ? "On" : "Off")</Toggle>
+            </SettingsRow>
+            @if (emergencyForce.IsOn)
+            {
+                <div class="alert alert-warn" style="margin:0 0 .8rem"><Icon Name="alert" /><span>Forced: the DNS server does not ask the servers that the emergency cache replaces, so it does not see changes of their data until this switch is off.</span></div>
+            }
+            <SettingsAdvanced Title="Limits and state">
+                <p class="muted">
+                    With DNSSEC validation on, the keys of a signed domain come from the servers of the zone above it. If those servers cannot be reached, levels 1 and 2 cannot validate
+                    the domain, and the answer is a server failure; the level All sends the kept answer. A flush of the answer cache does not empty the emergency cache.
+                </p>
+                <p class="muted">@EmergencyState()</p>
+            </SettingsAdvanced>
+        }
+    </SettingsCard>
+
     <SettingsCard Title="DNS over HTTPS" Icon="lock" Sub="Encrypted DNS (RFC 8484) for browsers, phones and computers, at the path /dns-query, with the certificate of the page Certificate."
                   Dirty="dohDraft.IsDirty" Busy="Busy" ChangedElsewhere="dohDraft.ChangedElsewhere" OnSave="SaveDohAsync" OnDiscard="() => Discard(dohDraft)">
         <Head>
@@ -507,6 +568,16 @@
     private SettingsDraft upstreamDraft = default!, forwardDraft = default!, limitDraft = default!, engineDraft = default!;
     private SettingsField upstreams = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, cacheStale = default!, cacheQuickReply = default!, cacheQuick = default!, cacheRefreshAge = default!, cacheShare = default!, cacheShareWrite = default!, unhandled = default!, syncSeconds = default!;
     private SettingsDraft dohDraft = default!;
+    private SettingsDraft emergencyDraft = default!;
+    private SettingsField emergencyEnabled = default!, emergencyLevel = default!, emergencyForce = default!;
+    private string emergencyState = "";
+
+    private static readonly (string Value, string Title, string Text)[] EmergencyLevels =
+    [
+        ("1", "Top-level domains", "Keeps the name servers of each top-level domain (com, org, no, ...): about 1500 entries, little memory. Helps when the root servers cannot be reached."),
+        ("2", "Domains", "Also keeps the name servers of each domain that was resolved (example.com): one entry for each domain. Helps when the servers of a top-level domain cannot be reached."),
+        (DnsConfigKeys.EmergencyLevelAll, "All", "Also keeps the name servers of every zone and the last answer of every question, for ever. Helps when the servers of a domain itself cannot be reached."),
+    ];
     private SettingsField dohEnabled = default!, dohListen = default!, dohProtocols = default!;
     private string dohState = "";
     private List<string> servers = [];
@@ -544,6 +615,15 @@
         cacheShareWrite = engineDraft.Number(DnsConfigKeys.CacheShareWriteSeconds, 10);
         unhandled = engineDraft.Add(DnsConfigKeys.Unhandled, raw => raw?.Trim().ToLowerInvariant() switch { "servfail" => "servfail", "drop" => "drop", _ => "refused" });
         syncSeconds = engineDraft.Number(DnsConfigKeys.SyncSeconds, 60);
+        emergencyDraft = NewDraft();
+        emergencyEnabled = emergencyDraft.ServerSwitch(DnsConfigKeys.EmergencyEnabled, false);
+        emergencyLevel = emergencyDraft.Add(DnsConfigKeys.EmergencyLevel, raw => ModularDnsServer.ParseEmergencyLevel(raw) switch
+        {
+            2 => "2",
+            1 => "1",
+            _ => DnsConfigKeys.EmergencyLevelAll,
+        });
+        emergencyForce = emergencyDraft.ServerSwitch(DnsConfigKeys.EmergencyForce, false);
         dohDraft = NewDraft();
         // The addresses first: a save stores them before the switch, which reads them.
         dohListen = dohDraft.Add(DnsConfigKeys.DohListen, raw => string.Join(", ", SplitDohListen(raw)));
@@ -559,9 +639,10 @@
 
     protected override bool OnTick()
     {
-        string state = DohState();
-        if (state == dohState) return false;
+        string state = DohState(), emergency = EmergencyState();
+        if (state == dohState && emergency == emergencyState) return false;
         dohState = state;
+        emergencyState = emergency;
         return true;
     }
 
@@ -858,6 +939,23 @@
         dohEnabled.IsOn = on;
         // The usual address, so that one switch is enough for a first start.
         if (on && dohListen.Value.Length == 0) dohListen.Value = "*:443";
+    }
+
+    // ----- Emergency mode -----
+
+    private string EmergencyState() => Host.Server?.Emergency is not { } cache
+        ? "The DNS server of this web interface does not run, so the state of its emergency cache is not known."
+        : !cache.Options.Enabled
+            ? "The emergency cache of this DNS server is empty: emergency mode is off."
+            : $"The emergency cache of this DNS server keeps the name servers of {cache.DelegationCount} zones and {cache.AnswerCount} answers. Since the start it replaced failed servers in {cache.DelegationsUsed} steps and sent {cache.AnswersSent} kept answers.";
+
+    private async Task SaveEmergencyAsync()
+    {
+        emergencyDraft.ClearErrors();
+        await SaveAsync(emergencyDraft, !emergencyEnabled.IsOn ? "Emergency mode is off. The emergency cache is empty."
+            : emergencyForce.IsOn ? "Emergency mode is saved and forced: the emergency cache answers at once."
+            : "Emergency mode is saved. The emergency cache fills from new answers and is used when the servers do not answer.");
+        emergencyState = EmergencyState();
     }
 
     private async Task SaveDohAsync()

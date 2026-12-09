@@ -52,6 +52,13 @@ public sealed class RecursiveDnsClientOptions
 
     /// <summary>The clock, or null for the system clock. For tests.</summary>
     public TimeProvider? TimeProvider { get; set; }
+
+    /// <summary>
+    /// The emergency cache, or null (default). With emergency mode on, the resolver keeps the name servers of the zones
+    /// within the level of the cache, and uses them when the servers of a zone above do not answer (or at once when
+    /// emergency mode is forced). The cache can outlive the resolver.
+    /// </summary>
+    public DnsEmergencyCache? Emergency { get; set; }
 }
 
 /// <summary>
@@ -332,7 +339,19 @@ public sealed class RecursiveDnsClient : IDnsClient
             bool minimise = !full && next <= _options.MinimiseLabels && next < labels;
             DnsName stepName = minimise ? name.GetSuffix(next) : name;
             DnsRecordType stepType = minimise ? DnsRecordType.NS : type;
-            DnsMessage response = await QueryZoneAsync(zone, stepName, stepType, context, cancellationToken).ConfigureAwait(false);
+            DnsMessage response;
+            try
+            {
+                response = await QueryZoneAsync(zone, stepName, stepType, context, cancellationToken).ConfigureAwait(false);
+            }
+            catch (DnsClientException) when (!cancellationToken.IsCancellationRequested && TryEnterEmergencyZone(anchor, zone, out Zone? kept))
+            {
+                // The servers of this zone failed: continue at the kept name servers of a zone below it.
+                zone = kept;
+                revealed = zone.Name.LabelCount;
+                full = false;
+                continue;
+            }
 
             if (response.ResponseCode is not (DnsResponseCode.NoError or DnsResponseCode.NameError))
             {
@@ -402,6 +421,7 @@ public sealed class RecursiveDnsClient : IDnsClient
     private Zone FindZone(DnsName name)
     {
         long now = Now;
+        DnsEmergencyCache? emergency = _options.Emergency is { IsForced: true } forced ? forced : null;
         for (DnsName candidate = name; !candidate.IsRoot; candidate = candidate.GetParent())
         {
             if (_zones.TryGetValue(candidate, out Zone? zone) && now < Volatile.Read(ref zone.ExpiresAt) && zone.Addresses.Length != 0)
@@ -409,8 +429,45 @@ public sealed class RecursiveDnsClient : IDnsClient
                 Volatile.Write(ref zone.LastUsed, now);
                 return zone;
             }
+            // Forced emergency mode: the kept name servers of the zone, without a question to the servers above it.
+            if (emergency is not null && emergency.TryGetDelegation(candidate, out DnsEmergencyDelegation? delegation))
+            {
+                emergency.CountDelegationUse();
+                return UseDelegation(candidate, delegation);
+            }
         }
         return _root;
+    }
+
+    /// <summary>
+    /// After a failure of the servers of <paramref name="failed"/>: the zone with the kept name servers that is closest
+    /// to <paramref name="anchor"/> and below the failed zone.
+    /// </summary>
+    private bool TryEnterEmergencyZone(DnsName anchor, Zone failed, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Zone? zone)
+    {
+        zone = null;
+        if (_options.Emergency is not { } emergency || !emergency.TryFindDelegation(anchor, failed.Name, out DnsName name, out DnsEmergencyDelegation? delegation)) return false;
+        emergency.CountDelegationUse();
+        zone = UseDelegation(name, delegation);
+        return true;
+    }
+
+    /// <summary>
+    /// The zone with kept name servers. A zone whose own delegation is still valid keeps its servers. The expiry is not
+    /// changed: the next question tries the normal way first, unless emergency mode is forced.
+    /// </summary>
+    private Zone UseDelegation(DnsName name, DnsEmergencyDelegation delegation)
+    {
+        long now = Now;
+        Zone zone = _zones.GetOrAdd(name.Clone(), CreateZone);
+        Volatile.Write(ref zone.LastUsed, now);
+        if (now >= Volatile.Read(ref zone.ExpiresAt) || zone.Addresses.Length == 0)
+        {
+            zone.NameServers = delegation.NameServers;
+            zone.Addresses = delegation.Addresses;
+        }
+        TrimZones();
+        return zone;
     }
 
     /// <summary>Stores a delegation from a referral and returns the zone with the addresses of its servers.</summary>
@@ -439,11 +496,16 @@ public sealed class RecursiveDnsClient : IDnsClient
         Zone zone = _zones.GetOrAdd(child.Clone(), CreateZone);
         Volatile.Write(ref zone.LastUsed, now);
         bool known = now < Volatile.Read(ref zone.ExpiresAt) && zone.Addresses.Length != 0;
-        if (known && addresses.Count == 0) return zone;
+        if (known && addresses.Count == 0)
+        {
+            _options.Emergency?.StoreDelegation(child, zone.NameServers, zone.Addresses);
+            return zone;
+        }
         if (addresses.Count == 0) addresses = await ResolveNameServersAsync(child, names, context, cancellationToken).ConfigureAwait(false);
         zone.NameServers = names;
         zone.Addresses = [.. addresses];
         Volatile.Write(ref zone.ExpiresAt, now + ttl * 1000L);
+        _options.Emergency?.StoreDelegation(child, names, zone.Addresses);
         TrimZones();
         return zone;
     }

@@ -702,6 +702,25 @@ public static class DnsConfigKeys
     /// DnsNamePattern). Each server flushes when the value changes; the value that a server finds at start does nothing.
     /// </summary>
     public const string CacheFlush = "server.cacheFlush";
+    /// <summary>
+    /// "true" or "false" (default): emergency mode. The server keeps the name servers of the zones up to
+    /// <see cref="EmergencyLevel"/> (and with "all" every answer) in an emergency cache without expiry, and uses them
+    /// when the servers above them do not answer, for example when the servers of a top-level domain are attacked.
+    /// "false" empties the emergency cache.
+    /// </summary>
+    public const string EmergencyEnabled = "emergency.enabled";
+    /// <summary>
+    /// The depth of the emergency cache: "1" (default) the name servers of the top-level domains, "2" also those of the
+    /// domains, <see cref="EmergencyLevelAll"/> the name servers of every zone and every answer, for ever.
+    /// </summary>
+    public const string EmergencyLevel = "emergency.level";
+    /// <summary>The value of <see cref="EmergencyLevel"/> that keeps everything.</summary>
+    public const string EmergencyLevelAll = "all";
+    /// <summary>
+    /// "true" or "false" (default): forced emergency mode. The emergency cache answers at once, without a question to the
+    /// servers that it replaces. "false" uses it only after those servers fail (no answer in time, or server failure).
+    /// </summary>
+    public const string EmergencyForce = "emergency.force";
     /// <summary>"true" (default) or "false": the query log.</summary>
     public const string LogEnabled = "log.enabled";
     /// <summary>The interval of the query log flush in seconds. Default 5.</summary>

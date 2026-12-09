@@ -116,7 +116,7 @@ public sealed class CachingDnsClient : IDnsClient
         }
     }
 
-    private const int MaxKeyLength = DnsName.MaxWireLength + 5;
+    internal const int MaxKeyLength = DnsName.MaxWireLength + 5;
     /// <summary>The wait after a failed background refresh before the next one for the same entry, in milliseconds.</summary>
     private const long RefreshRetryMilliseconds = 30_000;
 
@@ -305,7 +305,7 @@ public sealed class CachingDnsClient : IDnsClient
     /// Builds the cache key of a query: lower-case question name, type, class, and one octet with the EDNS, DO, and CD bits.
     /// Returns false for a message that must not be cached: not a standard query or not exactly one question.
     /// </summary>
-    private static bool TryBuildKey(ReadOnlySpan<byte> query, Span<byte> key, out int keyLength)
+    internal static bool TryBuildKey(ReadOnlySpan<byte> query, Span<byte> key, out int keyLength)
     {
         keyLength = 0;
         if (!DnsMessageReader.TryCreate(query, out DnsMessageReader reader)) return false;
@@ -402,7 +402,7 @@ public sealed class CachingDnsClient : IDnsClient
     }
 
     /// <summary>Sets the TTL of every record of a stale answer to at most <paramref name="ttl"/>.</summary>
-    private static void CapTtls(Span<byte> response, uint ttl)
+    internal static void CapTtls(Span<byte> response, uint ttl)
     {
         if (!DnsMessageReader.TryCreate(response, out DnsMessageReader reader)) return;
         while (reader.TryReadRecord(out DnsRecordView record))

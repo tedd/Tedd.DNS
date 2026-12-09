@@ -63,7 +63,7 @@ public sealed record ModularServerStatistics(DateTimeOffset StartedAt, long Requ
 /// The modular DNS server. It needs one storage module; everything else (listen addresses, upstream servers, scripts,
 /// data) comes from that module. C# scripts decide what happens to each request.
 /// </summary>
-public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
+public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
 {
     private sealed class RequestState
     {
@@ -311,6 +311,7 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         bool cacheEnabled = _config.GetBoolean(DnsConfigKeys.CacheEnabled, true);
         // The cache settings change the shared options in place: a change keeps the cached responses.
         ApplyCacheOptions(_cacheOptions);
+        ApplyEmergencyOptions();
         string clientKey = $"{upstreams}|{cacheEnabled}";
         if (clientKey != _clientKey)
         {
@@ -318,7 +319,7 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
             CachingDnsClient? cache = null;
             try
             {
-                replacement = CreateClient(upstreams);
+                replacement = new EmergencyDnsClient(CreateClient(upstreams), _emergency, EmergencyForward, ownsInner: true);
                 if (cacheEnabled) replacement = cache = new CachingDnsClient(replacement, _cacheOptions);
             }
             catch (Exception e) when (e is FormatException or ArgumentException)
@@ -418,13 +419,15 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
                 // Each step has a cache with the settings of the response cache, and the same limit for all steps together.
                 StepCache = cacheEnabled ? _cacheOptions : null,
                 TransportFactory = _options.RecursionTransportFactory,
+                Emergency = _emergency,
             };
             options.RootServers.AddRange(RootServerHints.Parse(roots));
             var resolver = new RecursiveDnsClient(options);
             var validating = new ValidatingDnsClient(resolver, _options.RootTrustAnchors);
+            IDnsClient plain = new EmergencyDnsClient(resolver, _emergency, EmergencyRoot), secure = new EmergencyDnsClient(validating, _emergency, EmergencyRootDnssec);
             replacement = cacheEnabled
-                ? new RootClients(resolver, validating, new CachingDnsClient(resolver, _cacheOptions, ownsInner: false), new CachingDnsClient(validating, _cacheOptions, ownsInner: false))
-                : new RootClients(resolver, validating, resolver, validating);
+                ? new RootClients(resolver, validating, new CachingDnsClient(plain, _cacheOptions, ownsInner: false), new CachingDnsClient(secure, _cacheOptions, ownsInner: false))
+                : new RootClients(resolver, validating, plain, secure);
         }
         catch (Exception e) when (e is FormatException or ArgumentException)
         {
@@ -476,11 +479,11 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(servers);
         if (servers.Trim().Equals("root", StringComparison.OrdinalIgnoreCase)) return GetRootClient();
-        return _clients.GetOrAdd(servers.Trim(), static (text, options) =>
+        return _clients.GetOrAdd(servers.Trim(), static (text, state) =>
         {
-            IDnsClient client = CreateClient(text);
-            return options is not null ? new CachingDnsClient(client, options) : client;
-        }, _forwardCache is not null ? _cacheOptions : null);
+            IDnsClient client = new EmergencyDnsClient(CreateClient(text), state.Emergency, EmergencyForward, ownsInner: true);
+            return state.Options is not null ? new CachingDnsClient(client, state.Options) : client;
+        }, (Options: _forwardCache is not null ? _cacheOptions : null, Emergency: _emergency));
     }
 
     /// <summary>

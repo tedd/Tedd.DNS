@@ -7,9 +7,9 @@ namespace Tedd.DNS.Network.Tests;
 [TestClass]
 public sealed class RecursiveResolverTests
 {
-    private const string Root = "10.0.0.1", Com = "10.0.1.1", Com2 = "10.0.1.2", Net = "10.0.2.1", Example = "10.0.3.1", ExampleNet = "10.0.4.1", Org = "10.0.5.1", ExampleOrg = "10.0.6.1";
+    internal const string Root = "10.0.0.1", Com = "10.0.1.1", Com2 = "10.0.1.2", Net = "10.0.2.1", Example = "10.0.3.1", ExampleNet = "10.0.4.1", Org = "10.0.5.1", ExampleOrg = "10.0.6.1";
 
-    private static FakeAuthorities CreateInternet()
+    internal static FakeAuthorities CreateInternet()
     {
         FakeZone root = new FakeZone(".")
             .Add(". 518400 IN NS a.root.test.")

@@ -68,6 +68,46 @@ public sealed class RecursionTests
     }
 
     [TestMethod]
+    public async Task EmergencyMode_AllLevels_AnswersAfterAFlushWhenTheServersAreDown()
+    {
+        FakeAuthorities internet = CreateInternet();
+        var io = new MemoryIoModule();
+        await using ModularDnsServer server = await StartAsync(internet, io,
+            (DnsConfigKeys.Resolution, "recursive"), (DnsConfigKeys.RootServers, Root),
+            (DnsConfigKeys.EmergencyEnabled, "true"), (DnsConfigKeys.EmergencyLevel, "all"));
+        Assert.AreEqual("192.0.2.77", AddressOf(await AskAsync(server, "www.example.com")));
+        Assert.IsTrue(server.Emergency.TryGetDelegation(DnsName.Parse("example.com"), out _));
+
+        // A flush empties the answer cache and the delegations, but not the emergency cache.
+        server.FlushCache(DnsNamePattern.Parse("*"));
+        internet.Down.Add(IPAddress.Parse(Example));
+        Assert.AreEqual("192.0.2.77", AddressOf(await AskAsync(server, "www.example.com")));
+        Assert.AreEqual(1, server.Emergency.AnswersSent);
+
+        // Off empties the emergency cache.
+        await io.SetConfigAsync(DnsConfigKeys.EmergencyEnabled, "false");
+        await server.PollAsync();
+        Assert.AreEqual(0, server.Emergency.DelegationCount);
+        Assert.AreEqual(0, server.Emergency.AnswerCount);
+    }
+
+    [TestMethod]
+    public async Task EmergencyMode_Level_IsReadFromTheStore()
+    {
+        var io = new MemoryIoModule();
+        await using ModularDnsServer server = await StartAsync(CreateInternet(), io, (DnsConfigKeys.EmergencyEnabled, "true"));
+        Assert.IsTrue(server.Emergency.Options.Enabled);
+        Assert.AreEqual(1, server.Emergency.Options.Level);
+        Assert.IsFalse(server.Emergency.Options.Force);
+
+        await io.SetConfigAsync(DnsConfigKeys.EmergencyLevel, "2");
+        await io.SetConfigAsync(DnsConfigKeys.EmergencyForce, "true");
+        await server.PollAsync();
+        Assert.AreEqual(2, server.Emergency.Options.Level);
+        Assert.IsTrue(server.Emergency.Options.Force);
+    }
+
+    [TestMethod]
     public async Task ModeChange_InTheStore_AppliesAtTheNextPoll()
     {
         FakeAuthorities internet = CreateInternet();
