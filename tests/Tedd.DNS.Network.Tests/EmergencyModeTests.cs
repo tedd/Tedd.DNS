@@ -197,6 +197,39 @@ public sealed class EmergencyModeTests
         Assert.AreEqual(0, setup.Emergency.DelegationCount);
     }
 
+    /// <summary>A top-level domain that delegates the domains below a second label itself, as "uk" delegates "example.co.uk".</summary>
+    [TestMethod]
+    [DataRow(1, false)]
+    [DataRow(2, true)]
+    public async Task Level2_KeepsTheDomainsThatTheTopLevelServersDelegate_BelowASecondLabel(int level, bool answered)
+    {
+        const string RootServer = "10.8.0.1", Uk = "10.8.1.1", ExampleCoUk = "10.8.2.1";
+        FakeAuthorities internet = new FakeAuthorities()
+            .Serve(RootServer, new FakeZone(".")
+                .Add("uk. 172800 IN NS a.nic.uk.")
+                .Add($"a.nic.uk. 172800 IN A {Uk}"))
+            .Serve(Uk, new FakeZone("uk.")
+                .Add("uk. 172800 IN NS a.nic.uk.")
+                .Add("example.co.uk. 172800 IN NS ns.example.co.uk.")
+                .Add($"ns.example.co.uk. 172800 IN A {ExampleCoUk}"))
+            .Serve(ExampleCoUk, new FakeZone("example.co.uk.")
+                .Add("example.co.uk. 3600 IN NS ns.example.co.uk.")
+                .Add("www.example.co.uk. 300 IN A 192.0.2.44"));
+        var time = new ManualTime();
+        var emergency = new DnsEmergencyCache(new DnsEmergencyOptions { Enabled = true, Level = level });
+        var options = new RecursiveDnsClientOptions { TransportFactory = internet.CreateTransport, TimeProvider = time, Emergency = emergency };
+        options.RootServers.Add(new IPEndPoint(IPAddress.Parse(RootServer), 53));
+        await using var resolver = new RecursiveDnsClient(options);
+        DnsMessage query = DnsMessage.CreateQuery(DnsName.Parse("www.example.co.uk"), DnsRecordType.A);
+        CollectionAssert.AreEqual(new[] { IPAddress.Parse("192.0.2.44") }, Addresses(await resolver.QueryAsync(query)));
+        time.Advance(TimeSpan.FromDays(3));
+        internet.Down.Add(IPAddress.Parse(Uk));
+
+        Assert.AreEqual(answered, emergency.TryGetDelegation(DnsName.Parse("example.co.uk"), out _));
+        if (answered) CollectionAssert.AreEqual(new[] { IPAddress.Parse("192.0.2.44") }, Addresses(await resolver.QueryAsync(query)));
+        else await Assert.ThrowsExactlyAsync<DnsTimeoutException>(() => resolver.QueryAsync(query).AsTask());
+    }
+
     /// <summary>The forward mode: an upstream client that fails after one answer.</summary>
     private sealed class FlakyUpstream : IDnsClient
     {

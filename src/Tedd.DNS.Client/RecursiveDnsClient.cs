@@ -498,14 +498,14 @@ public sealed class RecursiveDnsClient : IDnsClient
         bool known = now < Volatile.Read(ref zone.ExpiresAt) && zone.Addresses.Length != 0;
         if (known && addresses.Count == 0)
         {
-            _options.Emergency?.StoreDelegation(child, zone.NameServers, zone.Addresses);
+            _options.Emergency?.StoreDelegation(child, parent.Name, zone.NameServers, zone.Addresses);
             return zone;
         }
         if (addresses.Count == 0) addresses = await ResolveNameServersAsync(child, names, context, cancellationToken).ConfigureAwait(false);
         zone.NameServers = names;
         zone.Addresses = [.. addresses];
         Volatile.Write(ref zone.ExpiresAt, now + ttl * 1000L);
-        _options.Emergency?.StoreDelegation(child, names, zone.Addresses);
+        _options.Emergency?.StoreDelegation(child, parent.Name, names, zone.Addresses);
         TrimZones();
         return zone;
     }

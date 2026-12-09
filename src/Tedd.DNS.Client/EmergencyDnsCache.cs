@@ -19,9 +19,10 @@ public sealed class DnsEmergencyOptions
     public bool Enabled { get; set; }
 
     /// <summary>
-    /// The depth of the kept data, in labels. 1 keeps the name servers of the top-level domains ("com"); 2 also keeps
-    /// those of the domains ("example.com"); <see cref="AllLevels"/> keeps the name servers of every zone and every
-    /// final answer. The default is 1.
+    /// The depth of the kept data. 1 keeps the name servers that the root servers give: those of the top-level domains
+    /// ("com"). 2 also keeps the name servers that the servers of a top-level domain give: those of the domains
+    /// ("example.com", and "example.co.uk" when "uk" delegates it). <see cref="AllLevels"/> keeps the name servers of
+    /// every zone and every final answer. The default is 1.
     /// </summary>
     public int Level { get; set; } = 1;
 
@@ -33,7 +34,8 @@ public sealed class DnsEmergencyOptions
 }
 
 /// <summary>The name servers of a zone and their addresses, as a referral of the parent zone gave them.</summary>
-public sealed record DnsEmergencyDelegation(DnsName[] NameServers, IPEndPoint[] Addresses);
+/// <param name="Depth">The level of the delegation: the label count of the zone that gave the referral, plus one (1 for a delegation of the root).</param>
+public sealed record DnsEmergencyDelegation(DnsName[] NameServers, IPEndPoint[] Addresses, int Depth);
 
 /// <summary>
 /// The emergency cache: the last known name servers of the zones up to a depth (<see cref="DnsEmergencyOptions.Level"/>),
@@ -85,8 +87,11 @@ public sealed class DnsEmergencyCache
     /// <summary>The resolution steps that used kept name servers in place of the servers above them.</summary>
     public long DelegationsUsed => Interlocked.Read(ref _delegationsUsed);
 
-    /// <summary>True if the cache keeps the name servers of the zone: emergency mode is on, and the zone is within the level.</summary>
-    public bool KeepsDelegation(DnsName zone) => Options.Enabled && !zone.IsRoot && zone.LabelCount <= Math.Max(1, Options.Level);
+    /// <summary>
+    /// True if the cache keeps a delegation of this depth: emergency mode is on, and the depth is within the level. The
+    /// depth is the label count of the zone that gave the referral, plus one.
+    /// </summary>
+    public bool KeepsDepth(int depth) => Options.Enabled && depth >= 1 && depth <= Math.Max(1, Options.Level);
 
     /// <summary>True if the cache keeps final answers: emergency mode is on with all levels.</summary>
     public bool KeepsAnswers => Options.Enabled && Options.Level == DnsEmergencyOptions.AllLevels;
@@ -109,23 +114,30 @@ public sealed class DnsEmergencyCache
             Clear();
             return;
         }
-        foreach (DnsName zone in _delegations.Keys)
-            if (!KeepsDelegation(zone)) _delegations.TryRemove(zone, out _);
+        foreach (KeyValuePair<DnsName, DnsEmergencyDelegation> pair in _delegations)
+            if (!KeepsDepth(pair.Value.Depth)) _delegations.TryRemove(pair);
         if (!KeepsAnswers) _answers.Clear();
     }
 
-    /// <summary>Keeps the name servers of a zone, if the zone is within the level. A later call replaces them.</summary>
-    public void StoreDelegation(DnsName zone, DnsName[] nameServers, IPEndPoint[] addresses)
+    /// <summary>
+    /// Keeps the name servers of a zone from a referral of <paramref name="parent"/>, if the delegation is within the
+    /// level. A later call replaces them.
+    /// </summary>
+    public void StoreDelegation(DnsName zone, DnsName parent, DnsName[] nameServers, IPEndPoint[] addresses)
     {
-        if (addresses.Length == 0 || !KeepsDelegation(zone)) return;
-        _delegations[zone.Clone()] = new DnsEmergencyDelegation([.. nameServers.Select(n => n.Clone())], [.. addresses]);
+        int depth = parent.LabelCount + 1;
+        if (addresses.Length == 0 || zone.IsRoot || !KeepsDepth(depth)) return;
+        _delegations[zone.Clone()] = new DnsEmergencyDelegation([.. nameServers.Select(n => n.Clone())], [.. addresses], depth);
     }
 
     /// <summary>The kept name servers of one zone.</summary>
     public bool TryGetDelegation(DnsName zone, [NotNullWhen(true)] out DnsEmergencyDelegation? delegation)
     {
         delegation = null;
-        return Options.Enabled && KeepsDelegation(zone) && _delegations.TryGetValue(zone, out delegation);
+        if (!Options.Enabled || !_delegations.TryGetValue(zone, out delegation)) return false;
+        if (KeepsDepth(delegation.Depth)) return true;
+        delegation = null;
+        return false;
     }
 
     /// <summary>

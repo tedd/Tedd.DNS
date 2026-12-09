@@ -379,6 +379,13 @@
                         </label>
                     }
                 </div>
+                @if (resolution.Stored != DnsConfigKeys.ResolutionRecursive && emergencyLevel.Value != DnsConfigKeys.EmergencyLevelAll)
+                {
+                    <div class="alert alert-warn" style="margin:.5rem 0 0"><Icon Name="alert" /><span>
+                        The resolution mode is &quot;upstream servers&quot;: the upstream resolvers find the name servers, not this server, so the levels 1 and 2 keep nothing and emergency mode has no effect.
+                        Select All to keep the answers of the upstream servers, or use the resolution from the root servers (card Resolution).
+                    </span></div>
+                }
                 @if (emergencyLevel.Value != "1")
                 {
                     <div class="alert alert-warn" style="margin:.5rem 0 0"><Icon Name="alert" /><span>
@@ -400,8 +407,12 @@
             }
             <SettingsAdvanced Title="Limits and state">
                 <p class="muted">
-                    With DNSSEC validation on, the keys of a signed domain come from the servers of the zone above it. If those servers cannot be reached, levels 1 and 2 cannot validate
-                    the domain, and the answer is a server failure; the level All sends the kept answer. A flush of the answer cache does not empty the emergency cache.
+                    With DNSSEC validation on, the keys of a signed domain (DNSKEY and DS records) come from the servers of the domain and of the zone above it. While those servers
+                    cannot be reached and the keys are not in a cache, the answer for a signed domain can be a server failure with levels 1 and 2; the level All sends the kept answer.
+                </p>
+                <p class="muted">
+                    The emergency cache fills only from questions that this DNS server sends to name servers or upstream servers. Answers that come from the answer cache, or that
+                    another server shared through the database, do not enter it. A flush of the answer cache does not empty the emergency cache.
                 </p>
                 <p class="muted">@EmergencyState()</p>
             </SettingsAdvanced>
@@ -575,7 +586,7 @@
     private static readonly (string Value, string Title, string Text)[] EmergencyLevels =
     [
         ("1", "Top-level domains", "Keeps the name servers of each top-level domain (com, org, no, ...): about 1500 entries, little memory. Helps when the root servers cannot be reached."),
-        ("2", "Domains", "Also keeps the name servers of each domain that was resolved (example.com): one entry for each domain. Helps when the servers of a top-level domain cannot be reached."),
+        ("2", "Domains", "Also keeps the name servers that the servers of a top-level domain gave for each domain that was resolved (example.com, example.co.uk): one entry for each domain. Helps when the servers of a top-level domain cannot be reached."),
         (DnsConfigKeys.EmergencyLevelAll, "All", "Also keeps the name servers of every zone and the last answer of every question, for ever. Helps when the servers of a domain itself cannot be reached."),
     ];
     private SettingsField dohEnabled = default!, dohListen = default!, dohProtocols = default!;
