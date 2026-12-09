@@ -108,9 +108,9 @@
                         <span class="sr-only">Script name</span>
                         <input class="input input-sm mono @(nameError is null ? "" : "invalid")" value="@doc.Name" @oninput="OnNameInput" maxlength="128" spellcheck="false" autocomplete="off" placeholder="Script name" aria-label="Script name" aria-invalid="@(nameError is null ? null : "true")" />
                     </label>
-                    <label class="toolbar-field" title="Run order: lower numbers run first. The built-in scripts use 5 to 99.">
+                    <label class="toolbar-field" title="Run order: lower numbers run first. The built-in scripts use 5000 to 99000: a step of 1000 leaves room for scripts between them.">
                         <span>Order</span>
-                        <input class="input input-sm toolbar-order" type="number" min="0" max="100000" step="1" value="@doc.Order" @oninput="OnOrderInput" aria-label="Run order" />
+                        <input class="input input-sm toolbar-order" type="number" min="0" max="100000000" step="1" value="@doc.Order" @oninput="OnOrderInput" aria-label="Run order" />
                     </label>
                 }
                 <span @key="(doc.StoredName, listVersion)">
@@ -662,8 +662,8 @@
     private Document NewDocument() => new()
     {
         Name = FreeName("my-script"),
-        Order = 50,
-        StoredOrder = 50,
+        Order = 50_000,
+        StoredOrder = 50_000,
         Enabled = true,
         Code = ScriptService.Template.ReplaceLineEndings("\n"),
     };
@@ -839,7 +839,7 @@
 
     private void OnOrderInput(ChangeEventArgs e)
     {
-        if (doc is { IsBuiltIn: false } d && int.TryParse(e.Value?.ToString(), out int order)) d.Order = Math.Clamp(order, 0, 100_000);
+        if (doc is { IsBuiltIn: false } d && int.TryParse(e.Value?.ToString(), out int order)) d.Order = Math.Clamp(order, 0, ScriptService.MaxOrder);
     }
 
     /// <summary>The reason why a script can not get the name, or null. <paramref name="own"/> is the stored name of the script itself.</summary>

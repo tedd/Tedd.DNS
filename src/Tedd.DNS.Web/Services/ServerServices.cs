@@ -94,10 +94,80 @@ public static partial class BuiltInScripts
 
     public static bool IsBuiltIn(string name) => name.StartsWith(Prefix, StringComparison.Ordinal);
 
+    /// <summary>
+    /// The factor between the run order of a version before 0.2.1 (built-in scripts 5 to 99) and the current one (5000
+    /// to 99000). The gaps of 1000 leave room for scripts between two built-in scripts.
+    /// </summary>
+    public const int OrderScale = 1000;
+
+    /// <summary>The key-value store and the key of the mark that the run order of the stored scripts is scaled.</summary>
+    public const string MetaStore = "ui.meta", OrderScaleKey = "scriptOrderScale";
+
+    /// <summary>
+    /// Multiplies the run order of each user script by <see cref="OrderScale"/> one time, when the store has built-in
+    /// scripts with the run order of an older version, so that each user script keeps its place between them.
+    /// </summary>
+    /// <remarks>
+    /// The original orders go into the mark before the first change ("pending:name=order;..."), and each order is set
+    /// from that mark, not multiplied again. A second server of a cluster, or a start after a crash in the middle,
+    /// therefore gives the same result. The mark is "1000" at the end.
+    /// </remarks>
+    /// <returns>The number of user scripts that got a new order.</returns>
+    public static async Task<int> ScaleUserScriptOrderAsync(IDnsIoModule io, CancellationToken cancellationToken = default)
+    {
+        string done = OrderScale.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string? mark = await io.GetValueAsync(MetaStore, OrderScaleKey, cancellationToken);
+        if (mark == done) return 0;
+        IReadOnlyList<DnsScriptSource> stored = await io.GetScriptsAsync(cancellationToken);
+        Dictionary<string, int> original;
+        if (mark?.StartsWith("pending:", StringComparison.Ordinal) == true) original = ParseOrders(mark["pending:".Length..]);
+        else
+        {
+            // An older version stored the built-in scripts with the orders 5 to 99. A new store, or a store of this
+            // version, has no such script: nothing to scale.
+            bool old = stored.Any(s => IsBuiltIn(s.Name) && All.FirstOrDefault(b => b.Name == s.Name) is { } b && s.Order != b.Order && (long)s.Order * OrderScale == b.Order);
+            if (!old)
+            {
+                await io.SetValueAsync(MetaStore, OrderScaleKey, done, cancellationToken);
+                return 0;
+            }
+            original = stored.Where(s => !IsBuiltIn(s.Name)).ToDictionary(s => s.Name, s => s.Order, StringComparer.Ordinal);
+            await io.SetValueAsync(MetaStore, OrderScaleKey, "pending:" + string.Join(';', original.Select(p => $"{p.Key}={p.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)}")), cancellationToken);
+        }
+        int changed = 0;
+        foreach (DnsScriptSource script in stored)
+        {
+            if (!original.TryGetValue(script.Name, out int order)) continue;
+            int scaled = ScaleOrder(order);
+            if (script.Order == scaled) continue;
+            await io.SaveScriptAsync(script with { Order = scaled }, cancellationToken);
+            changed++;
+        }
+        await io.SetValueAsync(MetaStore, OrderScaleKey, done, cancellationToken);
+        return changed;
+    }
+
+    /// <summary>The run order of a version before 0.2.1 in the current scale.</summary>
+    public static int ScaleOrder(int order) => (int)Math.Clamp((long)order * OrderScale, int.MinValue, int.MaxValue);
+
+    private static Dictionary<string, int> ParseOrders(string text)
+    {
+        var result = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (string part in text.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int equals = part.LastIndexOf('=');
+            if (equals > 0 && int.TryParse(part.AsSpan(equals + 1), System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out int order))
+                result[part[..equals]] = order;
+        }
+        return result;
+    }
+
     /// <summary>Stores each built-in script that is absent or differs from the embedded version. The on/off state of a stored script is kept.</summary>
     /// <returns>The number of scripts written.</returns>
     public static async Task<int> InstallAsync(IDnsIoModule io, CancellationToken cancellationToken = default)
     {
+        // Before the built-in scripts get their new orders: the scale step recognizes an old store by their old orders.
+        await ScaleUserScriptOrderAsync(io, cancellationToken);
         IReadOnlyList<DnsScriptSource> stored = await io.GetScriptsAsync(cancellationToken);
         int written = 0;
         foreach (DnsScriptSource script in All)
@@ -127,10 +197,13 @@ public sealed record ScriptInfo(DnsScriptSource Source, ScriptStatus? Status)
 /// <summary>The script operations of the web interface, with the rules for built-in scripts.</summary>
 public sealed class ScriptService(IDnsIoModule io, DnsServerHost host)
 {
+    /// <summary>The highest run order that the web interface accepts.</summary>
+    public const int MaxOrder = 100_000_000;
+
     /// <summary>A starting point for a new script.</summary>
     public const string Template = """
         // A script is a C# class that derives from DnsScript. The server creates one object of it; fields are
-        // shared by all requests. Lower "Order" numbers run first; the built-in scripts use 5 to 99.
+        // shared by all requests. Lower "Order" numbers run first; the built-in scripts use 5000 to 99000.
         public sealed class MyScript : DnsScript
         {
             public override ValueTask StartupAsync(CancellationToken cancellationToken)

@@ -397,6 +397,14 @@ reaches the other nodes at their next synchronization poll (60 seconds by defaul
 3. Add DNS nodes with the `server` image and the same two storage values, as a second Deployment with as many replicas
    as you need. Give each node its own name: `TEDD_DNS_NODE` from the pod name. Use `--listen "*:1053"` as argument.
 
+## AI assistants (MCP)
+
+The MCP endpoint is `/mcp` on the ports of the web interface; it needs no other port or configuration. Create a token
+on **Account > AI access (MCP)**; the page shows the address and the client configuration. An administrator can turn
+MCP off on the same page, or with the setting `mcp.enabled`. Behind a reverse proxy, send `/mcp` to the program like
+the other paths, and do not buffer the responses (they can be server-sent events). See
+[README.md](README.md#connect-an-ai-assistant-mcp) for the rights of the tokens and the security note.
+
 ## Configuration reference
 
 The program reads only the values of this section. All other settings (upstream resolvers, lists, records, scripts,

@@ -1,4 +1,4 @@
-// @order 12
+// @order 12000
 // Built-in: answers from zone files in the format of BIND. The zones come from two places:
 //   - the page Zones of the web interface (key-value store "rt.zones": zone name -> zone file);
 //   - files on the disk of this server (setting "zones.paths": one full path of a file or of a directory for each line,

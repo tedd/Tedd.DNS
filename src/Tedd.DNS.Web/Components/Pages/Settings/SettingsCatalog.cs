@@ -12,7 +12,7 @@ public sealed record SettingsKeyInfo(string Key, string Description, string Defa
 /// <summary>The known configuration keys, for the page that shows all settings.</summary>
 public static class SettingsCatalog
 {
-    private const string SystemPage = "settings", DnsPage = "settings/dns", BlockingPage = "settings/blocking", PrivacyPage = "settings/privacy", SignInPage = "settings/signin", CertificatePage = "settings/certificate", ZonesPage = "zones";
+    private const string SystemPage = "settings", DnsPage = "settings/dns", BlockingPage = "settings/blocking", PrivacyPage = "settings/privacy", SignInPage = "settings/signin", CertificatePage = "settings/certificate", ZonesPage = "zones", McpPage = "Account/Manage/Mcp";
 
     public static IReadOnlyList<SettingsKeyInfo> All { get; } =
     [
@@ -56,6 +56,7 @@ public static class SettingsCatalog
         new(UiConfigKeys.SsoAllowedDomains, "The e-mail domains for which a first sign-in can create a user, separated by commas.", "(none)", SignInPage, "Sign-in"),
         new(UiConfigKeys.PasswordSignIn, "\"true\" or \"false\": the sign-in page shows the password form.", "true", SignInPage, "Sign-in"),
         new(UiConfigKeys.PasskeySignIn, "\"true\" or \"false\": the sign-in page offers passkeys.", "true", SignInPage, "Sign-in"),
+        new(UiConfigKeys.McpEnabled, "\"true\" or \"false\": the MCP server at /mcp accepts the access tokens that users make on the page Your account → AI access (MCP).", "true", McpPage, "AI access (MCP)"),
     ];
 
     private static readonly Dictionary<string, SettingsKeyInfo> ByKey = All.ToDictionary(info => info.Key, StringComparer.Ordinal);

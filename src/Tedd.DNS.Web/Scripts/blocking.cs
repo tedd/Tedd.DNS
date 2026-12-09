@@ -1,4 +1,4 @@
-// @order 20
+// @order 20000
 // Built-in: the blocking of the web interface. Each client belongs to groups; each group has allow rules, deny rules,
 // and subscribed lists. For a request the script finds the groups of the client, then:
 //   1. an allow rule (exact or regular expression) or an allow list permits the name: the next script answers;

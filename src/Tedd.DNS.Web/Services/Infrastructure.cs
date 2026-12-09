@@ -130,6 +130,8 @@ public static class UiConfigKeys
     public const string PasswordSignIn = "ui.passwordSignIn";
     /// <summary>"true" (default): the sign-in page offers passkeys.</summary>
     public const string PasskeySignIn = "ui.passkeySignIn";
+    /// <summary>"true" (default) or "false": the MCP server at /mcp accepts the access tokens of the users. "false" refuses all tokens.</summary>
+    public const string McpEnabled = "mcp.enabled";
 }
 
 /// <summary>Read and write access to the configuration values of the store, with a copy in memory.</summary>

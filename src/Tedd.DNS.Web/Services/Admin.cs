@@ -260,7 +260,8 @@ public sealed class CertificateService(IDnsIoModule io, DnsServerHost host)
 /// </summary>
 public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost host)
 {
-    public const int FormatVersion = 1;
+    /// <summary>2: the run order of the scripts in the scale of version 0.2.1 (built-in scripts 5000 to 99000). A file of version 1 gets its orders multiplied by <see cref="BuiltInScripts.OrderScale"/> at the import.</summary>
+    public const int FormatVersion = 2;
     private const string ProductName = "Tedd.DNS";
 
     // The settings that the file can carry. Secrets and the certificate are not in this list.
@@ -337,6 +338,7 @@ public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost h
         file.Zones ??= [];
         file.Scripts ??= [];
         file.DisabledBuiltIns ??= [];
+        if (file.Version < 2) file.Scripts = [.. file.Scripts.Select(script => script is null ? script! : script with { Order = BuiltInScripts.ScaleOrder(script.Order) })];
         bool hasEmptyEntry = file.Groups.Contains(null!) || file.Clients.Contains(null!) || file.Domains.Contains(null!) || file.Lists.Contains(null!) || file.Records.Contains(null!)
             || file.Zones.Any(z => z?.Name is null || z.Text is null) || file.Scripts.Any(s => s?.Name is null || s.Code is null) || file.DisabledBuiltIns.Contains(null!) || file.Settings.Values.Contains(null!);
         if (hasEmptyEntry) throw new InvalidOperationException("The file has an entry without content.");

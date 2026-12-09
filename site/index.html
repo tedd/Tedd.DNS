@@ -133,7 +133,7 @@
           <p class="example-description">Custom script example: paste into <strong>Scripts &gt; New script</strong> to resolve all <code>*.dev.test</code> names to loopback. It compiles and activates immediately.</p>
           <div class="code-window">
             <div class="window-bar"><span></span><span></span><span></span><b>Answer *.dev.test with loopback</b><button type="button" data-copy-target="ex-script">Copy</button></div>
-            <pre><code id="ex-script">// @order 15
+            <pre><code id="ex-script">// @order 15000
 // Runs before the forwarder and resolves *.dev.test locally.
 public sealed class DevNames : DnsScript
 {
@@ -191,6 +191,7 @@ public sealed class DevNames : DnsScript
         </div>
       </div>
       <p class="model-note"><strong>Security note:</strong> Built-in scripts are read-only (you can disable or clone them). Custom scripts run in-process with full server permissions and are restricted to administrators.</p>
+      <p class="model-note"><strong>AI assistants (MCP):</strong> The server is also an MCP server at <code>/mcp</code>. With a token from <strong>Account &gt; AI access</strong>, an assistant such as Claude can read statistics and the query log, check why a name is blocked, and, with an administrator's read-write token, change settings and write, test in a sandbox, and install scripts. Built-in scripts use orders 5000 to 99000, so custom scripts fit in front of or between them.</p>
     </section>
 
     <section class="section-shell gallery-section" id="screenshots">

@@ -1,4 +1,4 @@
-// @order 90
+// @order 90000
 // Built-in: sends each request that no earlier script answered to the upstream servers ("server.upstreams").
 // Conditional forwarding ("forward.conditional", one rule for each line: domain=server[,server]) sends the
 // requests for a domain and its subdomains to other servers, for example a home router for "home.lan".

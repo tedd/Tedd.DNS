@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <PackageReference Include="BlazorMonaco" Version="3.5.0" />
+    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.1" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.Google" Version="10.0.15" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="10.0.15" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.15" />
@@ -28,6 +29,12 @@
     <Compile Remove="Scripts\*.cs" />
     <EmbeddedResource Include="Scripts\*.cs" />
     <None Include="Scripts\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The script API, as the MCP server gives it to AI clients: the source with its documentation comments. -->
+    <EmbeddedResource Include="..\Tedd.DNS.ModularServer.Abstractions\Scripting.cs" LogicalName="Tedd.DNS.Web.Mcp.Api.Scripting.cs" />
+    <EmbeddedResource Include="..\Tedd.DNS.ModularServer.Abstractions\QueryLogFormat.cs" LogicalName="Tedd.DNS.Web.Mcp.Api.QueryLogFormat.cs" />
   </ItemGroup>
 
 </Project>

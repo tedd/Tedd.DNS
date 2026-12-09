@@ -1,4 +1,4 @@
-// @order 5
+// @order 5000
 // Built-in: refuses the requests of a client that sends more than "ratelimit.count" requests in
 // "ratelimit.seconds" seconds. A count of 0 (the default) turns the limit off.
 public sealed class RateLimit : DnsScript

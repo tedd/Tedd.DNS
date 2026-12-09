@@ -1,0 +1,286 @@
+@page "/Account/Manage/Mcp"
+
+@using Microsoft.AspNetCore.Identity
+@using Tedd.DNS.Web.Data
+@using Tedd.DNS.Web.Mcp
+@using Tedd.DNS.Web.Services
+
+@inject UserManager<ApplicationUser> UserManager
+@inject IdentityRedirectManager RedirectManager
+@inject McpTokenService Tokens
+@inject UserDirectory Users
+@inject SettingsService Settings
+
+<PageTitle>AI access (MCP) · Tedd.DNS</PageTitle>
+
+<h2>AI access (MCP)</h2>
+<StatusMessage Message="@message" />
+<p>
+    An AI assistant that supports the Model Context Protocol (for example Claude Code, Claude Desktop, VS Code, or Cursor) can connect to this server
+    with an access token. The assistant then sees what you see:
+    @if (isAdmin)
+    {
+        <span>as an administrator, all data, settings and scripts. With a <strong>read-only</strong> token it can read, compile and test scripts, and test queries; with a <strong>read-write</strong> token it can also change all of it.</span>
+    }
+    else
+    {
+        <span>the dashboard and the query log@(restricted ? ", limited to your own client addresses" : "").</span>
+    }
+</p>
+
+@if (!Tokens.IsEnabled)
+{
+    <div class="alert alert-warn" role="status">
+        <Icon Name="alert" />
+        <span>An administrator turned the MCP server off. The tokens do not work until it is on again.</span>
+    </div>
+}
+
+@if (created is not null)
+{
+    <div class="alert alert-success" role="status">
+        <Icon Name="check" />
+        <span><strong>Copy the token now.</strong> It shows only this one time; the server keeps only a hash of it.</span>
+    </div>
+    <div class="field">
+        <label for="new-token">Token "@created.Token.Name"</label>
+        <input id="new-token" class="input mono" readonly value="@created.Text" />
+    </div>
+}
+
+<h3>Connect a client</h3>
+<dl class="facts">
+    <dt>Address</dt>
+    <dd class="mono">@endpoint</dd>
+    <dt>Transport</dt>
+    <dd>Streamable HTTP</dd>
+    <dt>Authentication</dt>
+    <dd>The HTTP header <span class="mono">Authorization: Bearer &lt;token&gt;</span></dd>
+</dl>
+<p class="field-hint">Claude Code:</p>
+<pre class="code-block">claude mcp add --transport http tedd-dns @endpoint --header "Authorization: Bearer @TokenText"</pre>
+<p class="field-hint">A client with a JSON configuration (for example <span class="mono">.mcp.json</span>, or <span class="mono">mcp.json</span> of VS Code with "servers" in place of "mcpServers"):</p>
+<pre class="code-block">{
+  "mcpServers": {
+    "tedd-dns": {
+      "type": "http",
+      "url": "@endpoint",
+      "headers": { "Authorization": "Bearer @TokenText" }
+    }
+  }
+}</pre>
+@if (endpoint.StartsWith("https:", StringComparison.Ordinal))
+{
+    <p class="field-hint">Most clients refuse a self-signed certificate. Give the server a certificate that your computer trusts (Settings → Certificate), or use the HTTP address on a trusted network.</p>
+}
+else
+{
+    <p class="field-hint">Over plain HTTP, the token goes through the network as clear text. Use HTTPS outside a trusted network.</p>
+}
+
+<h3>Your tokens</h3>
+@if (own.Count == 0)
+{
+    <p class="muted">You have no token yet.</p>
+}
+else
+{
+    <div class="table-wrap">
+        <table class="table">
+            <thead>
+                <tr><th>Name</th><th>Access</th><th>Starts with</th><th>Made</th><th>Expires</th><th>Last use</th><th><span class="sr-only">Actions</span></th></tr>
+            </thead>
+            <tbody>
+                @foreach (McpToken token in own)
+                {
+                    <tr>
+                        <td>@token.Name</td>
+                        <td>@AccessText(token)</td>
+                        <td class="mono">@token.Prefix…</td>
+                        <td class="nowrap">@token.CreatedAt.ToLocalTime().ToString("yyyy-MM-dd")</td>
+                        <td class="nowrap">@(token.ExpiresAt is { } e ? (token.IsExpired ? "expired " : "") + e.ToLocalTime().ToString("yyyy-MM-dd") : "never")</td>
+                        <td class="nowrap">@(token.LastUsedAt?.ToLocalTime().ToString("yyyy-MM-dd HH:mm") ?? "never")</td>
+                        <td class="actions">
+                            <form @formname="@($"delete-token-{token.Id}")" @onsubmit="DeleteOwnAsync" method="post">
+                                <AntiforgeryToken />
+                                <input type="hidden" name="TokenId" value="@token.Id" />
+                                <button type="submit" class="btn btn-sm btn-danger" title="The token stops working at once">Delete</button>
+                            </form>
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}
+
+<h3>Make a token</h3>
+<form @formname="create-token" @onsubmit="CreateAsync" method="post" class="manage-form">
+    <AntiforgeryToken />
+    <div class="field">
+        <label for="TokenName">Name</label>
+        <input id="TokenName" name="TokenName" class="input" maxlength="100" required placeholder="Claude Code on my laptop" />
+        <p class="field-hint">The name helps you to find the token later.</p>
+    </div>
+    <div class="field">
+        <label for="TokenAccess">Access</label>
+        <select id="TokenAccess" name="TokenAccess" class="input">
+            <option value="Read" selected>Read only</option>
+            @if (isAdmin)
+            {
+                <option value="ReadWrite">Read and write: change data, settings and scripts</option>
+            }
+        </select>
+        @if (isAdmin)
+        {
+            <p class="field-hint">A read-write token can store C# scripts, and a script runs with all rights of the server process. Give it only to an assistant that you trust, and keep it as secret as your password.</p>
+        }
+    </div>
+    <div class="field">
+        <label for="TokenExpiry">Expires</label>
+        <select id="TokenExpiry" name="TokenExpiry" class="input">
+            <option value="30">after 30 days</option>
+            <option value="90" selected>after 90 days</option>
+            <option value="365">after one year</option>
+            <option value="0">never</option>
+        </select>
+    </div>
+    <button type="submit" class="btn btn-primary"><Icon Name="key" /> Make the token</button>
+</form>
+
+@if (isAdmin)
+{
+    <h3>All tokens</h3>
+    <p class="field-hint">The tokens of all users. A token gets the current rights of its user at each request: a user who is not an administrator any more has only read access to the query log.</p>
+    <form @formname="toggle-mcp" @onsubmit="ToggleAsync" method="post" class="manage-actions">
+        <AntiforgeryToken />
+        <button type="submit" class="btn @(Tokens.IsEnabled ? "btn-danger" : "btn-primary")">@(Tokens.IsEnabled ? "Turn the MCP server off for all tokens" : "Turn the MCP server on")</button>
+    </form>
+    @if (all.Count == 0)
+    {
+        <p class="muted">No user has a token.</p>
+    }
+    else
+    {
+        <div class="table-wrap">
+            <table class="table">
+                <thead>
+                    <tr><th>User</th><th>Name</th><th>Access</th><th>Expires</th><th>Last use</th><th><span class="sr-only">Actions</span></th></tr>
+                </thead>
+                <tbody>
+                    @foreach (McpToken token in all)
+                    {
+                        <tr>
+                            <td>@(userNames.GetValueOrDefault(token.UserId) ?? "(deleted user)")</td>
+                            <td>@token.Name</td>
+                            <td>@AccessText(token)</td>
+                            <td class="nowrap">@(token.ExpiresAt is { } e ? (token.IsExpired ? "expired " : "") + e.ToLocalTime().ToString("yyyy-MM-dd") : "never")</td>
+                            <td class="nowrap">@(token.LastUsedAt?.ToLocalTime().ToString("yyyy-MM-dd HH:mm") ?? "never")</td>
+                            <td class="actions">
+                                <form @formname="@($"revoke-token-{token.Id}")" @onsubmit="RevokeAsync" method="post">
+                                    <AntiforgeryToken />
+                                    <input type="hidden" name="TokenId" value="@token.Id" />
+                                    <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+                                </form>
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+}
+
+@code {
+    private ApplicationUser? user;
+    private bool isAdmin;
+    private bool restricted;
+    private string endpoint = "";
+    private string? message;
+    private McpNewToken? created;
+    private List<McpToken> own = [];
+    private List<McpToken> all = [];
+    private Dictionary<string, string> userNames = [];
+
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    [SupplyParameterFromForm]
+    private string? TokenName { get; set; }
+
+    [SupplyParameterFromForm]
+    private string? TokenAccess { get; set; }
+
+    [SupplyParameterFromForm]
+    private int? TokenExpiry { get; set; }
+
+    [SupplyParameterFromForm]
+    private string? TokenId { get; set; }
+
+    private string TokenText => created?.Text ?? "<token>";
+
+    private static string AccessText(McpToken token) => token.Access == McpAccess.ReadWrite ? "read and write" : "read only";
+
+    protected override async Task OnInitializedAsync()
+    {
+        user = await UserManager.GetUserAsync(HttpContext.User);
+        if (user is null)
+        {
+            RedirectManager.RedirectToInvalidUser(UserManager, HttpContext);
+            return;
+        }
+        isAdmin = user.Role == AppRoles.Admin;
+        restricted = UserScope.For(user, ClientAddress.Of(HttpContext)).IsRestricted;
+        HttpRequest request = HttpContext.Request;
+        endpoint = $"{request.Scheme}://{request.Host}{request.PathBase}{McpSetup.Path}";
+        await LoadAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        own = await Tokens.GetForUserAsync(user!.Id);
+        if (isAdmin)
+        {
+            all = await Tokens.GetAllAsync();
+            userNames = (await Users.GetAllAsync()).ToDictionary(u => u.Id, u => u.UserName ?? u.Id);
+        }
+    }
+
+    private async Task CreateAsync()
+    {
+        if (user is null) return;
+        McpAccess access = Enum.TryParse(TokenAccess, out McpAccess parsed) ? parsed : McpAccess.Read;
+        DateTimeOffset? expires = TokenExpiry is > 0 and <= 3650 ? DateTimeOffset.UtcNow.AddDays(TokenExpiry.Value) : null;
+        try
+        {
+            created = await Tokens.CreateAsync(user, TokenName ?? "", access, expires);
+        }
+        catch (InvalidOperationException e)
+        {
+            message = "Error: " + e.Message;
+        }
+        await LoadAsync();
+    }
+
+    private async Task DeleteOwnAsync()
+    {
+        if (user is null || string.IsNullOrEmpty(TokenId)) return;
+        message = await Tokens.DeleteAsync(TokenId, user.Id) ? "The token is deleted." : "Error: The token does not exist.";
+        await LoadAsync();
+    }
+
+    private async Task RevokeAsync()
+    {
+        if (!isAdmin || string.IsNullOrEmpty(TokenId)) return;
+        message = await Tokens.DeleteAsync(TokenId, null) ? "The token is deleted." : "Error: The token does not exist.";
+        await LoadAsync();
+    }
+
+    private async Task ToggleAsync()
+    {
+        if (!isAdmin) return;
+        bool enable = !Tokens.IsEnabled;
+        await Settings.SetAsync(UiConfigKeys.McpEnabled, enable);
+        message = enable ? "The MCP server is on." : "The MCP server is off: no token works.";
+    }
+}

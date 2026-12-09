@@ -1,4 +1,4 @@
-// @order 10
+// @order 10000
 // Built-in: answers from the local DNS records of the web interface (list "rt.records", one zone file line each).
 // A CNAME record is followed inside the local records, and upstream if its target is not local.
 public sealed class LocalRecords : DnsScript

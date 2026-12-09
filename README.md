@@ -170,7 +170,11 @@ your lists, and shows what happens. Its logic is a set of C# scripts that you ca
 - **C# scripts.** Each request runs through scripts with a request object and a response object, in the manner of
   Varnish VCL. The built-in scripts are visible but not editable; you can clone them or turn them off. The editor is
   Monaco. Scripts get a DNS client for forwarding, cached key-value tables and lists, timers, and start-up and
-  synchronization events.
+  synchronization events. The built-in scripts have the orders 5000 to 99000, in steps of 1000 or more, so that you
+  can put your own scripts between them.
+- **AI assistants (MCP).** An MCP server at `/mcp` lets an AI assistant such as Claude read the statistics and the
+  query log, and an administrator's assistant can also change the configuration and write, test, and install scripts.
+  See [Connect an AI assistant](#connect-an-ai-assistant-mcp).
 - **Protocols.** UDP, TCP, DNS over TLS, and DNS over HTTPS, with a certificate that the server creates or that you import.
 - **Users.** Administrators and users, sign-in with password, authenticator app, passkey, Google, or Microsoft Entra ID.
   A user can be restricted to the data of given client addresses.
@@ -216,6 +220,50 @@ cd C:\Tedd.DNS
 
 Then open `http://<server>:5380`, enter the setup key, and create the first administrator. Point the DNS setting of
 your router or of your devices to the address of the server.
+
+### Connect an AI assistant (MCP)
+
+The web interface is also a [Model Context Protocol](https://modelcontextprotocol.io) server, at
+`http://<server>:5380/mcp` (or the HTTPS port). An assistant connects with an access token:
+
+1. Sign in, open **Account > AI access (MCP)**, and create a token. The token shows one time; copy it.
+2. Give the assistant the address and the token. For Claude Code:
+
+   ```bash
+   claude mcp add --transport http tedd-dns http://<server>:5380/mcp --header "Authorization: Bearer tdns_..."
+   ```
+
+   The page shows this command and a JSON configuration for other clients, with your address in it.
+
+What the assistant can do depends on the user and on the token:
+
+| Token | Tools |
+|---|---|
+| A user (not administrator) | Server information, dashboard statistics, the query log and the client activity, only for the client addresses that the user may see. |
+| Administrator, read-only | All of the above for all clients, plus: the configuration data (groups, clients, domain rules, lists, records, zones), the settings, the scripts and their state, a domain check that tells which rule or list blocks a name, DNS test queries, and script compilation and tests in a sandbox. |
+| Administrator, read-write | All of the above, plus: change the data and the settings, update the lists, pause blocking, and save, turn on or off, and delete scripts. |
+
+The server tells the assistant what it can do. The tool `get_guide` gives the data model, the script API (the source
+of the script classes), the settings, and the order of the scripts. For scripts, the assistant uses this workflow:
+
+- `check_script` compiles a script. `test_script` runs a draft in a sandbox: a separate DNS server with a copy of the
+  configuration and the scripts, so the live server does not change. It shows the answers, the order of the scripts,
+  and the trace lines.
+- A built-in script (`builtin.*`) is read-only. To change one, `take_over_builtin` copies it to a user script at the
+  same order and turns the built-in script off; `release_builtin` goes back. To add behavior, the assistant saves a
+  new script at an order in front of or after a built-in script (for example 15000, between `builtin.zones` at 12000
+  and `builtin.blocking` at 20000).
+
+Important:
+
+- **A read-write token can run code.** Scripts run in the server process with all of its rights. Give read-write
+  tokens only to assistants that you trust as you trust an administrator, and give each token an expiry date.
+- Some things are not available through MCP: users and roles, tokens, passwords and other secrets, single sign-on,
+  the certificate, and backup import.
+- The rights come from the user at each request: if an administrator becomes a user, or is locked out, the token
+  loses its rights at once. An administrator sees all tokens on the page and can revoke them, or turn MCP off.
+- With the self-signed certificate of the server, use the HTTP address in a trusted network, or import a
+  certificate; many clients do not accept a self-signed certificate.
 
 ### Server components
 

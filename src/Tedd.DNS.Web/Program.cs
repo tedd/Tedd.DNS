@@ -15,6 +15,7 @@ using Tedd.DNS.Server;
 using Tedd.DNS.Web.Components;
 using Tedd.DNS.Web.Components.Account;
 using Tedd.DNS.Web.Data;
+using Tedd.DNS.Web.Mcp;
 using Tedd.DNS.Web.Services;
 
 // As a Windows service, the working directory is the system folder. The content root is then the program folder, so
@@ -95,6 +96,8 @@ builder.Services.AddScoped<UserAdminService>();
 builder.Services.AddScoped<BrowserClock>();
 builder.Services.AddScoped<ToastService>();
 builder.Services.AddDataPageServices().AddAdminPageServices();
+// The MCP server at /mcp, for AI clients with an access token of a user.
+builder.Services.AddTeddMcp();
 // The order is the start order: the caches first, the DNS server before the services that use it.
 builder.Services.AddHostedService(services => services.GetRequiredService<StoreWatcher>());
 builder.Services.AddHostedService(services => services.GetRequiredService<SetupService>());
@@ -298,6 +301,7 @@ app.MapGet("/upgrade/later", (HttpContext context, string? returnUrl) =>
     context.Response.Cookies.Append(UpgradeLater.Cookie, "1", new CookieOptions { HttpOnly = true, SameSite = SameSiteMode.Lax, Secure = context.Request.IsHttps, Path = "/" });
     return Results.LocalRedirect(UpgradeLater.SafeReturnUrl(returnUrl), permanent: false);
 }).RequireAuthorization(AppRoles.Admin);
+app.MapTeddMcp();
 
 await app.StartAsync();
 try
