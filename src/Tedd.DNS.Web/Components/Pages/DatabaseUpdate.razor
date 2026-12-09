@@ -1,0 +1,156 @@
+@page "/upgrade"
+@attribute [Authorize(Policy = AppRoles.Admin)]
+@implements IDisposable
+
+@inject DataUpgradeService Upgrade
+@inject NavigationManager Navigation
+
+<PageTitle>Database update · Tedd.DNS</PageTitle>
+
+<header class="page-header">
+    <div>
+        <h1>Database update</h1>
+        <p class="page-lead">A new version of the program stores some data in a new form. The update changes the data of the store to that form. The DNS server continues to answer during the update.</p>
+    </div>
+</header>
+
+<div class="stack">
+    @if (Upgrade.IsNewer)
+    {
+        <div class="alert alert-warn" role="alert">
+            <Icon Name="alert" />
+            <span>The store has data version @Upgrade.StoredVersion, and this program uses version @DataUpgradeService.CurrentVersion. Another server of the cluster runs a newer program. Update this server to that version.</span>
+        </div>
+    }
+    else if (!Upgrade.IsPending && !running)
+    {
+        <section class="card">
+            <div class="card-body">
+                <p><Icon Name="check" /> The database is up to date: data version @Upgrade.StoredVersion.</p>
+                @if (log.Count > 0)
+                {
+                    <ul class="upgrade-log">
+                        @foreach (string line in log)
+                        {
+                            <li>@line</li>
+                        }
+                    </ul>
+                }
+            </div>
+            <div class="card-foot">
+                <span class="grow"></span>
+                <a class="btn btn-primary" href="@ContinueHref">Continue</a>
+            </div>
+        </section>
+    }
+    else
+    {
+        <section class="card">
+            <div class="card-body">
+                <p>The store has data version <strong>@Upgrade.StoredVersion</strong>. This program uses version <strong>@DataUpgradeService.CurrentVersion</strong>. The update runs these steps:</p>
+                <ol class="upgrade-steps">
+                    @foreach (DataUpgradeStep step in steps)
+                    {
+                        <li>
+                            <strong>@step.Title</strong>
+                            <p class="muted">@step.Description</p>
+                        </li>
+                    }
+                </ol>
+                <ul class="upgrade-notes muted">
+                    <li>Make a backup first: <a href="settings/backup">Settings › Backup</a>. For a full copy, copy the store while the program is stopped.</li>
+                    <li>In a cluster, start the update on one server. The other servers see the new version at once and do not ask again.</li>
+                    <li>The steps can run again without harm. If the update stops, start it again; it continues at the step that did not end.</li>
+                    <li>Until the update, the program works with the data in its old form.</li>
+                </ul>
+                @if (log.Count > 0)
+                {
+                    <ul class="upgrade-log" aria-live="polite">
+                        @foreach (string line in log)
+                        {
+                            <li>@line</li>
+                        }
+                    </ul>
+                }
+                @if (error is not null)
+                {
+                    <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>The update stopped: @error</span></div>
+                }
+            </div>
+            <div class="card-foot">
+                <a class="btn btn-ghost" href="@LaterHref">Later</a>
+                <span class="grow"></span>
+                <button type="button" class="btn btn-primary" disabled="@running" @onclick="RunAsync">
+                    @if (running)
+                    {
+                        <span class="spinner" aria-hidden="true"></span>
+                        <span>The update runs…</span>
+                    }
+                    else
+                    {
+                        <Icon Name="refresh" />
+                        <span>Update the database</span>
+                    }
+                </button>
+            </div>
+        </section>
+    }
+</div>
+
+@code {
+    [SupplyParameterFromQuery(Name = "returnUrl")]
+    private string? ReturnUrl { get; set; }
+
+    private IReadOnlyList<DataUpgradeStep> steps = [];
+    private readonly List<string> log = [];
+    private bool running;
+    private string? error;
+
+    /// <summary>The page that the administrator wanted before the redirect: a path of this site only.</summary>
+    private string ContinueHref => UpgradeLater.SafeReturnUrl(ReturnUrl)[2..];
+
+    private string LaterHref => "upgrade/later?returnUrl=" + Uri.EscapeDataString(ReturnUrl ?? "/");
+
+    protected override async Task OnInitializedAsync()
+    {
+        Upgrade.Changed += OnChanged;
+        await Upgrade.RefreshAsync();
+        steps = Upgrade.PendingSteps;
+        running = Upgrade.IsRunning;
+    }
+
+    private void OnChanged() => _ = InvokeAsync(() =>
+    {
+        if (!running) steps = Upgrade.PendingSteps;
+        StateHasChanged();
+    });
+
+    private async Task RunAsync()
+    {
+        if (running) return;
+        running = true;
+        error = null;
+        log.Clear();
+        var progress = new Progress<string>(text => _ = InvokeAsync(() =>
+        {
+            log.Add(text);
+            StateHasChanged();
+        }));
+        try
+        {
+            // The update must end even if the browser closes the page, so it does not use the circuit's cancellation.
+            if (!await Task.Run(() => Upgrade.RunAsync(progress))) error = "The update runs on this server already. Open this page again in a moment.";
+        }
+        catch (Exception e)
+        {
+            error = e.Message;
+        }
+        finally
+        {
+            running = false;
+            steps = Upgrade.PendingSteps;
+        }
+    }
+
+    public void Dispose() => Upgrade.Changed -= OnChanged;
+}

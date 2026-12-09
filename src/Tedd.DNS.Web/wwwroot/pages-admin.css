@@ -114,3 +114,9 @@
     .settings-resolvers { grid-template-columns: minmax(0, 1fr); padding: .8rem; }
     .settings-card > .card-foot .btn { flex: 1 1 auto; }
 }
+
+/* Database update */
+.upgrade-steps { margin: .75rem 0 1rem; padding-left: 1.25rem; display: grid; gap: .6rem; }
+.upgrade-steps p { margin: .2rem 0 0; font-size: .9rem; }
+.upgrade-notes { margin: 0 0 1rem; padding-left: 1.25rem; font-size: .88rem; display: grid; gap: .25rem; }
+.upgrade-log { margin: 0 0 1rem; padding: .6rem .8rem; list-style: none; border: 1px solid var(--border); border-radius: 8px; font-family: var(--mono, ui-monospace, monospace); font-size: .82rem; max-height: 18rem; overflow: auto; display: grid; gap: .15rem; word-break: break-word; }

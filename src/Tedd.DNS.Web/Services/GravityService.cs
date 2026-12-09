@@ -8,8 +8,8 @@ public sealed record GravityProgress(string ListId, string Address, string Messa
 
 /// <summary>
 /// Downloads the subscribed lists and stores their entries in the value lists "gravity.&lt;list id&gt;". A list holds plain
-/// domains (hosts format "0.0.0.0 ads.example.com", one domain for each line, or the filter form "||ads.example.com^"),
-/// wildcard patterns, or regular expressions; see <see cref="ListFormat"/>.
+/// domains, wildcard patterns, or regular expressions (<see cref="ListFormat"/>), in a syntax (<see cref="ListSyntax"/>):
+/// a hosts file, a filter list, one entry for each line, or a custom expression. <see cref="ListParser"/> reads the lines.
 /// </summary>
 /// <remarks>
 /// <para>Each list has its own interval. In a cluster, each web server runs this service on the same store. Before a
@@ -53,68 +53,6 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
     public string NodeName => new ListClaim(_owner, default).Node;
 
     // ----- Parsing -----
-
-    /// <summary>Reads one line of a list. Returns the domain in lower case, null for a line without a domain, and reports lines that are not understood.</summary>
-    public static string? ParseLine(ReadOnlySpan<char> line, out bool invalid)
-    {
-        invalid = false;
-        line = line.Trim();
-        if (line.IsEmpty || line[0] is '#' or '!' or '[') return null;
-        int comment = line.IndexOf(" #");
-        if (comment >= 0) line = line[..comment].TrimEnd();
-
-        if (line.StartsWith("@@||") || line.StartsWith("||"))
-        {
-            // Filter form: "||domain^" with optional options after "$". Rules with a path or wildcard are not domain rules.
-            line = line[(line[0] == '@' ? 4 : 2)..];
-            int end = line.IndexOfAny('^', '$');
-            if (end >= 0)
-            {
-                ReadOnlySpan<char> rest = line[end..];
-                if (rest.Length > 1 && rest[0] == '^' && rest[1] != '$') { invalid = true; return null; }
-                line = line[..end];
-            }
-        }
-        else
-        {
-            // Hosts form: an address, white space, then one or more names. Only the first name is used.
-            int space = line.IndexOfAny(' ', '\t');
-            if (space > 0)
-            {
-                if (!System.Net.IPAddress.TryParse(line[..space], out _)) { invalid = true; return null; }
-                line = line[space..].TrimStart();
-                space = line.IndexOfAny(' ', '\t');
-                if (space > 0) line = line[..space];
-            }
-        }
-        line = line.TrimEnd('.');
-        if (line.IsEmpty) return null;
-        // The entries that every hosts file has for the machine itself are not list content.
-        if (line is "localhost" or "localhost.localdomain" or "local" or "broadcasthost" or "ip6-localhost" or "ip6-loopback" || System.Net.IPAddress.TryParse(line, out _)) return null;
-        // A name with characters outside ASCII is changed to its "xn--" form; that path allocates, but it is rare.
-        if (!System.Text.Ascii.IsValid(line)) line = DnsData.ToHostName(line);
-        if (!DnsData.IsAsciiHostName(line) || !DnsName.TryParse(line, out DnsName name) || name.LabelCount < 2)
-        {
-            invalid = true;
-            return null;
-        }
-        return name.ToLowerInvariant().ToString(trailingDot: false);
-    }
-
-    /// <summary>Reads a full list from a text reader. Duplicate entries are removed; the order of first appearance is kept.</summary>
-    public static async Task<(List<string> Domains, int Invalid)> ParseAsync(TextReader reader, ListFormat format = ListFormat.Domains, CancellationToken cancellationToken = default)
-    {
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        var domains = new List<string>();
-        int invalid = 0;
-        while (await reader.ReadLineAsync(cancellationToken) is { } line)
-        {
-            string? domain = ParseLine(line, format, out bool bad);
-            if (bad) invalid++;
-            if (domain is not null && seen.Add(domain)) domains.Add(domain);
-        }
-        return (domains, invalid);
-    }
 
     /// <summary>
     /// Reads one line of a list of wildcard patterns. A pattern has the characters of a host name and "*" (zero or more
@@ -174,14 +112,6 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
             return null;
         }
     }
-
-    /// <summary>Reads one line of a list in the given format.</summary>
-    public static string? ParseLine(ReadOnlySpan<char> line, ListFormat format, out bool invalid) => format switch
-    {
-        ListFormat.Wildcard => ParseWildcardLine(line, out invalid),
-        ListFormat.Regex => ParseRegexLine(line, out invalid),
-        _ => ParseLine(line, out invalid),
-    };
 
     private async Task<Stream> OpenAsync(string address, CancellationToken cancellationToken)
     {
@@ -304,18 +234,21 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
             progress?.Report(new GravityProgress(list.Id, list.Address, "Downloading…", false, false));
             string? error = null;
             int entries = 0, invalid = 0;
+            ListSyntax syntax = list.Syntax;
             // When the claim expires, another server is free to start. This server must stop then.
             using var limit = new CancellationTokenSource(ClaimDuration, _time);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
             try
             {
-                List<string> wanted;
+                ListParseResult parsed;
                 await using (Stream stream = await OpenAsync(list.Address, linked.Token))
                 {
                     using var reader = new StreamReader(stream);
-                    (wanted, invalid) = await ParseAsync(reader, list.Format, linked.Token);
+                    parsed = await ListParser.ParseAsync(reader, list.Format, list.Kind, list.Syntax, list.Pattern, cancellationToken: linked.Token);
                 }
-                if (wanted.Count == 0 && invalid > 0) throw new InvalidOperationException($"No entry was found; {invalid:N0} lines were not understood. Does the address give a list in the format \"{FormatName(list.Format)}\"?");
+                List<string> wanted = parsed.Entries;
+                (invalid, syntax) = (parsed.Ignored, parsed.Syntax);
+                if (wanted.Count == 0 && invalid > 0) throw new InvalidOperationException($"No entry was found; {invalid:N0} lines were ignored. Does the address give {FormatName(list.Format)} in the syntax \"{ListParser.Describe(syntax)}\"?");
 
                 (List<string> remove, List<string> add) = Delta(await io.GetListAsync(list.StoreName, linked.Token), wanted);
                 // The write of a large list can take longer than the rest of the claim, so the claim starts again here.
@@ -330,7 +263,7 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
             {
                 error = $"The download did not end in {ClaimDuration.TotalMinutes:N0} minutes.";
             }
-            catch (Exception e) when (e is HttpRequestException or IOException or InvalidOperationException or UnauthorizedAccessException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
+            catch (Exception e) when (e is HttpRequestException or IOException or InvalidOperationException or ArgumentException or UnauthorizedAccessException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
             {
                 error = e.Message;
             }
@@ -341,7 +274,7 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
             SubscribedList? stored = await data.Lists.UpdateAsync(list.Id, item =>
             {
                 if (manual && item.GaveUp) item.ClearFailures();
-                if (error is null) ListSchedule.RecordSuccess(item, now, entries, invalid);
+                if (error is null) ListSchedule.RecordSuccess(item, now, entries, invalid, syntax);
                 else ListSchedule.RecordFailure(item, now, error);
             }, cancellationToken);
             // The list was deleted while the download ran: its entries must not stay.
@@ -408,7 +341,6 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
         try
         {
             List<SubscribedList> lists = await data.Lists.GetAllAsync(cancellationToken);
-            await SetLegacyIntervalAsync(lists, cancellationToken);
             int attempts = 0;
             foreach (SubscribedList list in lists.OrderBy(l => l.Address, StringComparer.OrdinalIgnoreCase))
             {
@@ -429,21 +361,42 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
 
     /// <summary>
     /// Gives each list from before the setting of an interval for each list the old global interval ("lists.updateHours"),
-    /// so that an installation keeps its schedule.
+    /// so that an installation keeps its schedule. A step of the database update (<see cref="DataUpgradeService"/>); the
+    /// step can run again without harm. Until it runs, such a list uses the default interval.
     /// </summary>
-    private async Task SetLegacyIntervalAsync(List<SubscribedList> lists, CancellationToken cancellationToken)
+    /// <returns>The number of lists that got the interval.</returns>
+    public async Task<int> ApplyLegacyIntervalAsync(CancellationToken cancellationToken = default)
     {
-        if (lists.All(l => l.UpdateEvery is not null)) return;
+        List<SubscribedList> lists = await data.Lists.GetAllAsync(cancellationToken);
+        if (lists.All(l => l.UpdateEvery is not null)) return 0;
         int hours = Math.Max(0, settings.GetInt32(UiConfigKeys.ListUpdateHours, 168));
         (int every, ListIntervalUnit unit) = hours % 24 == 0 ? (hours / 24, ListIntervalUnit.Days) : (hours, ListIntervalUnit.Hours);
+        int changed = 0;
         foreach (SubscribedList list in lists.Where(l => l.UpdateEvery is null))
         {
-            (list.UpdateEvery, list.UpdateUnit) = (every, unit);
             await data.Lists.UpdateAsync(list.Id, current =>
             {
                 if (current.UpdateEvery is null) (current.UpdateEvery, current.UpdateUnit) = (every, unit);
             }, cancellationToken);
+            changed++;
         }
+        return changed;
+    }
+
+    /// <summary>
+    /// Downloads a list and reads it without a change of the store, so that the list page can show what the server
+    /// finds: the syntax, the number of entries, the first entries, and the first ignored lines.
+    /// </summary>
+    /// <param name="maxLines">The read stops after this number of lines.</param>
+    /// <exception cref="ArgumentException">The custom expression is not valid.</exception>
+    public async Task<ListParseResult> PreviewAsync(string address, ListFormat format, ListKind kind, ListSyntax syntax, string? customPattern,
+        int maxLines = 100_000, CancellationToken cancellationToken = default)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(TimeSpan.FromMinutes(1));
+        await using Stream stream = await OpenAsync(address, limit.Token);
+        using var reader = new StreamReader(stream);
+        return await ListParser.ParseAsync(reader, format, kind, syntax, customPattern, maxLines, ignoredSamples: 8, limit.Token);
     }
 
     /// <summary>Removes the entries and the download state of a list, for a change of its format: the stored entries are in the old format.</summary>

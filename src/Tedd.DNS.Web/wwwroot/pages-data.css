@@ -74,3 +74,7 @@
     .filter-bar .filter-wide { grid-column: auto; }
     .verdict-row .verdict-group { flex-basis: 100%; }
 }
+.list-preview { margin-top: .6rem; padding: .6rem .8rem; border: 1px solid var(--border); border-radius: 8px; font-size: .88rem; }
+.list-preview p { margin: 0 0 .4rem; }
+.list-preview-label { color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; margin-top: .4rem; }
+.list-preview-lines { margin: .2rem 0 0; padding: 0; list-style: none; font-family: var(--mono); font-size: .8rem; word-break: break-all; }

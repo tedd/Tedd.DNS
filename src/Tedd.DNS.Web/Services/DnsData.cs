@@ -70,7 +70,7 @@ public enum ListKind
 /// <summary>How the lines of a subscribed list are read and matched.</summary>
 public enum ListFormat
 {
-    /// <summary>Plain domains (hosts files, one domain for each line, "||domain^"). An entry matches the domain and its subdomains.</summary>
+    /// <summary>Plain domains (hosts files, filter lists, one domain for each line; see <see cref="ListSyntax"/>). An entry matches the domain and its subdomains.</summary>
     Domains,
     /// <summary>Wildcard patterns with "*" and "?", for example "*.ads.example.com". A pattern matches the full name.</summary>
     Wildcard,
@@ -99,6 +99,10 @@ public sealed class SubscribedList : IEntity
     public string Address { get; set; } = "";
     public ListKind Kind { get; set; }
     public ListFormat Format { get; set; }
+    /// <summary>How the server finds the entries in the lines. <see cref="ListSyntax.Auto"/> (default): the first lines of each download select it.</summary>
+    public ListSyntax Syntax { get; set; }
+    /// <summary>The regular expression for <see cref="ListSyntax.Custom"/>. The group "name", else the first group, else the full match, is the entry.</summary>
+    public string Pattern { get; set; } = "";
     public bool Enabled { get; set; } = true;
     public string Comment { get; set; } = "";
     public List<string> GroupIds { get; set; } = [DnsGroup.DefaultId];
@@ -121,8 +125,10 @@ public sealed class SubscribedList : IEntity
     public DateTimeOffset? LastUpdated { get; set; }
     /// <summary>The number of entries after the last update.</summary>
     public int EntryCount { get; set; }
-    /// <summary>The number of lines of the last download that were not understood.</summary>
+    /// <summary>The number of lines of the last download with content from which no entry came.</summary>
     public int InvalidCount { get; set; }
+    /// <summary>The syntax that the last good download had: the result of the detection for <see cref="ListSyntax.Auto"/>.</summary>
+    public ListSyntax? DetectedSyntax { get; set; }
     /// <summary>The result of the last update: empty for success, else the error text.</summary>
     public string Status { get; set; } = "";
     /// <summary>The number of failed downloads since the last good one.</summary>
@@ -143,6 +149,7 @@ public sealed class SubscribedList : IEntity
     {
         EntryCount = 0;
         InvalidCount = 0;
+        DetectedSyntax = null;
         LastUpdated = null;
         Status = "";
         ClearFailures();
@@ -197,10 +204,11 @@ public static class ListSchedule
     }
 
     /// <summary>Stores a good download in the object.</summary>
-    public static void RecordSuccess(SubscribedList list, DateTimeOffset now, int entryCount, int invalidCount)
+    public static void RecordSuccess(SubscribedList list, DateTimeOffset now, int entryCount, int invalidCount, ListSyntax? syntax = null)
     {
         list.EntryCount = entryCount;
         list.InvalidCount = invalidCount;
+        list.DetectedSyntax = syntax;
         list.Status = "";
         list.LastUpdated = now;
         list.ClearFailures();

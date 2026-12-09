@@ -14,14 +14,14 @@ public sealed class SubscribedListTests
     private const string Blocked = "0.0.0.0";
 
     /// <summary>A clock that a test sets.</summary>
-    private sealed class TestClock : TimeProvider
+    internal sealed class TestClock : TimeProvider
     {
         public DateTimeOffset Now = new(2026, 3, 1, 12, 0, 0, TimeSpan.Zero);
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
     /// <summary>A directory for list files, removed at the end of the test.</summary>
-    private sealed class ListDirectory : IDisposable
+    internal sealed class ListDirectory : IDisposable
     {
         public string Path { get; } = System.IO.Path.Combine(
             Environment.GetEnvironmentVariable("TEDD_DNS_TEST_ROOT") is { Length: > 0 } root ? root : System.IO.Path.Combine(System.IO.Path.GetTempPath(), "tedd-dns-tests"), "web", Guid.NewGuid().ToString("N"));
@@ -384,7 +384,11 @@ public sealed class SubscribedListTests
         await host.Io.SetValueAsync(host.Data.Lists.StoreName, "old", $$"""{"Address":{{System.Text.Json.JsonSerializer.Serialize(file)}},"Kind":"Block","Enabled":true,"GroupIds":["default"],"LastUpdated":"{{clock.Now.AddHours(-47):o}}","EntryCount":1,"Status":""}""");
         await host.Io.SetValueAsync(host.Data.Lists.StoreName, "odd", $$"""{"Address":"{{file.Replace('\\', '/')}}2","Kind":"Allow","Enabled":false,"GroupIds":["default"]}""");
 
-        Assert.AreEqual(0, await Service(host, clock).UpdateDueAsync());
+        GravityService gravity = Service(host, clock);
+        // Until the database update, the list uses the default interval of one day: it is not due after 47 hours either way.
+        Assert.AreEqual(2, await gravity.ApplyLegacyIntervalAsync());
+        Assert.AreEqual(0, await gravity.ApplyLegacyIntervalAsync(), "The step can run again without a change.");
+        Assert.AreEqual(0, await gravity.UpdateDueAsync());
         SubscribedList list = (await host.Data.Lists.GetAsync("old"))!;
         Assert.AreEqual((2, ListIntervalUnit.Days, ListFormat.Domains), (list.UpdateEvery, list.UpdateUnit, list.Format));
         Assert.AreEqual((SubscribedList.DefaultRetryMinutes, SubscribedList.DefaultGiveUpDays), (list.RetryMinutes, list.GiveUpDays));

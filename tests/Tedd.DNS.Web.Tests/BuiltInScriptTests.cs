@@ -483,34 +483,6 @@ public sealed class BuiltInScriptTests
     }
 
     [TestMethod]
-    [DataRow("0.0.0.0 ads.example.com", "ads.example.com", false)]
-    [DataRow("127.0.0.1\tTracker.Example.COM  # comment", "tracker.example.com", false)]
-    [DataRow("::1 ip6.example.com", "ip6.example.com", false)]
-    [DataRow("plain.example.com", "plain.example.com", false)]
-    [DataRow("plain.example.com.", "plain.example.com", false)]
-    [DataRow("||filter.example.com^", "filter.example.com", false)]
-    [DataRow("||filter.example.com^$third-party", "filter.example.com", false)]
-    [DataRow("@@||allowed.example.com^", "allowed.example.com", false)]
-    [DataRow("# comment", null, false)]
-    [DataRow("! comment", null, false)]
-    [DataRow("[Adblock Plus 2.0]", null, false)]
-    [DataRow("", null, false)]
-    [DataRow("127.0.0.1 localhost", null, false)]
-    [DataRow("0.0.0.0 0.0.0.0", null, false)]
-    [DataRow("||example.com^path", null, true)]
-    [DataRow("||ads.*.example.com^", null, true)]
-    [DataRow("http://example.com/list", null, true)]
-    [DataRow("not_an_address host.example.com", null, true)]
-    [DataRow("singlelabel", null, true)]
-    [DataRow("<html>", null, true)]
-    [DataRow("bücher.example", "xn--bcher-kva.example", false)]
-    public void ListLinesAreParsed(string line, string? expected, bool invalid)
-    {
-        Assert.AreEqual(expected, GravityService.ParseLine(line, out bool bad), line);
-        Assert.AreEqual(invalid, bad, line);
-    }
-
-    [TestMethod]
     public void ClientAddressesAndDomainRulesAreNormalized()
     {
         Assert.AreEqual("192.168.1.20", DnsData.NormalizeClientAddress(" 192.168.1.20 ", out _));

@@ -366,6 +366,13 @@ public sealed class BackupService(IDnsIoModule io, DnsData data, DnsServerHost h
 
         // The entries are not in the file, and the failures of the old installation are not those of this one.
         foreach (SubscribedList list in file.Lists) list.ResetState();
+        // A file from a version before the interval of each list has the global interval in its settings.
+        if (file.Lists.Any(l => l.UpdateEvery is null))
+        {
+            int hours = file.Settings.TryGetValue(UiConfigKeys.ListUpdateHours, out string? text) && int.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int value) ? Math.Max(0, value) : 168;
+            (int every, ListIntervalUnit unit) = hours % 24 == 0 ? (hours / 24, ListIntervalUnit.Days) : (hours, ListIntervalUnit.Hours);
+            foreach (SubscribedList list in file.Lists.Where(l => l.UpdateEvery is null)) (list.UpdateEvery, list.UpdateUnit) = (every, unit);
+        }
         await ReplaceAsync(data.Groups, file.Groups);
         await ReplaceAsync(data.Clients, file.Clients);
         await ReplaceAsync(data.Domains, file.Domains);

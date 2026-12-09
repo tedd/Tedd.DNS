@@ -80,6 +80,7 @@ builder.Services.AddSingleton<StoreWatcher>();
 builder.Services.AddSingleton<UserDirectory>();
 builder.Services.AddSingleton<SettingsService>();
 builder.Services.AddSingleton<SetupService>();
+builder.Services.AddSingleton<DataUpgradeService>();
 builder.Services.AddSingleton<DnsServerHost>();
 builder.Services.AddSingleton<DnsData>();
 builder.Services.AddSingleton<ScriptService>();
@@ -97,6 +98,7 @@ builder.Services.AddDataPageServices().AddAdminPageServices();
 // The order is the start order: the caches first, the DNS server before the services that use it.
 builder.Services.AddHostedService(services => services.GetRequiredService<StoreWatcher>());
 builder.Services.AddHostedService(services => services.GetRequiredService<SetupService>());
+builder.Services.AddHostedService(services => services.GetRequiredService<DataUpgradeService>());
 builder.Services.AddHostedService(services => services.GetRequiredService<DnsServerHost>());
 builder.Services.AddHostedService(services => services.GetRequiredService<GravityService>());
 builder.Services.AddHostedService(services => services.GetRequiredService<QueryLogIndex>());
@@ -245,6 +247,24 @@ app.Use(async (context, next) =>
     await next();
 });
 
+// While the data of the store has an older version, the first page after the sign-in of an administrator is the page
+// that explains and starts the database update. "Later" sets a cookie that ends with the browser session.
+DataUpgradeService upgrade = app.Services.GetRequiredService<DataUpgradeService>();
+app.Use(async (context, next) =>
+{
+    PathString path = context.Request.Path;
+    if (upgrade.IsPending && HttpMethods.IsGet(context.Request.Method)
+        && context.GetEndpoint()?.Metadata.GetMetadata<Microsoft.AspNetCore.Components.Endpoints.ComponentTypeMetadata>() is not null
+        && context.User.IsInRole(AppRoles.Admin) && !context.Request.Cookies.ContainsKey(UpgradeLater.Cookie)
+        && !path.StartsWithSegments("/upgrade") && !path.StartsWithSegments("/Account") && !path.StartsWithSegments("/setup")
+        && !path.StartsWithSegments("/Error") && !path.StartsWithSegments("/not-found"))
+    {
+        context.Response.Redirect(context.Request.PathBase + "/upgrade?returnUrl=" + Uri.EscapeDataString(path + context.Request.QueryString));
+        return;
+    }
+    await next();
+});
+
 app.UseAntiforgery();
 
 // A form that was open while its session ended (sign-out in another tab, a changed password) has a token for the old
@@ -272,6 +292,12 @@ app.MapRazorComponents<App>()
 
 // Add additional endpoints required by the Identity /Account Razor components.
 app.MapAdditionalIdentityEndpoints();
+app.MapGet("/upgrade/later", (HttpContext context, string? returnUrl) =>
+{
+    // A session cookie: the page asks again after the next sign-in in a new browser session.
+    context.Response.Cookies.Append(UpgradeLater.Cookie, "1", new CookieOptions { HttpOnly = true, SameSite = SameSiteMode.Lax, Secure = context.Request.IsHttps, Path = "/" });
+    return Results.LocalRedirect(UpgradeLater.SafeReturnUrl(returnUrl), permanent: false);
+}).RequireAuthorization(AppRoles.Admin);
 
 await app.StartAsync();
 try

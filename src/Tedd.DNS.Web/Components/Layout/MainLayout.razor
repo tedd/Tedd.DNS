@@ -5,6 +5,7 @@
 
 @inject NavigationManager Navigation
 @inject DnsServerHost Host
+@inject DataUpgradeService Upgrade
 @inject BrowserClock Clock
 @inject IJSRuntime JS
 
@@ -63,6 +64,24 @@
         </header>
 
         <main class="content">
+            @if (Upgrade.IsPending && path != "upgrade")
+            {
+                <AuthorizeView>
+                    <Authorized>
+                        <div class="alert alert-warn" role="status">
+                            <Icon Name="alert" />
+                            @if (context.User.IsInRole(AppRoles.Admin))
+                            {
+                                <span>The database has data of an older version (@Upgrade.StoredVersion; this program uses @DataUpgradeService.CurrentVersion). <a href="upgrade">Open the database update</a>.</span>
+                            }
+                            else
+                            {
+                                <span>The database has data of an older version. An administrator must start the database update.</span>
+                            }
+                        </div>
+                    </Authorized>
+                </AuthorizeView>
+            }
             <ErrorBoundary @ref="boundary">
                 @Body
             </ErrorBoundary>
@@ -89,6 +108,7 @@
     {
         path = Navigation.ToBaseRelativePath(Navigation.Uri).Split('?', '#')[0];
         Navigation.LocationChanged += OnLocationChanged;
+        Upgrade.Changed += OnUpgradeChanged;
         ReadServer();
         timer = new Timer(_ =>
         {
@@ -141,6 +161,8 @@
         _ = InvokeAsync(StateHasChanged);
     }
 
+    private void OnUpgradeChanged() => _ = InvokeAsync(StateHasChanged);
+
     private async Task ToggleThemeAsync() => await JS.InvokeVoidAsync("teddDns.toggleTheme");
 
     private static string Initial(string? name) => string.IsNullOrEmpty(name) ? "?" : name[..1];
@@ -148,6 +170,7 @@
     public void Dispose()
     {
         Navigation.LocationChanged -= OnLocationChanged;
+        Upgrade.Changed -= OnUpgradeChanged;
         timer?.Dispose();
     }
 }
