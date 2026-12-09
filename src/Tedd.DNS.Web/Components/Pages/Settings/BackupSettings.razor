@@ -3,6 +3,7 @@
 @inherits SettingsPageBase
 
 @inject BackupService Backup
+@inject PiHoleImportService PiHole
 @inject DnsData Data
 @inject ScriptService Scripts
 @inject IJSRuntime JS
@@ -132,6 +133,90 @@
             </div>
         }
     </SettingsCard>
+
+    <SettingsCard Title="Import from Pi-hole" Icon="upload" Sub="Add the lists, domain rules, groups and clients of a Pi-hole teleporter file to the data of this installation.">
+        <SettingsRow Name="Teleporter file" Error="@piError">
+            <HelpContent>
+                The zip file that Pi-hole 6 exports under Settings, Teleporter, up to @(PiHoleImportService.MaxFileBytes / (1024 * 1024)) MB. The page shows what the import adds first; nothing changes until you confirm.
+            </HelpContent>
+            <ChildContent>
+                <div class="settings-file">
+                    <InputFile @key="piKey" OnChange="OnPiHoleFileAsync" accept=".zip,application/zip" aria-label="Pi-hole teleporter file" disabled="@Busy" />
+                    @if (piReading)
+                    {
+                        <span class="field-hint"><span class="spinner"></span> The file is read.</span>
+                    }
+                </div>
+            </ChildContent>
+        </SettingsRow>
+        @if (piFile is not null && piPlan is not null)
+        {
+            <div class="settings-note">
+                <p><strong>@piFileName</strong></p>
+                <div class="table-wrap">
+                    <table class="table settings-table">
+                        <thead>
+                            <tr><th>Data</th><th class="num">In the file</th><th class="num">Stored already</th><th class="num">To add</th></tr>
+                        </thead>
+                        <tbody>
+                            @foreach ((string label, int inFile, int existing, int added) in PiPreview(piFile, piPlan))
+                            {
+                                <tr>
+                                    <td>@label</td>
+                                    <td class="num">@inFile</td>
+                                    <td class="num">@existing</td>
+                                    <td class="num"><strong>@added</strong></td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+                @if (piFile.Skipped.Count != 0)
+                {
+                    <details style="margin-top:.6rem">
+                        <summary>@piFile.Skipped.Count @(piFile.Skipped.Count == 1 ? "entry is" : "entries are") not imported</summary>
+                        <ul>
+                            @foreach (PiHoleImportService.Skipped skipped in piFile.Skipped)
+                            {
+                                <li>@skipped.Part <span class="mono">@skipped.Value</span>: @skipped.Reason</li>
+                            }
+                        </ul>
+                    </details>
+                }
+            </div>
+            <div class="settings-note">
+                <div class="alert alert-info" role="status">
+                    <Icon Name="info" />
+                    <div>
+                        <strong>The import adds, it does not replace.</strong>
+                        A group with the same name, a list with the same address, a rule with the same kind and domain, and a client with the same address are stored already and stay as they are.
+                        The Pi-hole group "Default" is the Default group of this installation.
+                        The upstream servers, the local DNS records and the other settings of Pi-hole are not imported.
+                    </div>
+                </div>
+            </div>
+            <div class="card-foot">
+                <button type="button" class="btn btn-ghost" disabled="@Busy" @onclick="ClearPiHoleFile">Cancel</button>
+                <button type="button" class="btn btn-primary" disabled="@(Busy || piPlan.Added == 0)" @onclick="ImportPiHoleAsync"><Icon Name="upload" /> Add @piPlan.Added @(piPlan.Added == 1 ? "entry" : "entries")</button>
+            </div>
+        }
+        @if (piResult is not null)
+        {
+            <div class="settings-note">
+                <div class="alert alert-success" role="status">
+                    <Icon Name="check" />
+                    <div>
+                        <strong>The import is complete.</strong>
+                        Added: @piResult.NewGroups.Count groups, @piResult.NewLists.Count lists, @piResult.NewRules.Count domain rules, @piResult.NewClients.Count clients.
+                        @if (piResult.NewLists.Count > 0)
+                        {
+                            <div style="margin-top:.4rem">The new lists have no domains until their first download. <a href="tools">Update the lists now</a>.</div>
+                        }
+                    </div>
+                </div>
+            </div>
+        }
+    </SettingsCard>
 </SettingsPage>
 
 <ConfirmDialog Open="confirm" Title="Replace the data with this backup?" ConfirmText="Import and replace" Danger="true" Busy="Busy" OnConfirm="ImportAsync" OnCancel="() => confirm = false"
@@ -239,6 +324,77 @@
     {
         (file, stored, fileError, confirm) = (null, null, null, false);
         fileKey++;
+    }
+
+    // ----- Pi-hole -----
+
+    private PiHoleImportService.TeleporterFile? piFile;
+    private PiHoleImportService.ImportPlan? piPlan, piResult;
+    private string piFileName = "";
+    private string? piError;
+    private bool piReading;
+    private int piKey;
+
+    private async Task OnPiHoleFileAsync(InputFileChangeEventArgs e)
+    {
+        (piFile, piPlan, piResult, piError, piFileName) = (null, null, null, null, e.File.Name);
+        if (e.File.Size > PiHoleImportService.MaxFileBytes)
+        {
+            piError = $"The file has {e.File.Size:N0} bytes. The limit is {PiHoleImportService.MaxFileBytes / (1024 * 1024)} MB.";
+            return;
+        }
+        piReading = true;
+        try
+        {
+            using var buffer = new MemoryStream();
+            await using (Stream stream = e.File.OpenReadStream(PiHoleImportService.MaxFileBytes))
+                await stream.CopyToAsync(buffer);
+            PiHoleImportService.TeleporterFile read = PiHoleImportService.Read(buffer.ToArray());
+            piPlan = await PiHole.PlanAsync(read);
+            piFile = read;
+        }
+        catch (InvalidOperationException error)
+        {
+            piError = error.Message;
+        }
+        catch (Exception error)
+        {
+            piError = "The file could not be read: " + error.Message;
+        }
+        finally
+        {
+            piReading = false;
+        }
+    }
+
+    private static IEnumerable<(string Label, int InFile, int Existing, int Added)> PiPreview(PiHoleImportService.TeleporterFile read, PiHoleImportService.ImportPlan plan)
+    {
+        yield return ("Groups", read.Groups.Count, plan.ExistingGroups, plan.NewGroups.Count);
+        yield return ("Subscribed lists", read.Lists.Count, plan.ExistingLists, plan.NewLists.Count);
+        foreach ((DomainKind kind, string label) in new[] { (DomainKind.Allow, "Allow rules"), (DomainKind.Deny, "Deny rules") })
+        {
+            // A rule that is twice in the file counts as stored already, as the import adds it once.
+            int inFile = read.Rules.Count(r => r.Kind == kind), added = plan.NewRules.Count(r => r.Kind == kind);
+            yield return (label, inFile, inFile - added, added);
+        }
+        yield return ("Clients", read.Clients.Count, plan.ExistingClients, plan.NewClients.Count);
+    }
+
+    private void ClearPiHoleFile()
+    {
+        (piFile, piPlan, piError) = (null, null, null);
+        piKey++;
+    }
+
+    private async Task ImportPiHoleAsync()
+    {
+        if (piFile is not { } read) return;
+        await RunAsync(async () =>
+        {
+            piResult = await PiHole.ImportAsync(read);
+            ClearPiHoleFile();
+            Toasts.Show(piResult.Added == 0 ? "All entries of the file are stored already." : $"{piResult.Added:N0} {(piResult.Added == 1 ? "entry" : "entries")} added from Pi-hole.");
+        }, null, "The import stopped before its end; a part of the file can be stored");
     }
 
     private async Task ImportAsync()

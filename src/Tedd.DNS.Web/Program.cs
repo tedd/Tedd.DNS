@@ -90,6 +90,7 @@ builder.Services.AddSingleton<QueryLogIndex>();
 builder.Services.AddSingleton<ExternalSignIn>();
 builder.Services.AddSingleton<CertificateService>();
 builder.Services.AddSingleton<BackupService>();
+builder.Services.AddSingleton<PiHoleImportService>();
 builder.Services.AddSingleton<OwnSessionKeeper>();
 builder.Services.AddScoped<UserContext>();
 builder.Services.AddScoped<UserAdminService>();
