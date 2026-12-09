@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f7faf9">
-  <meta name="description" content="Tedd.DNS is a highly configurable forwarding and caching DNS server for local networks, configured via C# scripts or its web interface. Built on .NET 10.">
+  <meta name="description" content="Tedd.DNS is a highly configurable forwarding and caching DNS server for local networks, which can also resolve from the root servers. Block lists, DNS over HTTPS with HTTP/3, BIND zone files, Pi-hole import, and an MCP server for AI assistants. Configured via C# scripts or its web interface. Built on .NET 10.">
   <meta property="og:title" content="Tedd.DNS — Programmable Forwarding &amp; Caching DNS Server">
-  <meta property="og:description" content="A forwarding and caching DNS server for local networks. Configure blocking, local records, and routing through the web interface or C# scripts.">
+  <meta property="og:description" content="A forwarding and caching DNS server for local networks, with optional resolution from the root servers. Configure blocking, local records, zones, and routing through the web interface or C# scripts.">
   <meta property="og:type" content="website">
   <meta property="og:image" content="https://tedd.no/Tedd.DNS/assets/screenshots/dashboard-dark.png">
   <title>Tedd.DNS — Forwarding &amp; Caching DNS Server for Local Networks</title>
@@ -35,16 +35,17 @@
       <div class="hero-copy">
         <p class="eyebrow"><span></span> Local Network DNS Server · .NET 10</p>
         <h1>Forwarding &amp; caching DNS.<br><em>Scriptable in C#.</em></h1>
-        <p class="lede">Tedd.DNS is a configurable forwarding and caching DNS server for local networks. Manage block lists, local records, conditional forwarding, and rate limits through the <strong>web interface</strong> (which manages the underlying scripts for you), or write <strong>C# scripts</strong> directly to control how every query is handled.</p>
+        <p class="lede">Tedd.DNS is a configurable forwarding and caching DNS server for local networks, which can also resolve every name itself from the root servers. Manage block lists, local records, zone files, conditional forwarding, and rate limits through the <strong>web interface</strong> (which manages the underlying scripts for you), or write <strong>C# scripts</strong> directly to control how every query is handled.</p>
         <div class="hero-actions">
           <a class="button primary" href="#install">Install the server ↓</a>
           <a class="button secondary" href="#scripting">See C# scripting ↓</a>
         </div>
         <ul class="hero-checks">
-          <li>UDP · TCP · DoT · DoH</li>
+          <li>UDP · TCP · DoT · DoH (HTTP/3)</li>
           <li>Windows &amp; Linux</li>
           <li>IPv4 &amp; IPv6</li>
           <li>Single node or clustered</li>
+          <li>Pi-hole import</li>
         </ul>
       </div>
       <figure class="index-figure">
@@ -54,12 +55,12 @@
           <div class="endpoints">
             <div><b>Devices</b><code>UDP / TCP :53</code></div>
             <div><b>Router</b><code>LAN forward</code></div>
-            <div><b>Encrypted</b><code>DoT :853 · DoH</code></div>
+            <div><b>Encrypted</b><code>DoT :853 · DoH :443</code></div>
           </div>
           <div class="connection"><span>↓</span><p>C# script pipeline · managed by Web UI or custom code</p><span>↓</span></div>
           <div class="two-boxes">
             <div class="server-box"><span>LOCAL &amp; POLICY</span><strong>Filter &amp; Answer</strong><code>rate limit · local DNS · block lists</code></div>
-            <div class="server-box alt"><span>UPSTREAM</span><strong>Cache &amp; Forward</strong><code>response cache · conditional rules</code></div>
+            <div class="server-box alt"><span>UPSTREAM</span><strong>Cache &amp; Resolve</strong><code>forward or root servers · grace period</code></div>
           </div>
           <div class="diagram-result"><span>ENGINE</span><strong>Pooled buffers · zero-allocation request path · live query log</strong></div>
         </div>
@@ -68,7 +69,7 @@
     </section>
 
     <section class="fact-strip" aria-label="Highlights">
-      <p><strong>Forwarding &amp; caching</strong><span>In-memory response cache with UDP, TCP, DoT, and DoH upstreams</span></p>
+      <p><strong>Forward or recurse</strong><span>UDP, TCP, DoT, and DoH upstreams, or resolution from the root servers, with a response cache</span></p>
       <p><strong>Web UI + C# scripts</strong><span>Browser configuration backed by readable, hot-reloaded C# scripts</span></p>
       <p><strong>High-throughput core</strong><span>Pooled buffers and zero-allocation parsing on the request path</span></p>
       <p><strong>Flexible storage</strong><span>SQLite by default, or SQL Server, MySQL, PostgreSQL, and files</span></p>
@@ -88,9 +89,9 @@
       </figure>
       <div class="capability-grid six">
         <article>
-          <span class="step">01 / Forwarding &amp; Cache</span>
+          <span class="step">01 / Forwarding &amp; Encryption</span>
           <h3>Fast upstream resolution</h3>
-          <p>Forward queries over UDP, TCP, DNS over TLS, or DNS over HTTPS with automatic failover, response caching, and per-domain conditional forwarding (for example, routing <code>home.lan</code> to your router).</p>
+          <p>Forward queries over UDP, TCP, DNS over TLS, or DNS over HTTPS with automatic failover and per-domain conditional forwarding (for example, routing <code>home.lan</code> to your router). Serve DNS over TLS and DNS over HTTPS to your devices, with HTTP/1.1, HTTP/2, and HTTP/3 (QUIC), switched on from a card in the DNS settings.</p>
         </article>
         <article>
           <span class="step">02 / Web UI &amp; Scripting</span>
@@ -100,7 +101,7 @@
         <article>
           <span class="step">03 / Filtering</span>
           <h3>Block lists, rules &amp; groups</h3>
-          <p>Subscribe to external block and allow lists with domains, wildcard patterns, or regular expressions as entries and an update interval for each list. Add exact or regular-expression rules, apply different policies to client groups, enforce per-client rate limits, and pause blocking with one click.</p>
+          <p>Subscribe to block and allow lists in hosts-file, Adblock Plus/AdGuard filter, one-per-line, or custom regex syntax, detected automatically. Paste many list URLs at once, each list with its own update interval. Add exact or regular-expression rules, apply different policies to client groups, enforce per-client rate limits, and pause blocking with one click.</p>
         </article>
         <article>
           <span class="step">04 / Local DNS</span>
@@ -116,6 +117,21 @@
           <span class="step">06 / Operations</span>
           <h3>Auth, storage &amp; clustering</h3>
           <p>Supports password, TOTP authenticator, passkey, Google, and Microsoft Entra ID sign-in, with optional per-client view restrictions. Start with SQLite, or point multiple nodes at SQL Server, MySQL, or PostgreSQL to sync changes automatically.</p>
+        </article>
+        <article>
+          <span class="step">07 / Recursive Resolution</span>
+          <h3>From the root servers</h3>
+          <p>Optionally skip upstream resolvers entirely: the server walks from the root servers down through the delegations, with QNAME minimisation (RFC 9156), a cache per zone, an editable root server list, and DNSSEC validation from the IANA trust anchors. Route single domains to the root servers with a conditional rule.</p>
+        </article>
+        <article>
+          <span class="step">08 / Cache</span>
+          <h3>Grace period &amp; flush</h3>
+          <p>Expired answers stay for a grace period (one day by default) and are served when upstreams fail (RFC 8767). Quick reply answers from the cache at once and refreshes in the background. Flush all answers or a name pattern such as <code>*.example.com</code>, across every node of a cluster.</p>
+        </article>
+        <article>
+          <span class="step">09 / Migration &amp; AI</span>
+          <h3>Pi-hole import &amp; MCP</h3>
+          <p>Import a Pi-hole 6 teleporter file to bring over its lists, domain rules, groups, and clients, with a preview first. Connect Claude or another AI assistant through the built-in MCP server to read statistics, explain blocks, and, with an administrator's token, write and test scripts.</p>
         </article>
       </div>
     </section>
@@ -200,7 +216,7 @@ public sealed class DevNames : DnsScript
           <p class="eyebrow">Web Interface</p>
           <h2>Manage everything<br>from the browser.</h2>
         </div>
-        <p>Configure blocking, local records, upstream servers, and C# scripts from one interface, with both dark and light themes.</p>
+        <p>Configure blocking, local records, zones, resolution, the cache, DNS over HTTPS, and C# scripts from one interface, with both dark and light themes.</p>
       </div>
       <div class="gallery">
         <figure class="shot">
@@ -212,6 +228,14 @@ public sealed class DevNames : DnsScript
           <figcaption><strong>Scripts.</strong> View pipeline execution order, toggle built-in scripts, or edit C# in Monaco.</figcaption>
         </figure>
         <figure class="shot">
+          <img loading="lazy" src="assets/screenshots/lists-dark.png" width="1440" height="900" alt="Lists page showing four block lists with their address, detected syntax (hosts file, filter list, one per line), entry count, status, and update interval.">
+          <figcaption><strong>Block lists.</strong> Hosts files, AdGuard filters, and plain lists, with the syntax detected and an interval per list.</figcaption>
+        </figure>
+        <figure class="shot">
+          <img loading="lazy" src="assets/screenshots/settings-blocking-dark.png" width="1440" height="900" alt="Blocking settings showing pause controls and blocked response configuration.">
+          <figcaption><strong>Blocking.</strong> Pause controls and the answer for a blocked name.</figcaption>
+        </figure>
+        <figure class="shot">
           <img loading="lazy" src="assets/screenshots/local-dns-dark.png" width="1440" height="900" alt="Local DNS page displaying a table of A, CNAME, and SRV records for local network names.">
           <figcaption><strong>Local DNS.</strong> Manage local network records with zone-file import and export.</figcaption>
         </figure>
@@ -220,8 +244,28 @@ public sealed class DevNames : DnsScript
           <figcaption><strong>Zones.</strong> BIND-format zone files, stored in the browser or read from disk, answered as the authority.</figcaption>
         </figure>
         <figure class="shot">
-          <img loading="lazy" src="assets/screenshots/settings-blocking-dark.png" width="1440" height="900" alt="Blocking settings showing pause controls and blocked response configuration.">
-          <figcaption><strong>Settings.</strong> Guided configuration for blocking, forwarding, caching, and TLS.</figcaption>
+          <img loading="lazy" src="assets/screenshots/settings-resolution-dark.png" width="1440" height="900" alt="DNS settings with the resolution mode choice between upstream servers and the root servers, the DNSSEC validation switch, and the editable list of root servers.">
+          <figcaption><strong>Resolution.</strong> Forward to upstream servers, or resolve from the root servers with DNSSEC validation.</figcaption>
+        </figure>
+        <figure class="shot">
+          <img loading="lazy" src="assets/screenshots/settings-cache-dark.png" width="1440" height="900" alt="Cache settings with the answer cache switch, cache size, grace period after expiry, and quick reply.">
+          <figcaption><strong>Cache.</strong> Grace period after expiry and quick reply with background refresh.</figcaption>
+        </figure>
+        <figure class="shot">
+          <img loading="lazy" src="assets/screenshots/settings-doh-dark.png" width="1440" height="900" alt="DNS over HTTPS card, running, with its listen address, the HTTP/1.1, HTTP/2 and HTTP/3 choices, and the URL that the server listens on.">
+          <figcaption><strong>DNS over HTTPS.</strong> Turned on from one card, with HTTP/1.1, HTTP/2, and HTTP/3.</figcaption>
+        </figure>
+        <figure class="shot">
+          <img loading="lazy" src="assets/screenshots/cache-flush-dark.png" width="1440" height="900" alt="Cache tool page with the cache state, a button to flush all answers, and a field to flush the names that match a pattern.">
+          <figcaption><strong>Cache flush.</strong> Remove all answers or a name pattern, on every node.</figcaption>
+        </figure>
+        <figure class="shot">
+          <img loading="lazy" src="assets/screenshots/mcp-dark.png" width="1440" height="900" alt="AI access page with the MCP address, the Claude Code command, and a JSON client configuration.">
+          <figcaption><strong>AI access (MCP).</strong> Connect Claude or another assistant with a scoped access token.</figcaption>
+        </figure>
+        <figure class="shot">
+          <img loading="lazy" src="assets/screenshots/backup-teleporter-dark.png" width="1440" height="900" alt="Backup page with the import of a backup file and the import of a Pi-hole teleporter file.">
+          <figcaption><strong>Pi-hole import.</strong> Add the lists, rules, groups, and clients of a teleporter file.</figcaption>
         </figure>
         <figure class="shot wide">
           <img loading="lazy" src="assets/screenshots/dashboard-light.png" width="1440" height="900" alt="Tedd.DNS dashboard in the light theme.">
@@ -267,17 +311,18 @@ sudo bash install.sh --db mysql-existing</code></pre>
       <div class="example-grid three">
         <article class="mount-card">
           <h3>Docker (manual)</h3>
-          <p>Build directly from GitHub and run as a non-root container with a persistent data volume.</p>
+          <p>Run the published image from <code>ghcr.io</code> as a non-root container with a persistent data volume.</p>
           <div class="code-window">
             <div class="window-bar"><span></span><span></span><span></span><b>Shell</b><button type="button" data-copy-target="in-docker">Copy</button></div>
-            <pre><code id="in-docker">docker build -t tedd-dns \
-  https://github.com/tedd/Tedd.DNS.git#main
-
-docker run -d --name tedd-dns \
+            <pre><code id="in-docker">docker run -d --name tedd-dns \
   --restart unless-stopped \
   -p 53:53/udp -p 53:53/tcp \
   -p 5380:5380 -p 5381:5381 \
-  -v tedd-dns-data:/data tedd-dns
+  -v tedd-dns-data:/data \
+  ghcr.io/tedd/tedd-dns
+
+# For DNS over HTTPS (UDP for HTTP/3), add:
+#   -p 443:443/tcp -p 443:443/udp
 
 # View the generated setup key:
 docker logs tedd-dns</code></pre>
@@ -310,8 +355,7 @@ Start-Service "Tedd.DNS"</code></pre>
           <p>Deploy using the included manifest with persistent storage, a DNS LoadBalancer, and a web Service.</p>
           <div class="code-window">
             <div class="window-bar"><span></span><span></span><span></span><b>Shell</b><button type="button" data-copy-target="in-k8s">Copy</button></div>
-            <pre><code id="in-k8s"># Build and push the image, then update "image:"
-# in deploy/kubernetes/tedd-dns.yaml.
+            <pre><code id="in-k8s"># The manifest uses ghcr.io/tedd/tedd-dns:latest.
 kubectl create namespace tedd-dns
 kubectl -n tedd-dns create secret generic \
   tedd-dns-setup \
@@ -399,10 +443,10 @@ server.Start();</code></pre>
         </div>
       </div>
       <div class="package-table" role="table" aria-label="NuGet packages">
-        <div role="row"><code role="cell">Tedd.DNS.Client</code><span role="cell">UDP, TCP, and DNS over TLS client with failover, caching, and DNSSEC validation.</span></div>
-        <div role="row"><code role="cell">Tedd.DNS.Client.Doh</code><span role="cell">DNS over HTTPS (RFC 8484) transport for the client.</span></div>
+        <div role="row"><code role="cell">Tedd.DNS.Client</code><span role="cell">UDP, TCP, and DNS over TLS client with failover, caching with a grace period, DNSSEC validation, and a recursive resolver from the root servers.</span></div>
+        <div role="row"><code role="cell">Tedd.DNS.Client.Doh</code><span role="cell">DNS over HTTPS (RFC 8484) transport for the client, over HTTP/1.1, HTTP/2, or HTTP/3.</span></div>
         <div role="row"><code role="cell">Tedd.DNS.Server</code><span role="cell">UDP, TCP, and DNS over TLS server supporting multiple endpoints and interfaces.</span></div>
-        <div role="row"><code role="cell">Tedd.DNS.Server.Doh</code><span role="cell">DNS over HTTPS endpoint for ASP.NET Core and standalone hosting.</span></div>
+        <div role="row"><code role="cell">Tedd.DNS.Server.Doh</code><span role="cell">DNS over HTTPS endpoint for ASP.NET Core and standalone hosting, with HTTP/3 over QUIC.</span></div>
         <div role="row"><code role="cell">Tedd.DNS.ZoneFiles</code><span role="cell">Zone file reader in BIND format: $ORIGIN, $TTL, $GENERATE, $INCLUDE, and lists of files and directories on disk with change detection.</span></div>
         <div role="row"><code role="cell">Tedd.DNS.Core</code><span role="cell">Wire-format reader/writer, IANA record types, EDNS(0), and DNSSEC primitives.</span></div>
       </div>
@@ -419,7 +463,7 @@ server.Start();</code></pre>
       </div>
       <div class="scope-note">
         <h3>Server</h3>
-        <p>Tedd.DNS is a forwarding and caching server for local networks. It is not a recursive resolver. It answers the zone files that you give it, but it is not a public authoritative server (no zone transfers, NOTIFY, or DNSSEC signing). Container images are published to ghcr.io from the deploy branch; prebuilt binaries are not published yet. The MySQL storage module is tested against MySQL 8.4 (not yet MariaDB), and the PostgreSQL module compiles and passes dialect tests but has not yet been tested against a live PostgreSQL instance.</p>
+        <p>Tedd.DNS is a forwarding and caching server for local networks; it can also resolve from the root servers. It answers the zone files that you give it, but it is not a public authoritative server (no zone transfers, NOTIFY, or DNSSEC signing). Container images are published to ghcr.io from the deploy branch; prebuilt binaries are not published yet. The MySQL storage module is tested against MySQL 8.4 (not yet MariaDB), and the PostgreSQL module compiles and passes dialect tests but has not yet been tested against a live PostgreSQL instance.</p>
       </div>
       <div class="scope-note">
         <h3>Libraries</h3>

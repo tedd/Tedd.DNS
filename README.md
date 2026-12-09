@@ -33,10 +33,10 @@ allocates nothing in the steady state when you supply the memory. A simple objec
 
 | Package | Content |
 |---|---|
-| `Tedd.DNS.Client` | Client for UDP, TCP, and DNS over TLS. Many servers with failover, a response cache, DNSSEC validation. |
-| `Tedd.DNS.Client.Doh` | DNS over HTTPS (RFC 8484) transport for the client. |
+| `Tedd.DNS.Client` | Client for UDP, TCP, and DNS over TLS. Many servers with failover, a response cache with a grace period, DNSSEC validation, and a recursive resolver that starts at the root servers. |
+| `Tedd.DNS.Client.Doh` | DNS over HTTPS (RFC 8484) transport for the client, over HTTP/1.1, HTTP/2, or HTTP/3. |
 | `Tedd.DNS.Server` | Server for UDP, TCP, and DNS over TLS. Binds to one or many addresses or interfaces. |
-| `Tedd.DNS.Server.Doh` | DNS over HTTPS endpoint for ASP.NET Core, and a standalone host. |
+| `Tedd.DNS.Server.Doh` | DNS over HTTPS endpoint for ASP.NET Core, and a standalone host with HTTP/3 over QUIC. |
 | `Tedd.DNS.ZoneFiles` | Reader for zone files in BIND format: `$ORIGIN`, `$TTL`, `$GENERATE`, `$INCLUDE`, and lists of files and directories on disk with change detection. |
 | `Tedd.DNS.Core` | The wire format: reader and writer, all record types, EDNS(0), and DNSSEC primitives. The others bring it in. |
 
@@ -45,7 +45,7 @@ allocates nothing in the steady state when you supply the memory. A simple objec
 - No dependencies outside .NET and ASP.NET Core.
 - Two API levels with the same interface for all transports: "bring your own buffer" and "give me the data".
 
-The packages appear on nuget.org with the first release from the `deploy` branch.
+The packages are on nuget.org. A new `<Version>` on the `deploy` branch publishes them.
 
 ### Look up names
 
@@ -93,6 +93,15 @@ await using var client = new CachingDnsClient(new FailoverDnsClient(
 var validator = new DnssecValidator(client);
 DnssecResult result = await validator.QueryAsync("ietf.org", DnsRecordType.A);
 Console.WriteLine(result.Status);   // Secure, Insecure, Indeterminate, or Bogus
+```
+
+Resolve from the root servers, without an upstream resolver:
+
+```csharp
+// Starts at the 13 root servers of IANA, follows the delegations, and keeps a cache for each zone.
+// QNAME minimisation (RFC 9156): a root server sees only "com" of "www.example.com".
+var resolver = new RecursiveDnsClient();
+IPAddress[] addresses = await resolver.ResolveAsync("www.example.com");
 ```
 
 ### Answer requests in your own program
@@ -156,26 +165,48 @@ your lists, and shows what happens. Its logic is a set of C# scripts that you ca
 | | |
 |---|---|
 | ![Query log](site/assets/screenshots/query-log-dark.png) | ![Script editor](site/assets/screenshots/scripts-dark.png) |
+| ![Block lists with detected syntax](site/assets/screenshots/lists-dark.png) | ![Blocking settings](site/assets/screenshots/settings-blocking-dark.png) |
 | ![Local DNS records](site/assets/screenshots/local-dns-dark.png) | ![Zone files](site/assets/screenshots/zones-dark.png) |
-| ![Blocking settings](site/assets/screenshots/settings-blocking-dark.png) | ![Dashboard, light theme](site/assets/screenshots/dashboard-light.png) |
+| ![Resolution from the root servers](site/assets/screenshots/settings-resolution-dark.png) | ![Cache with grace period and quick reply](site/assets/screenshots/settings-cache-dark.png) |
+| ![DNS over HTTPS with HTTP/3](site/assets/screenshots/settings-doh-dark.png) | ![Cache flush](site/assets/screenshots/cache-flush-dark.png) |
+| ![AI access (MCP)](site/assets/screenshots/mcp-dark.png) | ![Pi-hole teleporter import](site/assets/screenshots/backup-teleporter-dark.png) |
+| ![Dashboard, light theme](site/assets/screenshots/dashboard-light.png) | |
 
 - **Blocking.** Block lists and allow lists from the internet or from files, with domains, wildcard patterns, or regular
-  expressions as entries. Each list has its own download interval, and in a cluster one server downloads a list for all
-  servers. Exact and regular-expression rules, groups of clients with their own rules, and a pause switch.
+  expressions as entries. The server reads hosts files, filter lists (Adblock Plus, AdGuard), one entry for each line,
+  or a custom regular expression; it detects the syntax from the first 1000 lines, or you select it. The add dialog
+  takes many addresses, one for each line, and can check a list before it is saved. Each list has its own download
+  interval (7 days by default), and in a cluster one server downloads a list for all servers. Exact and
+  regular-expression rules, groups of clients with their own rules, and a pause switch.
+- **Pi-hole import.** The backup page reads a Pi-hole 6 teleporter file (zip) and adds its lists, domain rules, groups,
+  and clients. The import adds and never replaces; the page shows what it adds, and what it skips, before you confirm.
+- **Resolution.** Two modes. *Upstream servers* (default): the server forwards each question to upstream resolvers over
+  UDP, TCP, DNS over TLS, or DNS over HTTPS. *From the root servers*: the server resolves each name itself, from the root
+  servers down through the delegations, so that no upstream resolver sees the questions. It uses QNAME minimisation
+  (RFC 9156), a cache for each zone, and optional DNSSEC validation from the IANA trust anchors. The root server list
+  is editable. A conditional forwarding rule with the server `root` resolves one domain from the root servers in the
+  upstream mode; scripts can use both ways in both modes.
+- **Cache.** The answers stay in memory for their TTL. After expiry, an answer stays for a grace period (one day by
+  default): if the upstream servers fail or answer SERVFAIL, the server sends the old answer with TTL 30 (RFC 8767).
+  *Quick reply* (off by default) sends a recently expired answer at once and refreshes it in the background.
+  **Tools > Cache** (with a shortcut on the dashboard) flushes all answers, or the names that match a pattern such as
+  `*.example.com`. The other servers of a cluster flush at their next poll of the store.
 - **Local DNS.** Records for the devices of your network, with zone-file import and export.
 - **Zones.** Zone files in BIND format, which you upload or write in the browser, or which the server reads from
   paths on its disk at start-up and again when a file changes. The server answers the names of a zone as its
   authority: records, wildcards, delegations, and the SOA record for a name that does not exist.
 - **Dashboard and query log.** Live statistics, search, and one-click allow or block from the log.
 - **C# scripts.** Each request runs through scripts with a request object and a response object, in the manner of
-  Varnish VCL. The built-in scripts are visible but not editable; you can clone them or turn them off. The editor is
+  Varnish VCL. The built-in scripts are visible and documented, but not editable; you can clone them or turn them off. The editor is
   Monaco. Scripts get a DNS client for forwarding, cached key-value tables and lists, timers, and start-up and
   synchronization events. The built-in scripts have the orders 5000 to 99000, in steps of 1000 or more, so that you
   can put your own scripts between them.
 - **AI assistants (MCP).** An MCP server at `/mcp` lets an AI assistant such as Claude read the statistics and the
   query log, and an administrator's assistant can also change the configuration and write, test, and install scripts.
   See [Connect an AI assistant](#connect-an-ai-assistant-mcp).
-- **Protocols.** UDP, TCP, DNS over TLS, and DNS over HTTPS, with a certificate that the server creates or that you import.
+- **Protocols.** UDP, TCP, DNS over TLS, and DNS over HTTPS (path `/dns-query`) over HTTP/1.1, HTTP/2, and HTTP/3
+  (QUIC), with a certificate that the server creates or that you import. You turn DNS over HTTPS on, and select its
+  addresses and HTTP versions, on the card **DNS over HTTPS** of **Settings > DNS**.
 - **Users.** Administrators and users, sign-in with password, authenticator app, passkey, Google, or Microsoft Entra ID.
   A user can be restricted to the data of given client addresses.
 - **Storage modules.** All configuration and data go through one module: SQLite (default), files, SQL Server,
@@ -208,6 +239,8 @@ docker run -d --name tedd-dns --restart unless-stopped \
   -v tedd-dns-data:/data ghcr.io/tedd/tedd-dns
 docker logs tedd-dns        # shows the setup key
 ```
+
+For DNS over HTTPS, also publish `-p 443:443/tcp -p 443:443/udp` (UDP for HTTP/3), and turn it on in **Settings > DNS**.
 
 **Windows** (PowerShell, with the .NET 10 SDK)
 
@@ -296,16 +329,18 @@ The tests write their data below `TEDD_DNS_TEST_ROOT`, or below the temporary fo
 | Trigger | Result |
 |---|---|
 | Push to `main` or a pull request | Build and tests on Linux and Windows, and a build and start test of the Docker images. |
-| Push to `deploy` with a new `<Version>` in `Directory.Build.props` | The five library packages go to nuget.org. |
+| Push to `deploy` | The four container images (`tedd-dns`, `tedd-dns-ui`, `tedd-dns-server`, `tedd-dns-simple`) go to `ghcr.io/tedd`, for `linux/amd64` and `linux/arm64`, with the tag `latest`. |
+| Push to `deploy` with a new `<Version>` in `Directory.Build.props` | The six library packages go to nuget.org. |
 | Push to `deploy` that changes `site/` | The project site goes to GitHub Pages. |
 
 ## Status and limits
 
-Version 0.1.0 is the first version.
+The current version is 0.2.0.
 
 - The target framework is .NET 10.
 - DNSSEC validation supports the RSA and ECDSA algorithms. Ed25519 and Ed448 are not supported.
-- The server is not a recursive resolver: it forwards to upstream resolvers.
+- The server forwards to upstream resolvers by default; it resolves from the root servers when you select that mode.
+  It is not a public authoritative server: no zone transfers, NOTIFY, or DNSSEC signing.
 - Scripts run inside the server process with full rights. Only administrators can change them.
 - The MySQL storage module is tested against MySQL 8.4, not yet against MariaDB. The PostgreSQL storage module
   compiles and passes the dialect tests, but it is not yet tested against a database server.
