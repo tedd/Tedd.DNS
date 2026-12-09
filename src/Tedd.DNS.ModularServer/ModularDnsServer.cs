@@ -79,6 +79,8 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     private volatile ScriptGeneration _generation;
     private volatile IDnsClient _client;
     private CachingDnsClient? _cache;
+    /// <summary>The options of every response cache of the server, changed in place when the configuration changes.</summary>
+    private readonly DnsCacheOptions _cacheOptions = new();
     private string _clientKey = "";
     private string _listenKey = "";
     private DnsServer? _dns;
@@ -211,8 +213,9 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
 
         string upstreams = _config.Get(DnsConfigKeys.Upstreams, DnsConfigKeys.DefaultUpstreams);
         bool cacheEnabled = _config.GetBoolean(DnsConfigKeys.CacheEnabled, true);
-        int cacheEntries = Math.Max(16, _config.GetInt32(DnsConfigKeys.CacheMaxEntries, 100_000));
-        string clientKey = $"{upstreams}|{cacheEnabled}|{cacheEntries}";
+        // The cache settings change the shared options in place: a change keeps the cached responses.
+        ApplyCacheOptions(_cacheOptions);
+        string clientKey = $"{upstreams}|{cacheEnabled}";
         if (clientKey != _clientKey)
         {
             IDnsClient replacement;
@@ -220,7 +223,7 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
             try
             {
                 replacement = CreateClient(upstreams);
-                if (cacheEnabled) replacement = cache = new CachingDnsClient(replacement, new DnsCacheOptions { MaxEntries = cacheEntries });
+                if (cacheEnabled) replacement = cache = new CachingDnsClient(replacement, _cacheOptions);
             }
             catch (Exception e) when (e is FormatException or ArgumentException)
             {
@@ -277,11 +280,22 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     internal IDnsClient GetClient(string servers)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(servers);
-        return _clients.GetOrAdd(servers.Trim(), static (text, cached) =>
+        return _clients.GetOrAdd(servers.Trim(), static (text, options) =>
         {
             IDnsClient client = CreateClient(text);
-            return cached ? new CachingDnsClient(client) : client;
-        }, _cache is not null);
+            return options is not null ? new CachingDnsClient(client, options) : client;
+        }, _cache is not null ? _cacheOptions : null);
+    }
+
+    /// <summary>Reads the cache settings into <paramref name="options"/>.</summary>
+    private void ApplyCacheOptions(DnsCacheOptions options)
+    {
+        options.MaxEntries = Math.Max(16, _config.GetInt32(DnsConfigKeys.CacheMaxEntries, 100_000));
+        options.StaleSeconds = Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheStaleSeconds, DnsConfigKeys.DefaultCacheStaleSeconds));
+        bool quickReply = _config.GetBoolean(DnsConfigKeys.CacheQuickReply, false);
+        options.QuickReplyStaleSeconds = quickReply ? Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheQuickReplySeconds, 3_600)) : 0;
+        options.RefreshAgeSeconds = quickReply ? Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheRefreshAgeSeconds, 3_600)) : 0;
+        options.CleanupSeconds = Math.Max(1, _config.GetInt64(DnsConfigKeys.CacheCleanupSeconds, 60));
     }
 
     // ----- Listeners -----

@@ -319,6 +319,11 @@ public sealed class DnsScriptResponse
     /// </summary>
     /// <param name="forwardedStatus">The status for an answer from upstream. An answer from the cache of a <see cref="CachingDnsClient"/> gets <see cref="DnsQueryStatus.Cached"/>.</param>
     /// <returns>True if a server (or the cache) gave the response.</returns>
+    /// <remarks>
+    /// With a <see cref="CachingDnsClient"/>, the cache settings apply: a quick reply answers from the cache at once and
+    /// refreshes the entry in the background, so the script continues without a wait for the upstream servers; and if
+    /// the upstream servers fail or answer "server failure", a stale response within the grace period is the answer.
+    /// </remarks>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<bool> ForwardAsync(IDnsClient client, DnsQueryStatus forwardedStatus = DnsQueryStatus.Forwarded, CancellationToken cancellationToken = default)
     {
@@ -326,13 +331,41 @@ public sealed class DnsScriptResponse
         Handled = true;
         if (client is CachingDnsClient cache)
         {
+            DnsQueryStatus cachedStatus = forwardedStatus == DnsQueryStatus.Forwarded ? DnsQueryStatus.Cached : forwardedStatus;
             int cached = cache.TryGetCached(_request.Data.Span, Buffer.Span);
             if (cached > 0)
             {
                 Length = cached;
-                Status = forwardedStatus == DnsQueryStatus.Forwarded ? DnsQueryStatus.Cached : forwardedStatus;
+                Status = cachedStatus;
                 return true;
             }
+            int length = 0;
+            try
+            {
+                length = await cache.Upstream.ForwardAsync(_request.Buffer, Buffer, cancellationToken).ConfigureAwait(false);
+            }
+            catch (DnsClientException)
+            {
+                // No upstream answer: a stale response, if the cache has one, is the answer.
+            }
+            if (length == 0 || CachingDnsClient.IsServerFailure(Buffer.Span[..length]))
+            {
+                int stale = cache.TryGetStale(_request.Data.Span, Buffer.Span);
+                if (stale > 0)
+                {
+                    Length = stale;
+                    Status = cachedStatus;
+                    return true;
+                }
+                if (length == 0)
+                {
+                    SetServerFailure();
+                    return false;
+                }
+            }
+            Length = length;
+            Status = forwardedStatus;
+            return true;
         }
         try
         {
@@ -589,6 +622,19 @@ public static class DnsConfigKeys
     public const string CacheEnabled = "cache.enabled";
     /// <summary>The maximum number of cached responses. Default 100000.</summary>
     public const string CacheMaxEntries = "cache.maxEntries";
+    /// <summary>
+    /// The grace period in seconds after a cached response expires. A query for an expired response goes upstream first;
+    /// if the upstream servers fail, the stale response is the answer. Default 86400 (one day). 0 removes responses at expiry.
+    /// </summary>
+    public const string CacheStaleSeconds = "cache.staleSeconds";
+    /// <summary>"true" or "false" (default): quick reply. Answer from the cache at once and refresh the entry in the background.</summary>
+    public const string CacheQuickReply = "cache.quickReply";
+    /// <summary>With quick reply: the longest time since expiry for an answer from the cache with a refresh. Default 3600.</summary>
+    public const string CacheQuickReplySeconds = "cache.quickReplySeconds";
+    /// <summary>With quick reply: the age in seconds at which a response that is not expired gets a refresh. Default 3600. 0 is off.</summary>
+    public const string CacheRefreshAgeSeconds = "cache.refreshAgeSeconds";
+    /// <summary>The interval in seconds of the removal of responses past their grace period. Default 60.</summary>
+    public const string CacheCleanupSeconds = "cache.cleanupSeconds";
     /// <summary>"true" (default) or "false": the query log.</summary>
     public const string LogEnabled = "log.enabled";
     /// <summary>The interval of the query log flush in seconds. Default 5.</summary>
@@ -602,4 +648,6 @@ public static class DnsConfigKeys
 
     public const string DefaultListen = "*";
     public const string DefaultUpstreams = "1.1.1.1, 1.0.0.1, 8.8.8.8";
+    /// <summary>The default of <see cref="CacheStaleSeconds"/>: one day.</summary>
+    public const long DefaultCacheStaleSeconds = 86_400;
 }

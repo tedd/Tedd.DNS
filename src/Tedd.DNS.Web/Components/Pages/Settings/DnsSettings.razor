@@ -170,12 +170,40 @@
             <Toggle Value="cacheEnabled.IsOn" ValueChanged="value => cacheEnabled.IsOn = value" Label="Answer cache">@(cacheEnabled.IsOn ? "On" : "Off")</Toggle>
         </SettingsRow>
         <SettingsRow Name="Cache size" For="cache-entries" Key="@DnsConfigKeys.CacheMaxEntries" Error="@cacheEntries.Error"
-                     Help="The largest number of answers in the cache. When the cache is full, the oldest tenth is removed. A change empties the cache.">
+                     Help="The largest number of answers in the cache. When the cache is full, the answers past their grace period are removed first, then expired answers, then others, until a tenth is free.">
             <div class="settings-inline">
                 <input id="cache-entries" class="input @(cacheEntries.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheEntries.Value" @bind:event="oninput" />
                 <span class="settings-unit">answers (16 to 10000000)</span>
             </div>
         </SettingsRow>
+        <SettingsRow Name="Grace period after expiry" For="cache-stale" Key="@DnsConfigKeys.CacheStaleSeconds" Error="@cacheStale.Error"
+                     Help="How long an expired answer stays in the cache. A question for an expired answer goes to the upstream servers first; only if they do not answer, or answer with a server failure, the old answer is sent, with a time to live of 30 seconds. 0 removes an answer when it expires. The cache is in memory, so a restart empties it.">
+            <div class="settings-inline">
+                <input id="cache-stale" class="input @(cacheStale.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheStale.Value" @bind:event="oninput" />
+                <span class="settings-unit">seconds (0 to 3155760000; 86400 is one day)</span>
+            </div>
+        </SettingsRow>
+        <SettingsRow Name="Quick reply" Key="@DnsConfigKeys.CacheQuickReply"
+                     Help="Send the answer from the cache at once, and ask the upstream servers for a new answer in the background for the next question. This applies to an answer that expired a short time ago, and to an answer that is older than the refresh age.">
+            <Toggle Value="cacheQuickReply.IsOn" ValueChanged="value => cacheQuickReply.IsOn = value" Label="Quick reply">@(cacheQuickReply.IsOn ? "On" : "Off")</Toggle>
+        </SettingsRow>
+        @if (cacheQuickReply.IsOn)
+        {
+            <SettingsRow Name="Quick reply after expiry for" For="cache-quick" Key="@DnsConfigKeys.CacheQuickReplySeconds" Error="@cacheQuick.Error"
+                         Help="The longest time since expiry for a quick reply. An answer that expired longer ago goes to the upstream servers first, as without quick reply.">
+                <div class="settings-inline">
+                    <input id="cache-quick" class="input @(cacheQuick.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheQuick.Value" @bind:event="oninput" />
+                    <span class="settings-unit">seconds (1 to 3155760000)</span>
+                </div>
+            </SettingsRow>
+            <SettingsRow Name="Refresh answers older than" For="cache-refresh-age" Key="@DnsConfigKeys.CacheRefreshAgeSeconds" Error="@cacheRefreshAge.Error"
+                         Help="An answer that is not expired but was stored longer ago than this is sent from the cache, and a new answer is fetched in the background. 0 turns this off.">
+                <div class="settings-inline">
+                    <input id="cache-refresh-age" class="input @(cacheRefreshAge.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheRefreshAge.Value" @bind:event="oninput" />
+                    <span class="settings-unit">seconds (0 to 3155760000)</span>
+                </div>
+            </SettingsRow>
+        }
         <SettingsAdvanced Title="Server behaviour" Open="@(unhandled.Error is not null || syncSeconds.Error is not null)">
             <SettingsRow Name="Request that no script handles" Key="@DnsConfigKeys.Unhandled"
                          Help="The answer when no script gave one. With the built-in script forward turned on, every request is handled, so this applies only without that script.">
@@ -244,7 +272,7 @@
     ];
 
     private SettingsDraft upstreamDraft = default!, forwardDraft = default!, limitDraft = default!, engineDraft = default!;
-    private SettingsField upstreams = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, unhandled = default!, syncSeconds = default!;
+    private SettingsField upstreams = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, cacheStale = default!, cacheQuickReply = default!, cacheQuick = default!, cacheRefreshAge = default!, unhandled = default!, syncSeconds = default!;
     private List<string> servers = [];
     private List<SettingsForwardLine> rules = [];
     private string newServer = "", homeRouter = "", homeDomain = "", homeNetwork = "";
@@ -265,6 +293,10 @@
         engineDraft = NewDraft();
         cacheEnabled = engineDraft.ServerSwitch(DnsConfigKeys.CacheEnabled, true);
         cacheEntries = engineDraft.Number(DnsConfigKeys.CacheMaxEntries, 100_000);
+        cacheStale = engineDraft.Number(DnsConfigKeys.CacheStaleSeconds, DnsConfigKeys.DefaultCacheStaleSeconds);
+        cacheQuickReply = engineDraft.ServerSwitch(DnsConfigKeys.CacheQuickReply, false);
+        cacheQuick = engineDraft.Number(DnsConfigKeys.CacheQuickReplySeconds, 3_600);
+        cacheRefreshAge = engineDraft.Number(DnsConfigKeys.CacheRefreshAgeSeconds, 3_600);
         unhandled = engineDraft.Add(DnsConfigKeys.Unhandled, raw => raw?.Trim().ToLowerInvariant() switch { "servfail" => "servfail", "drop" => "drop", _ => "refused" });
         syncSeconds = engineDraft.Number(DnsConfigKeys.SyncSeconds, 60);
         OnStoredValuesChanged();
@@ -442,10 +474,19 @@
         await SaveAsync(limitDraft, limitCount.Value == "0" ? "The rate limit is off." : "The rate limit is saved.");
     }
 
+    /// <summary>The largest cache time in the fields: 100 years in seconds.</summary>
+    private const long MaxCacheSeconds = 3_155_760_000;
+
     private async Task SaveEngineAsync()
     {
         engineDraft.ClearErrors();
         cacheEntries.RequireNumber(16, 10_000_000);
+        cacheStale.RequireNumber(0, MaxCacheSeconds);
+        if (cacheQuickReply.IsOn)
+        {
+            cacheQuick.RequireNumber(1, MaxCacheSeconds);
+            cacheRefreshAge.RequireNumber(0, MaxCacheSeconds);
+        }
         syncSeconds.RequireNumber(1, 86_400);
         if (engineDraft.HasErrors) return;
         await SaveAsync(engineDraft, "The cache and server options are saved.");
