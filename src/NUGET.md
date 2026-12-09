@@ -69,6 +69,25 @@ DnssecResult result = await validator.QueryAsync("ietf.org", DnsRecordType.A);
 Console.WriteLine(result.Status);   // Secure, Insecure, Indeterminate, or Bogus
 ```
 
+### DNS over HTTPS with HTTP/2 and HTTP/3
+
+`DohDnsClient` uses HTTP/2 by default. For HTTP/3, set the version 3.0. With the default policy
+`RequestVersionOrLower`, the client starts with HTTP/2 and changes to HTTP/3 when the server announces it in the
+header `Alt-Svc`; if HTTP/3 does not answer (for example, UDP is blocked), it goes back to HTTP/2. With
+`RequestVersionExact` it uses HTTP/3 only.
+
+```csharp
+await using var doh = new DohDnsClient(new DohClientOptions
+{
+    Endpoint = new Uri("https://cloudflare-dns.com/dns-query"),
+    HttpVersion = HttpVersion.Version30,
+});
+```
+
+HTTP/3 needs QUIC: Windows 11 or Windows Server 2022 and later, or the native library `libmsquic` on Linux and macOS.
+`DohDnsClient.IsHttp3Supported` and `DohServer.IsHttp3Supported` tell if this system has it. The packages add no
+NuGet dependency for it. With `BootstrapAddress`, the client uses HTTP/2 at most.
+
 ## Server
 
 ```
@@ -119,6 +138,23 @@ sealed class Forwarder(IDnsClient upstream) : IDnsRequestHandler
 
 Listen endpoints accept text: `"*:53"`, `"192.0.2.1"`, `"[::1]:5335"`, `"if:eth0"`, and `"tls://*:853"` with a
 certificate. `DnsCertificate` creates a self-signed certificate or loads PKCS #12 and PEM files.
+
+DNS over HTTPS (package `Tedd.DNS.Server.Doh`) serves the same handler at `/dns-query`, over HTTP/1.1, HTTP/2 and,
+if selected, HTTP/3 on the same port number over UDP. Without QUIC support or without a certificate, the server leaves
+HTTP/3 out; `DohServer.Protocols` and `DohServer.Http3Unavailable` tell it.
+
+```csharp
+var options = new DohServerOptions
+{
+    Certificate = DnsCertificate.CreateSelfSigned("dns.example"),
+    Protocols = HttpProtocols.Http1AndHttp2AndHttp3,
+};
+options.Endpoints.Add(new IPEndPoint(IPAddress.IPv6Any, 443));   // [::] takes IPv4 and IPv6
+await using var doh = new DohServer(handler, options);
+await doh.StartAsync();
+```
+
+`app.MapDnsOverHttps("/dns-query", handler)` adds the endpoint to an ASP.NET Core application instead.
 
 ## Zone files
 

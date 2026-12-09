@@ -72,6 +72,17 @@
                         <option value="@Transport.Https">HTTPS (DNS over HTTPS)</option>
                     </select>
                 </div>
+                @if (transport == Transport.Https)
+                {
+                    <div class="field">
+                        <label for="lookup-http">HTTP version</label>
+                        <select id="lookup-http" class="select" @bind="httpVersion" aria-describedby="lookup-http-hint">
+                            <option value="@Http2">HTTP/2 (HTTP/1.1 if the server has no HTTP/2)</option>
+                            <option value="@Http3" disabled="@(!DohDnsClient.IsHttp3Supported)">@(DohDnsClient.IsHttp3Supported ? "HTTP/3" : "HTTP/3 (no QUIC on this system)")</option>
+                        </select>
+                        <p class="field-hint" id="lookup-http-hint">HTTP/3 runs over QUIC (UDP). The question fails if the server has no HTTP/3.</p>
+                    </div>
+                }
             </div>
             @if (serverError is not null)
             {
@@ -127,6 +138,11 @@
                     <dd>@CodeHelp(message)</dd>
                     <dt>Server</dt>
                     <dd class="mono">@r.Server</dd>
+                    @if (r.HttpVersion is { } version)
+                    {
+                        <dt>HTTP version</dt>
+                        <dd>HTTP/@(version.Major == 1 ? "1.1" : version.Major.ToString(System.Globalization.CultureInfo.InvariantCulture))</dd>
+                    }
                     <dt>Time</dt>
                     <dd>@r.Milliseconds.ToString("0.0") ms</dd>
                     <dt>Size</dt>
@@ -183,7 +199,10 @@
         Https,
     }
 
-    private sealed record Result(string Name, string Question, string Server, DnsMessage Message, double Milliseconds, int Length, bool IsBlockedAnswer);
+    private sealed record Result(string Name, string Question, string Server, DnsMessage Message, double Milliseconds, int Length, bool IsBlockedAnswer, Version? HttpVersion);
+
+    private const string Http2 = "2", Http3 = "3";
+    private string httpVersion = Http2;
 
     private string name = "", serverText = "", serverChoice = ServerOther;
     private DnsRecordType type = DnsRecordType.A;
@@ -267,6 +286,11 @@
                 throw new FormatException("For HTTPS, enter the full address of the service. It starts with https://.");
             }
             var options = new DohClientOptions { Endpoint = endpoint, Timeout = TimeSpan.FromSeconds(TimeLimitSeconds) };
+            if (httpVersion == Http3)
+            {
+                options.HttpVersion = HttpVersion.Version30;
+                options.HttpVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+            }
             if (skipCertificateCheck)
                 options.Handler = new SocketsHttpHandler { UseProxy = false, UseCookies = false, SslOptions = { RemoteCertificateValidationCallback = static (_, _, _, _) => true } };
             return (new DohDnsClient(options), endpoint.ToString());
@@ -335,7 +359,7 @@
                 DnsMessage message = DnsMessage.Parse(buffer.AsSpan(0, length));
                 bool blocked = UseLocal && message.Answers.Any(record => record.Data is ARecordData a && a.Address.Equals(IPAddress.Any) || record.Data is AaaaRecordData aaaa && aaaa.Address.Equals(IPAddress.IPv6Any));
                 string shownName = queryName.ToString(trailingDot: false);
-                result = new Result(shownName, $"{queryName.ToString(trailingDot: true)} {type.ToMnemonic()}", label, message, milliseconds, length, blocked);
+                result = new Result(shownName, $"{queryName.ToString(trailingDot: true)} {type.ToMnemonic()}", label, message, milliseconds, length, blocked, (client as DohDnsClient)?.LastHttpVersion);
             }
         }
         catch (Exception e)

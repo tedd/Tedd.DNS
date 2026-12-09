@@ -634,6 +634,16 @@ public static class DnsConfigKeys
     public const string Listen = "server.listen";
     /// <summary>The DNS-over-HTTPS endpoints (address:port), separated like <see cref="Listen"/>. Default: none.</summary>
     public const string DohListen = "server.doh";
+    /// <summary>
+    /// "true" (default) or "false": DNS over HTTPS on the addresses of <see cref="DohListen"/>. "false" stops it and
+    /// keeps the addresses. The start-up override of the addresses turns it on for its process.
+    /// </summary>
+    public const string DohEnabled = "server.dohEnabled";
+    /// <summary>
+    /// The HTTP versions of DNS over HTTPS: "http1", "http2", "http3", separated by commas or spaces. Default
+    /// <see cref="DefaultDohProtocols"/>. HTTP/3 uses UDP on the same port number and needs QUIC support of the system.
+    /// </summary>
+    public const string DohProtocols = "server.dohProtocols";
     /// <summary>The upstream servers for <see cref="IDnsScriptHost.ForwardClient"/>. Default <see cref="DefaultUpstreams"/>.</summary>
     public const string Upstreams = "server.upstreams";
     /// <summary>
@@ -697,6 +707,7 @@ public static class DnsConfigKeys
     public const string LogRetentionDays = "log.retentionDays";
 
     public const string DefaultListen = "*";
+    public const string DefaultDohProtocols = "http1, http2";
     public const string DefaultUpstreams = "1.1.1.1, 1.0.0.1, 8.8.8.8";
     /// <summary>The value of <see cref="Resolution"/> for the upstream servers (the default).</summary>
     public const string ResolutionForward = "forward";

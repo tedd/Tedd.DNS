@@ -2,7 +2,10 @@ using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.Logging;
 using Tedd.DNS.Client.Doh;
 using Tedd.DNS.Network.Tests.Infrastructure;
 using Tedd.DNS.Server.Doh;
@@ -430,6 +433,156 @@ public sealed class DohTests
         TestNet.AssertHostAnswer(response);
         Assert.AreEqual(1, client.Hits);
         Assert.AreEqual(1, fixture.Zone.Calls);
+    }
+
+    private static void RequireHttp3()
+    {
+        if (!DohServer.IsHttp3Supported || !DohDnsClient.IsHttp3Supported)
+            Assert.Inconclusive("This system has no QUIC support (Windows 11 or Windows Server 2022 and later, or libmsquic).");
+    }
+
+    [TestMethod]
+    [DataRow(false, DisplayName = "POST over HTTP/3")]
+    [DataRow(true, DisplayName = "GET over HTTP/3")]
+    public async Task Http3_Exact_ReturnsAnswer(bool useGet)
+    {
+        RequireHttp3();
+        await using DohFixture fixture = await DohFixture.StartAsync(protocols: HttpProtocols.Http1AndHttp2AndHttp3);
+        var recorder = new RecordingHandler();
+        await using var client = new DohDnsClient(new DohClientOptions
+        {
+            Endpoint = fixture.Endpoint,
+            UseGet = useGet,
+            HttpVersion = HttpVersion.Version30,
+            HttpVersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            Handler = recorder,
+        });
+        byte[] buffer = new byte[DnsMessage.MaxLength];
+
+        for (ushort id = 0x6001; id <= 0x6003; id++)
+        {
+            int length = await client.QueryAsync(TestNet.BuildQuery("host.test", DnsRecordType.A, id), buffer);
+            DnsMessage response = DnsMessage.Parse(buffer.AsSpan(0, length));
+            Assert.AreEqual(id, response.Id);
+            TestNet.AssertHostAnswer(response);
+        }
+
+        Assert.HasCount(3, recorder.Exchanges);
+        Assert.IsTrue(recorder.Exchanges.All(e => e.ResponseVersion == HttpVersion.Version30 && e.Status == HttpStatusCode.OK));
+        Assert.AreEqual(HttpVersion.Version30, client.LastHttpVersion);
+        Assert.IsTrue(fixture.Zone.Requests.All(r => r.Protocol == DnsTransportProtocol.Https && r.Remote.Address.Equals(IPAddress.Loopback)));
+    }
+
+    [TestMethod]
+    public async Task Http3_LargeResponse_IsComplete()
+    {
+        RequireHttp3();
+        await using DohFixture fixture = await DohFixture.StartAsync(protocols: HttpProtocols.Http3);
+        await using var client = new DohDnsClient(new DohClientOptions
+        {
+            Endpoint = fixture.Endpoint,
+            HttpVersion = HttpVersion.Version30,
+            HttpVersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            Handler = new RecordingHandler(),
+        });
+
+        DnsMessage response = await client.QueryAsync("big.test", DnsRecordType.TXT);
+
+        Assert.HasCount(TestZone.BigRecordCount, response.Answers);
+        Assert.AreEqual(HttpVersion.Version30, client.LastHttpVersion);
+    }
+
+    [TestMethod]
+    public async Task Http3_ClientWithLowerPolicy_ChangesToHttp3AfterAltSvc()
+    {
+        RequireHttp3();
+        await using DohFixture fixture = await DohFixture.StartAsync(protocols: HttpProtocols.Http1AndHttp2AndHttp3);
+
+        // The server announces HTTP/3 on its HTTP/2 responses.
+        using (HttpClient http = CreateRawClient(HttpVersion.Version20))
+        {
+            using HttpResponseMessage response = await http.GetAsync(new Uri(fixture.Endpoint, "?dns=" + Base64Url.EncodeToString(TestNet.BuildQuery("host.test", DnsRecordType.A, 0))));
+            Assert.AreEqual(HttpVersion.Version20, response.Version);
+            Assert.IsTrue(response.Headers.TryGetValues("Alt-Svc", out IEnumerable<string>? altSvc));
+            Assert.Contains($"h3=\":{fixture.Endpoint.Port}\"", string.Join(",", altSvc));
+        }
+
+        var recorder = new RecordingHandler();
+        await using var client = new DohDnsClient(new DohClientOptions { Endpoint = fixture.Endpoint, HttpVersion = HttpVersion.Version30, Handler = recorder });
+        // The first query goes over HTTP/2; the client uses HTTP/3 after it read Alt-Svc.
+        for (int i = 0; i < 20 && client.LastHttpVersion != HttpVersion.Version30; i++)
+        {
+            TestNet.AssertHostAnswer(await client.QueryAsync("host.test", DnsRecordType.A));
+            if (client.LastHttpVersion != HttpVersion.Version30) await Task.Delay(50);
+        }
+
+        Assert.AreEqual(HttpVersion.Version20, recorder.Exchanges.First().ResponseVersion);
+        Assert.AreEqual(HttpVersion.Version30, client.LastHttpVersion);
+    }
+
+    [TestMethod]
+    public async Task Http3_AnnouncedButNotReachable_ClientWithLowerPolicy_UsesHttp2()
+    {
+        RequireHttp3();
+        // A UDP port that refuses: it was bound, and is free again.
+        int closedPort;
+        using (var udp = new System.Net.Sockets.UdpClient(new IPEndPoint(IPAddress.Loopback, 0))) closedPort = ((IPEndPoint)udp.Client.LocalEndPoint!).Port;
+
+        // An HTTP/2 server that announces HTTP/3 on that port.
+        WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseKestrelCore().UseKestrelHttpsConfiguration().ConfigureKestrel(kestrel =>
+            kestrel.Listen(IPAddress.Loopback, 0, listen =>
+            {
+                listen.Protocols = HttpProtocols.Http1AndHttp2;
+                listen.UseHttps(TestCertificate.Instance);
+            }));
+        await using WebApplication app = builder.Build();
+        var zone = new TestZone();
+        app.Use((context, next) =>
+        {
+            context.Response.Headers.AltSvc = $"h3=\":{closedPort}\"; ma=86400";
+            return next(context);
+        });
+        app.MapDnsOverHttps("/dns-query", zone);
+        await app.StartAsync();
+        var endpoint = new Uri(new Uri(app.Urls.Single()), "/dns-query");
+
+        var recorder = new RecordingHandler();
+        await using var client = new DohDnsClient(new DohClientOptions { Endpoint = endpoint, HttpVersion = HttpVersion.Version30, Handler = recorder });
+        for (int i = 0; i < 5; i++)
+        {
+            TestNet.AssertHostAnswer(await client.QueryAsync("host.test", DnsRecordType.A));
+            Assert.AreEqual(HttpVersion.Version20, client.LastHttpVersion);
+        }
+        Assert.AreEqual(5, zone.Calls);
+        await app.StopAsync();
+    }
+
+    [TestMethod]
+    public async Task Http3_WithoutCertificate_IsLeftOut()
+    {
+        var options = new DohServerOptions { Protocols = HttpProtocols.Http1AndHttp2AndHttp3 };
+        options.Endpoints.Add(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var server = new DohServer(new TestZone(), options);
+
+        Assert.AreEqual(HttpProtocols.Http1, server.Protocols);
+        Assert.IsNotNull(server.Http3Unavailable);
+
+        var only3 = new DohServerOptions { Protocols = HttpProtocols.Http3 };
+        only3.Endpoints.Add(new IPEndPoint(IPAddress.Loopback, 0));
+        Assert.ThrowsExactly<ArgumentException>(() => new DohServer(new TestZone(), only3));
+    }
+
+    [TestMethod]
+    public async Task Http2OnlyServer_DoesNotAnnounceHttp3()
+    {
+        await using DohFixture fixture = await DohFixture.StartAsync();
+        using HttpClient http = CreateRawClient(HttpVersion.Version20);
+
+        using HttpResponseMessage response = await http.GetAsync(new Uri(fixture.Endpoint, "?dns=" + Base64Url.EncodeToString(TestNet.BuildQuery("host.test", DnsRecordType.A, 0))));
+
+        Assert.IsFalse(response.Headers.Contains("Alt-Svc"));
     }
 
     [TestMethod]

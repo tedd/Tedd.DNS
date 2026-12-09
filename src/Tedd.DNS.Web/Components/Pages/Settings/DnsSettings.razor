@@ -1,6 +1,11 @@
 @page "/settings/dns"
 @attribute [Authorize(Policy = AppRoles.Admin)]
 @inherits SettingsPageBase
+@using Microsoft.AspNetCore.Server.Kestrel.Core
+@using Tedd.DNS.Server.Doh
+
+@inject DnsServerHost Host
+@inject SettingsSystemInfo SystemInfo
 
 <SettingsPage Title="DNS" Icon="globe" Lead="Where this server sends the questions that it cannot answer itself, which domains go to other servers, and the limits that protect the server.">
     <SettingsScriptNotice Script="forward" Effect="No question goes to the upstream servers, and the conditional forwarding has no effect, until the script is on again." />
@@ -325,6 +330,105 @@
             </SettingsRow>
         </SettingsAdvanced>
     </SettingsCard>
+
+    <SettingsCard Title="DNS over HTTPS" Icon="lock" Sub="Encrypted DNS (RFC 8484) for browsers, phones and computers, at the path /dns-query, with the certificate of the page Certificate."
+                  Dirty="dohDraft.IsDirty" Busy="Busy" ChangedElsewhere="dohDraft.ChangedElsewhere" OnSave="SaveDohAsync" OnDiscard="() => Discard(dohDraft)">
+        <Head>
+            @if (Host.Server is not { } dohServer)
+            {
+                <span class="badge badge-muted">No DNS server in this process</span>
+            }
+            else if (dohServer.DohError is not null)
+            {
+                <span class="badge badge-blocked">Does not listen</span>
+            }
+            else if (dohServer.DohUrls.Count != 0)
+            {
+                <span class="badge badge-ok">Running</span>
+            }
+            else
+            {
+                <span class="badge badge-muted">Off</span>
+            }
+        </Head>
+        <ChildContent>
+            @if (DohOverride is { } dohOverride)
+            {
+                <div class="settings-note">
+                    <div class="alert alert-warn" role="status">
+                        <Icon Name="info" />
+                        <span>The start-up setting <code>Dns:DohListen</code> of this process is <code>@dohOverride</code>. It replaces the switch and the addresses below for this process; other DNS servers on the same store use the values below.</span>
+                    </div>
+                </div>
+            }
+            <SettingsRow Name="DNS over HTTPS" Key="@DnsConfigKeys.DohEnabled"
+                         Help="On: the DNS servers of this store answer DNS questions over HTTPS on the addresses below. Off: they close these addresses and keep them for the next time. DNS over UDP, TCP and TLS is not affected by this switch.">
+                <Toggle Value="dohEnabled.IsOn" ValueChanged="SetDohEnabled" Label="DNS over HTTPS">@(dohEnabled.IsOn ? "On" : "Off")</Toggle>
+            </SettingsRow>
+            @if (dohEnabled.IsOn)
+            {
+                <SettingsRow Name="Addresses" For="doh-listen" Key="@DnsConfigKeys.DohListen" Error="@dohListen.Error">
+                    <HelpContent>
+                        The addresses and ports to listen on, separated by commas or spaces: <code>*:443</code> for all addresses of the computer, <code>192.168.1.2:443</code>, <code>[2001:db8::2]:443</code>.
+                        An address without a port gets port 443. With HTTP/3, the same port is also used for UDP; open TCP and UDP in a firewall.
+                    </HelpContent>
+                    <ChildContent>
+                        <input id="doh-listen" class="input mono @(dohListen.Error is null ? "" : "invalid")" placeholder="*:443" autocomplete="off" spellcheck="false" @bind="dohListen.Value" @bind:event="oninput" />
+                    </ChildContent>
+                </SettingsRow>
+                <SettingsRow Name="HTTP versions" Key="@DnsConfigKeys.DohProtocols" Error="@dohProtocols.Error"
+                             Help="HTTP/2 is the version that most clients use. HTTP/3 runs over QUIC (UDP): it is faster on networks with packet loss and when a device changes its network. Over HTTP/1.1 and HTTP/2, the server tells the clients that it has HTTP/3 (the header Alt-Svc).">
+                    <div class="chips" role="group" aria-label="HTTP versions">
+                        @foreach ((HttpProtocols protocol, string label) in DohVersionLabels)
+                        {
+                            <label class="check">
+                                <input type="checkbox" checked="@HasDohProtocol(protocol)" @onchange="e => SetDohProtocol(protocol, e.Value is true)" />
+                                <span>@label</span>
+                            </label>
+                        }
+                    </div>
+                    @if (HasDohProtocol(HttpProtocols.Http3) && !DohServer.IsHttp3Supported)
+                    {
+                        <p class="field-hint">This system has no QUIC support, so the DNS server of this process serves HTTP/1.1 and HTTP/2 only. HTTP/3 needs Windows 11 or Windows Server 2022 and later, or the library libmsquic on Linux and macOS.</p>
+                    }
+                </SettingsRow>
+            }
+            @if (Host.Server is { } server)
+            {
+                <SettingsRow Name="State in this process" Help="The addresses that the DNS server of this process listens on now. Each address has the path /dns-query.">
+                    @if (server.DohError is { } dohError)
+                    {
+                        <div class="alert alert-danger" role="alert">
+                            <Icon Name="alert" />
+                            <div>
+                                <strong>DNS over HTTPS did not start.</strong>
+                                <div class="settings-value">@dohError</div>
+                                <div class="muted">Usual reasons: another program uses the port, or the program has no right to open it. The other DNS listeners are not affected.</div>
+                            </div>
+                        </div>
+                    }
+                    else if (server.DohUrls.Count == 0)
+                    {
+                        <div class="muted">Off.</div>
+                    }
+                    else
+                    {
+                        <div class="chips">
+                            @foreach (string url in server.DohUrls)
+                            {
+                                <span class="badge mono">@(url.TrimEnd('/') + DataDisplay.DohPath)</span>
+                            }
+                        </div>
+                        <span class="settings-source">HTTP versions: @DohVersionText(server.DohProtocols)</span>
+                        @if (server.DohHttp3Unavailable is { } http3)
+                        {
+                            <span class="settings-source">Without HTTP/3: @http3</span>
+                        }
+                    }
+                </SettingsRow>
+            }
+        </ChildContent>
+    </SettingsCard>
 </SettingsPage>
 
 @if (homeOpen)
@@ -386,6 +490,9 @@
     private string? newRootError;
     private SettingsDraft upstreamDraft = default!, forwardDraft = default!, limitDraft = default!, engineDraft = default!;
     private SettingsField upstreams = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, cacheStale = default!, cacheQuickReply = default!, cacheQuick = default!, cacheRefreshAge = default!, unhandled = default!, syncSeconds = default!;
+    private SettingsDraft dohDraft = default!;
+    private SettingsField dohEnabled = default!, dohListen = default!, dohProtocols = default!;
+    private string dohState = "";
     private List<string> servers = [];
     private List<SettingsForwardLine> rules = [];
     private string newServer = "", homeRouter = "", homeDomain = "", homeNetwork = "";
@@ -419,7 +526,25 @@
         cacheRefreshAge = engineDraft.Number(DnsConfigKeys.CacheRefreshAgeSeconds, 3_600);
         unhandled = engineDraft.Add(DnsConfigKeys.Unhandled, raw => raw?.Trim().ToLowerInvariant() switch { "servfail" => "servfail", "drop" => "drop", _ => "refused" });
         syncSeconds = engineDraft.Number(DnsConfigKeys.SyncSeconds, 60);
+        dohDraft = NewDraft();
+        // The addresses first: a save stores them before the switch, which reads them.
+        dohListen = dohDraft.Add(DnsConfigKeys.DohListen, raw => string.Join(", ", SplitDohListen(raw)));
+        // The switch shows the effect: an absent switch is on, but without a stored address there is no DNS over HTTPS.
+        dohEnabled = dohDraft.Add(DnsConfigKeys.DohEnabled, raw =>
+            SplitDohListen(Settings.Current.GetValueOrDefault(DnsConfigKeys.DohListen)).Length != 0
+            && raw?.Trim().ToLowerInvariant() is not ("false" or "0" or "off" or "no") ? "true" : "false");
+        dohProtocols = dohDraft.Add(DnsConfigKeys.DohProtocols, raw => ModularDnsServer.FormatDohProtocols(ModularDnsServer.ParseDohProtocols(raw)));
         OnStoredValuesChanged();
+        // The state of DNS over HTTPS changes after a save and after a change by another administrator.
+        StartTimer(TimeSpan.FromSeconds(2));
+    }
+
+    protected override bool OnTick()
+    {
+        string state = DohState();
+        if (state == dohState) return false;
+        dohState = state;
+        return true;
     }
 
     private static string FormatServers(IEnumerable<string> list) => string.Join(", ", list);
@@ -677,5 +802,67 @@
         syncSeconds.RequireNumber(1, 86_400);
         if (engineDraft.HasErrors) return;
         await SaveAsync(engineDraft, "The cache and server options are saved.");
+    }
+
+    // ----- DNS over HTTPS -----
+
+    private static readonly (HttpProtocols Protocol, string Label)[] DohVersionLabels =
+        [(HttpProtocols.Http1, "HTTP/1.1"), (HttpProtocols.Http2, "HTTP/2"), (HttpProtocols.Http3, "HTTP/3")];
+
+    private static string[] SplitDohListen(string? text) =>
+        (text ?? "").Split([',', ' ', ';', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    /// <summary>The start-up setting that replaces the switch and the addresses for this process, or null.</summary>
+    private string? DohOverride => Host.IsEnabled && SystemInfo.Setting("Dns:DohListen", "") is { Length: > 0 } value ? value : null;
+
+    private string DohState() => Host.Server is { } server
+        ? $"{string.Join(",", server.DohUrls)}|{server.DohError}|{server.DohProtocols}|{server.DohHttp3Unavailable}"
+        : "";
+
+    private static string DohVersionText(HttpProtocols protocols) =>
+        string.Join(", ", DohVersionLabels.Where(v => protocols.HasFlag(v.Protocol)).Select(v => v.Label));
+
+    // An empty field means that the user removed the last version; the save asks for one.
+    private bool HasDohProtocol(HttpProtocols protocol) =>
+        dohProtocols.Value.Length != 0 && ModularDnsServer.ParseDohProtocols(dohProtocols.Value).HasFlag(protocol);
+
+    private void SetDohProtocol(HttpProtocols protocol, bool on)
+    {
+        HttpProtocols protocols = DohVersionLabels.Select(v => v.Protocol).Where(HasDohProtocol).Aggregate(HttpProtocols.None, (all, p) => all | p);
+        protocols = on ? protocols | protocol : protocols & ~protocol;
+        dohProtocols.Value = ModularDnsServer.FormatDohProtocols(protocols);
+        dohProtocols.Error = null;
+    }
+
+    private void SetDohEnabled(bool on)
+    {
+        dohEnabled.IsOn = on;
+        // The usual address, so that one switch is enough for a first start.
+        if (on && dohListen.Value.Length == 0) dohListen.Value = "*:443";
+    }
+
+    private async Task SaveDohAsync()
+    {
+        dohDraft.ClearErrors();
+        string[] entries = SplitDohListen(dohListen.Value);
+        if (dohEnabled.IsOn && entries.Length == 0) dohListen.Error = "Enter at least one address, for example *:443.";
+        foreach (string entry in entries)
+        {
+            try
+            {
+                _ = ModularDnsServer.ParseDohEndPoints(entry).ToList();
+            }
+            catch (FormatException e)
+            {
+                dohListen.Error = e.Message + " Use the forms *:443, 192.168.1.2:443, or [2001:db8::2]:443.";
+                break;
+            }
+        }
+        if (dohListen.Error is null) dohListen.Value = string.Join(", ", entries);
+        if (dohProtocols.Value.Length == 0) dohProtocols.Error = "Select at least one HTTP version.";
+        if (dohDraft.HasErrors) return;
+        bool saved = await SaveAsync(dohDraft, dohEnabled.IsOn ? "DNS over HTTPS is saved and on." : "DNS over HTTPS is off.");
+        if (saved && Host.Server?.DohError is { } error) Toasts.Error("DNS over HTTPS did not start: " + error);
+        dohState = DohState();
     }
 }

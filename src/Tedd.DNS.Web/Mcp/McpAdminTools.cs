@@ -38,6 +38,8 @@ public sealed class McpAdminTools(McpData data, ScriptService scripts, McpScript
             Listening = server?.LocalEndPoints.Select(e => e.ToString()),
             ListenerError = server?.ListenerError,
             DnsOverHttps = server?.DohUrls,
+            DnsOverHttpsVersions = server is null ? null : ModularDnsServer.FormatDohProtocols(server.DohProtocols),
+            DnsOverHttpsError = server?.DohError,
             Statistics = statistics is null ? null : new
             {
                 statistics.Requests,

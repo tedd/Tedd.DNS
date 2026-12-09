@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Security;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Tedd.DNS.Client.Doh;
+using Tedd.DNS.Server.Doh;
 using static Tedd.DNS.ModularServer.Tests.TestHost;
 
 namespace Tedd.DNS.ModularServer.Tests;
@@ -129,6 +131,108 @@ public sealed class ListenerTests
         await server.PollAsync();
         Assert.AreEqual("10.5.5.5", AddressOf(await AskAsync(server, "c.example.org")), "An invalid server list keeps the previous servers.");
         Assert.AreEqual(2, second.Requests);
+    }
+
+    [TestMethod]
+    public async Task DohSwitchAndVersions_FollowTheStore_WithoutARestartOfTheDnsListeners()
+    {
+        await using var upstream = new Upstream();
+        var io = new MemoryIoModule();
+        await io.SetConfigAsync(DnsConfigKeys.Upstreams, upstream.EndPoint.ToString());
+        await ModularDnsServer.InstallDefaultScriptAsync(io);
+        await io.SetConfigAsync(DnsConfigKeys.DohListen, "127.0.0.1:0");
+        await using var server = new ModularDnsServer(io, new ModularDnsServerOptions
+        {
+            ListenOverride = "udp://127.0.0.1:0",
+            SyncIntervalOverride = TimeSpan.FromHours(1),
+        });
+        await server.StartAsync();
+        Assert.IsNull(server.DohError, server.DohError);
+        Assert.HasCount(1, server.DohUrls, "An absent switch is on, so present installations keep DNS over HTTPS.");
+        Assert.AreEqual(HttpProtocols.Http1AndHttp2, server.DohProtocols);
+        IPEndPoint udp = server.LocalEndPoints.Single();
+
+        await io.SetConfigAsync(DnsConfigKeys.DohEnabled, "false");
+        await server.PollAsync();
+        Assert.IsEmpty(server.DohUrls);
+        Assert.AreEqual(HttpProtocols.None, server.DohProtocols);
+        Assert.AreEqual(udp, server.LocalEndPoints.Single(), "A change of DNS over HTTPS leaves the DNS listeners open.");
+
+        await io.SetConfigAsync(DnsConfigKeys.DohEnabled, "true");
+        await io.SetConfigAsync(DnsConfigKeys.DohProtocols, "http2, http3");
+        await server.PollAsync();
+        Assert.IsNull(server.DohError, server.DohError);
+        Assert.HasCount(1, server.DohUrls);
+        if (DohServer.IsHttp3Supported)
+        {
+            Assert.AreEqual(HttpProtocols.Http2 | HttpProtocols.Http3, server.DohProtocols);
+            Assert.IsNull(server.DohHttp3Unavailable);
+        }
+        else
+        {
+            Assert.AreEqual(HttpProtocols.Http2, server.DohProtocols);
+            Assert.IsNotNull(server.DohHttp3Unavailable);
+        }
+        Assert.AreEqual(udp, server.LocalEndPoints.Single());
+
+        string url = server.DohUrls.Single().TrimEnd('/') + "/dns-query";
+        var handler = new SocketsHttpHandler { SslOptions = { RemoteCertificateValidationCallback = (_, _, _, _) => true } };
+        await using var doh = new DohDnsClient(new DohClientOptions { Endpoint = new Uri(url), Handler = handler, HttpVersionPolicy = HttpVersionPolicy.RequestVersionExact });
+        Assert.AreEqual("10.5.5.5", AddressOf(await doh.QueryAsync("doh.example.org", DnsRecordType.A)));
+        Assert.AreEqual(HttpVersion.Version20, doh.LastHttpVersion);
+    }
+
+    [TestMethod]
+    public async Task DohFailure_IsReportedOnItsOwn_AndTheDnsListenersStayOpen()
+    {
+        using var blocker = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        blocker.Start();
+        var io = new MemoryIoModule();
+        await ModularDnsServer.InstallDefaultScriptAsync(io);
+        await io.SetConfigAsync(DnsConfigKeys.DohListen, blocker.LocalEndpoint.ToString());
+        await using var server = new ModularDnsServer(io, new ModularDnsServerOptions
+        {
+            ListenOverride = "udp://127.0.0.1:0",
+            SyncIntervalOverride = TimeSpan.FromHours(1),
+        });
+        await server.StartAsync();
+
+        Assert.IsNotNull(server.DohError);
+        Assert.IsEmpty(server.DohUrls);
+        Assert.IsNull(server.ListenerError, server.ListenerError);
+        Assert.HasCount(1, server.LocalEndPoints);
+
+        // A new address starts DNS over HTTPS and removes the error.
+        await io.SetConfigAsync(DnsConfigKeys.DohListen, "127.0.0.1:0");
+        await server.PollAsync();
+        Assert.IsNull(server.DohError, server.DohError);
+        Assert.HasCount(1, server.DohUrls);
+    }
+
+    [TestMethod]
+    [DataRow(null, HttpProtocols.Http1AndHttp2)]
+    [DataRow("", HttpProtocols.Http1AndHttp2)]
+    [DataRow("nonsense", HttpProtocols.Http1AndHttp2)]
+    [DataRow("http3", HttpProtocols.Http3)]
+    [DataRow("h2 h3", HttpProtocols.Http2 | HttpProtocols.Http3)]
+    [DataRow("HTTP1, http2, http3", HttpProtocols.Http1AndHttp2AndHttp3)]
+    public void DohProtocols_AreRead(string? text, HttpProtocols expected)
+    {
+        Assert.AreEqual(expected, ModularDnsServer.ParseDohProtocols(text));
+        Assert.AreEqual(expected, ModularDnsServer.ParseDohProtocols(ModularDnsServer.FormatDohProtocols(expected)));
+    }
+
+    [TestMethod]
+    public void DohEndPoints_AreRead()
+    {
+        Assert.AreEqual(new IPEndPoint(IPAddress.IPv6Any, 443), ModularDnsServer.ParseDohEndPoints("*").Single(), "One dual-mode socket for IPv4 and IPv6.");
+        Assert.AreEqual(new IPEndPoint(IPAddress.IPv6Any, 8443), ModularDnsServer.ParseDohEndPoints("*:8443").Single());
+        Assert.AreEqual(new IPEndPoint(IPAddress.Parse("192.0.2.1"), 443), ModularDnsServer.ParseDohEndPoints("192.0.2.1").Single());
+        Assert.AreEqual(new IPEndPoint(IPAddress.Parse("2001:db8::1"), 8443), ModularDnsServer.ParseDohEndPoints("[2001:db8::1]:8443").Single());
+        Assert.AreEqual(new IPEndPoint(IPAddress.Parse("2001:db8::1"), 443), ModularDnsServer.ParseDohEndPoints("2001:db8::1").Single());
+        Assert.ThrowsExactly<FormatException>(() => ModularDnsServer.ParseDohEndPoints("*:x").ToArray());
+        Assert.ThrowsExactly<FormatException>(() => ModularDnsServer.ParseDohEndPoints("*:70000").ToArray());
+        Assert.ThrowsExactly<FormatException>(() => ModularDnsServer.ParseDohEndPoints("dns.example").ToArray());
     }
 
     [TestMethod]

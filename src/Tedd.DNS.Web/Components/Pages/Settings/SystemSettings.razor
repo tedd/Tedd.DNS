@@ -123,8 +123,12 @@
                     }
                     <span class="settings-source">@ListenSource("Dns:Listen", DnsConfigKeys.Listen, DnsConfigKeys.DefaultListen)</span>
                 </SettingsRow>
-                <SettingsRow Name="DNS over HTTPS" Help="The addresses for DNS over HTTPS. They use the stored certificate.">
-                    @if (server.DohUrls.Count == 0)
+                <SettingsRow Name="DNS over HTTPS" Help="The addresses for DNS over HTTPS. They use the stored certificate. The page DNS turns DNS over HTTPS on and off, and sets its addresses and HTTP versions.">
+                    @if (server.DohError is { } dohError)
+                    {
+                        <div class="field-error" role="alert">DNS over HTTPS did not start: @dohError</div>
+                    }
+                    else if (server.DohUrls.Count == 0)
                     {
                         <div class="muted">Off.</div>
                     }
@@ -142,7 +146,8 @@
                 <div class="settings-note">
                     <p class="muted">
                         The listen addresses are the keys <code>@DnsConfigKeys.Listen</code> and <code>@DnsConfigKeys.DohListen</code> of the store. All DNS servers on the store use them, and a change starts the listeners again at once.
-                        A wrong value stops all DNS answers, so this page does not edit them; an administrator who knows the format changes them on the page <a href="settings/all">All settings</a>.
+                        A wrong value of <code>@DnsConfigKeys.Listen</code> stops all DNS answers, so no page edits it; an administrator who knows the format changes it on the page <a href="settings/all">All settings</a>.
+                        DNS over HTTPS has its own card on the page <a href="settings/dns">DNS</a>; a failure there does not affect the other listeners.
                         The start-up settings <code>Dns:Listen</code> and <code>Dns:DohListen</code> replace them for one process.
                     </p>
                 </div>

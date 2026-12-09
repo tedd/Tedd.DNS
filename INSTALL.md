@@ -28,6 +28,7 @@ Ports:
 |---|---|---|
 | 53 | UDP and TCP | DNS |
 | 853 | TCP | DNS over TLS (off until you add a `tls://` listen endpoint) |
+| 443 | TCP, and UDP for HTTP/3 | DNS over HTTPS (off until you turn it on in **Settings > DNS**) |
 | 5380 | TCP | Web interface, HTTP |
 | 5381 | TCP | Web interface, HTTPS with the certificate of the store (self-signed at first) |
 
@@ -275,6 +276,8 @@ The log shows the setup key. Continue with the [first-time setup](#first-time-se
 - The store is `/data/tedd-dns.db` on the volume `tedd-dns-data`. The process runs as the user `app` (UID 1654), not
   as root. If you mount a host folder in place of a named volume, give it to that user: `sudo chown 1654 /srv/tedd-dns`.
 - For DNS over TLS, add `-p 853:853` and a `tls://*:853` listen endpoint in **Settings > System**.
+- For DNS over HTTPS, add `-p 443:443/tcp -p 443:443/udp` (UDP for HTTP/3) and turn it on in **Settings > DNS**,
+  card **DNS over HTTPS**. The image contains `libmsquic`, which HTTP/3 needs on Linux.
 - For [zone files on disk](#zone-files-on-disk), mount the folder into the container, for example
   `-v /srv/zones:/zones:ro`, and give the path `/zones` on the page **Zones**.
 
@@ -422,7 +425,7 @@ Each value can be a command-line argument (`--Dns:Listen=...`), an environment v
 | `TEDD_DNS_SETUP_KEY` or `SetupKey` | a random key in the log | The key for the first-time setup. |
 | `Dns:Enabled` | `true` | `false`: this process is the web interface only, and other processes are the DNS servers. |
 | `Dns:Listen` | the stored value, at first `*` | DNS listen endpoints for this process. See below. |
-| `Dns:DohListen` | the stored value, at first none | DNS over HTTPS endpoints for this process (`address:port`). |
+| `Dns:DohListen` | the stored value, at first none | DNS over HTTPS endpoints for this process (`address:port`). It also turns DNS over HTTPS on for this process. |
 | `Dns:NodeName` | the computer name | The name of this server in a cluster. |
 | `Ui:HttpPort` | `5380` | HTTP port of the web interface. `0` turns it off. |
 | `Ui:HttpsPort` | `5381` | HTTPS port of the web interface. `0` turns it off. |
@@ -462,6 +465,23 @@ A list with commas between the entries.
 | `tls://*:853` | DNS over TLS with the certificate of the store. |
 
 Do not use port 5353: multicast DNS owns it.
+
+### DNS over HTTPS
+
+The card **DNS over HTTPS** on the page **Settings > DNS** turns it on and off, and sets its addresses and HTTP
+versions. It answers at the path `/dns-query` with the certificate of the store. A failure (for example, a port in
+use) stops DNS over HTTPS only; the other listeners stay open.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `server.dohEnabled` | `true` | `false` closes the addresses and keeps them. |
+| `server.doh` | none | `*:443`, `192.168.1.2:443`, `[fd00::2]:443`; port 443 without a port. `*` is one socket for IPv4 and IPv6. |
+| `server.dohProtocols` | `http1, http2` | Any of `http1`, `http2`, `http3`. |
+
+HTTP/3 runs over QUIC on the same port number over UDP; open that UDP port in a firewall. The HTTP/1.1 and HTTP/2
+responses announce it in the header `Alt-Svc`. QUIC needs Windows 11 or Windows Server 2022 and later, or the
+library `libmsquic` on Linux and macOS (package `libmsquic` from packages.microsoft.com; the Docker image has it).
+Without QUIC, the server serves HTTP/1.1 and HTTP/2 and shows the reason on the card.
 
 ### Storage modules
 

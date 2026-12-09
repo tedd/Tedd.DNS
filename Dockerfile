@@ -23,8 +23,31 @@ RUN dotnet publish src/Tedd.DNS.Web/Tedd.DNS.Web.csproj -c Release -a $TARGETARC
  && dotnet publish src/Tedd.DNS.SimpleDnsServer/Tedd.DNS.SimpleDnsServer.csproj -c Release -a $TARGETARCH --self-contained false -o /out/simple \
  && mkdir -p /out/data
 
+# ---- QUIC library for HTTP/3 (DNS over HTTPS) ----
+# The base image has no libmsquic, and .NET needs it for QUIC on Linux. This stage downloads libmsquic and its
+# dependency libnuma1 for the target architecture, from packages.microsoft.com and the Ubuntu archive of the base
+# image's release, and extracts them. It runs on the platform of the build computer, like the build. The SDK image and
+# the runtime image are the same Ubuntu release.
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:${DOTNET_VERSION} AS msquic
+ARG TARGETARCH
+RUN set -e; . /etc/os-release; \
+    if [ "$TARGETARCH" = amd64 ]; then archive=http://archive.ubuntu.com/ubuntu; else archive=http://ports.ubuntu.com/ubuntu-ports; fi; \
+    curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o /usr/share/keyrings/microsoft-prod.asc; \
+    { echo "deb [arch=$TARGETARCH signed-by=/usr/share/keyrings/microsoft-prod.asc] https://packages.microsoft.com/$ID/$VERSION_ID/prod $VERSION_CODENAME main"; \
+      echo "deb [arch=$TARGETARCH signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] $archive $VERSION_CODENAME main"; } > /tmp/target.list; \
+    dpkg --add-architecture "$TARGETARCH"; \
+    sources="-o Dir::Etc::sourcelist=/tmp/target.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0"; \
+    apt-get update $sources; \
+    mkdir -p /tmp/debs /out/root; cd /tmp/debs; \
+    apt-get download $sources "libmsquic:$TARGETARCH" "libnuma1:$TARGETARCH"; \
+    for deb in /tmp/debs/*.deb; do dpkg-deb -x "$deb" /out/root; done; \
+    rm -f /out/root/usr/lib/*/libmsquic.lttng.so*; \
+    ls -l /out/root/usr/lib/*/
+
 # ---- Common runtime base ----
 FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION} AS runtime
+# libmsquic and libnuma, in the library folder of the architecture, which the loader searches without ldconfig.
+COPY --from=msquic /out/root/usr/lib/ /usr/lib/
 # The base image sets ASPNETCORE_HTTP_PORTS=8080. Empty, the web interface uses its own ports (Ui:HttpPort, Ui:HttpsPort).
 ENV ASPNETCORE_HTTP_PORTS="" \
     DOTNET_NOLOGO=1
@@ -51,7 +74,8 @@ FROM runtime AS server
 COPY --from=build /out/server .
 ENV TEDD_DNS_MODULE=sqlite \
     TEDD_DNS_CONFIG=/data/tedd-dns.db
-EXPOSE 53/udp 53/tcp 853/tcp
+# DNS (UDP and TCP), DNS over TLS, DNS over HTTPS (TCP, and UDP for HTTP/3). DNS over TLS and HTTPS are off until configured.
+EXPOSE 53/udp 53/tcp 853/tcp 443/tcp 443/udp
 ENTRYPOINT ["dotnet", "Tedd.DNS.ModularServer.Host.dll"]
 
 # ---- ui: the web interface without a DNS server ----
@@ -72,6 +96,7 @@ FROM runtime AS web
 COPY --from=build /out/web .
 ENV TEDD_DNS_MODULE=sqlite \
     TEDD_DNS_CONFIG=/data/tedd-dns.db
-# DNS (UDP and TCP), DNS over TLS, web interface over HTTP and over HTTPS.
-EXPOSE 53/udp 53/tcp 853/tcp 5380/tcp 5381/tcp
+# DNS (UDP and TCP), DNS over TLS, DNS over HTTPS (TCP, and UDP for HTTP/3), web interface over HTTP and over HTTPS.
+# DNS over TLS and DNS over HTTPS are off until configured.
+EXPOSE 53/udp 53/tcp 853/tcp 443/tcp 443/udp 5380/tcp 5381/tcp
 ENTRYPOINT ["dotnet", "Tedd.DNS.Web.dll"]

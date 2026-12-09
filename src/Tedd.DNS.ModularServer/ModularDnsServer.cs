@@ -3,6 +3,7 @@ using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography.X509Certificates;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Tedd.DNS.Client;
@@ -107,6 +108,7 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     /// <summary>The last value of <see cref="DnsConfigKeys.CacheFlush"/> that this server read, or null before the first read.</summary>
     private string? _cacheFlush;
     private string _listenKey = "";
+    private string _dohKey = "";
     private DnsServer? _dns;
     private DohServer? _doh;
     private Task? _pollLoop;
@@ -189,8 +191,17 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
     public IReadOnlyList<IPEndPoint> LocalEndPoints => _dns?.LocalEndPoints ?? [];
     /// <summary>The bound DNS-over-HTTPS URLs.</summary>
     public IReadOnlyCollection<string> DohUrls => _doh is null ? [] : [.. _doh.Urls];
-    /// <summary>The reason of the last listener failure, or null. A failed listener does not stop the server: the scripts, the timers, and the synchronization still run.</summary>
+    /// <summary>The HTTP versions that DNS over HTTPS accepts now, or <see cref="HttpProtocols.None"/> if it is off.</summary>
+    public HttpProtocols DohProtocols => _doh?.Protocols ?? HttpProtocols.None;
+    /// <summary>Why DNS over HTTPS runs without HTTP/3 although <see cref="DnsConfigKeys.DohProtocols"/> asks for it, or null.</summary>
+    public string? DohHttp3Unavailable => _doh?.Http3Unavailable;
+    /// <summary>
+    /// The reason of the last failure of the DNS listeners (UDP, TCP, TLS), or null. A failed listener does not stop the
+    /// server: the scripts, the timers, and the synchronization still run.
+    /// </summary>
     public string? ListenerError { get; private set; }
+    /// <summary>The reason of the last failure of DNS over HTTPS, or null. It has no effect on the other listeners.</summary>
+    public string? DohError { get; private set; }
 
     internal ServerConfig ConfigStore => _config;
     internal QueryLogWriter QueryLog => _log;
@@ -344,11 +355,19 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         }
         _cacheFlush = flush;
 
-        string listenKey = $"{_options.ListenOverride ?? _config.Get(DnsConfigKeys.Listen, DnsConfigKeys.DefaultListen)}|{_options.DohListenOverride ?? _config.Get(DnsConfigKeys.DohListen, "")}";
-        if (startListeners && _options.StartListeners && listenKey != _listenKey)
+        if (startListeners && _options.StartListeners)
         {
-            await StopListenersAsync().ConfigureAwait(false);
-            await StartListenersAsync(cancellationToken).ConfigureAwait(false);
+            // The two kinds of listener start again on their own: a change of DNS over HTTPS does not interrupt port 53.
+            if (DnsListenText() != _listenKey)
+            {
+                await StopDnsListenersAsync().ConfigureAwait(false);
+                await StartDnsListenersAsync(cancellationToken).ConfigureAwait(false);
+            }
+            if (DohKey() != _dohKey)
+            {
+                await StopDohAsync().ConfigureAwait(false);
+                await StartDohAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -496,81 +515,157 @@ public sealed class ModularDnsServer : IDnsRequestHandler, IAsyncDisposable
         return colon >= 0 && colon == endPoint.LastIndexOf(':');
     }
 
+    private string DnsListenText() => _options.ListenOverride ?? _config.Get(DnsConfigKeys.Listen, DnsConfigKeys.DefaultListen);
+
+    /// <summary>The addresses of DNS over HTTPS, or an empty text if it is off.</summary>
+    private string DohListenText()
+    {
+        // The start-up override is a decision for this process, so it applies even if the store turns DNS over HTTPS off.
+        if (_options.DohListenOverride is { } overridden) return overridden;
+        return _config.GetBoolean(DnsConfigKeys.DohEnabled, true) ? _config.Get(DnsConfigKeys.DohListen, "") : "";
+    }
+
+    private string DohKey() => $"{DohListenText()}|{ParseDohProtocols(_config.Get(DnsConfigKeys.DohProtocols, DnsConfigKeys.DefaultDohProtocols))}";
+
+    /// <summary>
+    /// Reads the HTTP versions of <see cref="DnsConfigKeys.DohProtocols"/>: "http1", "http2", "http3" (also "h1", "h2",
+    /// "h3", "1.1", "2", "3"). A text without a known version gives the default, HTTP/1.1 and HTTP/2.
+    /// </summary>
+    public static HttpProtocols ParseDohProtocols(string? text)
+    {
+        var protocols = HttpProtocols.None;
+        foreach (string entry in SplitList(text ?? ""))
+        {
+            protocols |= entry.ToLowerInvariant() switch
+            {
+                "http1" or "http/1.1" or "1.1" or "1" or "h1" => HttpProtocols.Http1,
+                "http2" or "http/2" or "2" or "h2" => HttpProtocols.Http2,
+                "http3" or "http/3" or "3" or "h3" => HttpProtocols.Http3,
+                _ => HttpProtocols.None,
+            };
+        }
+        return protocols == HttpProtocols.None ? HttpProtocols.Http1AndHttp2 : protocols;
+    }
+
+    /// <summary>The normal form of a set of HTTP versions for <see cref="DnsConfigKeys.DohProtocols"/>, for example "http1, http2, http3".</summary>
+    public static string FormatDohProtocols(HttpProtocols protocols)
+    {
+        var parts = new List<string>(3);
+        if (protocols.HasFlag(HttpProtocols.Http1)) parts.Add("http1");
+        if (protocols.HasFlag(HttpProtocols.Http2)) parts.Add("http2");
+        if (protocols.HasFlag(HttpProtocols.Http3)) parts.Add("http3");
+        return string.Join(", ", parts);
+    }
+
     private async Task StartListenersAsync(CancellationToken cancellationToken)
     {
-        string listen = _options.ListenOverride ?? _config.Get(DnsConfigKeys.Listen, DnsConfigKeys.DefaultListen);
-        string dohListen = _options.DohListenOverride ?? _config.Get(DnsConfigKeys.DohListen, "");
-        _listenKey = $"{listen}|{dohListen}";
-        ListenerError = null;
-        try
-        {
-            string[] specs = SplitList(listen);
-            string[] dohSpecs = SplitList(dohListen);
-            bool needsCertificate = dohSpecs.Length != 0 || specs.Any(s => s.StartsWith("tls://", StringComparison.OrdinalIgnoreCase) || s.StartsWith("dot://", StringComparison.OrdinalIgnoreCase));
-            X509Certificate2? certificate = null;
-            X509Certificate2Collection? chain = null;
-            if (needsCertificate) (certificate, chain) = await GetCertificateAsync(cancellationToken).ConfigureAwait(false);
-
-            if (specs.Length != 0)
-            {
-                var options = new DnsServerOptions { ErrorHandler = (e, where) => _logger.LogWarning("DNS listener: {Where}: {Error}", where, e.Message) };
-                foreach (string spec in specs) options.Endpoints.AddRange(DnsListenEndpoint.Parse(spec, certificate, chain));
-                var dns = new DnsServer(this, options);
-                dns.Start();
-                _dns = dns;
-                _logger.LogInformation("DNS listeners: {Endpoints}", string.Join(", ", dns.LocalEndPoints));
-            }
-            if (dohSpecs.Length != 0)
-            {
-                var options = new DohServerOptions { Certificate = certificate, CertificateChain = chain };
-                foreach (string spec in dohSpecs)
-                {
-                    if (spec == "*" || spec.StartsWith("*:", StringComparison.Ordinal))
-                    {
-                        int port = spec.Length > 2 ? int.Parse(spec[2..]) : 443;
-                        options.Endpoints.Add(new IPEndPoint(IPAddress.Any, port));
-                        options.Endpoints.Add(new IPEndPoint(IPAddress.IPv6Any, port));
-                    }
-                    else
-                    {
-                        // An address without a port gets port 443. The explicit port 0 lets the operating system select the port.
-                        IPEndPoint endPoint = IPEndPoint.Parse(spec);
-                        options.Endpoints.Add(HasPort(spec) ? endPoint : new IPEndPoint(endPoint.Address, 443));
-                    }
-                }
-                var doh = new DohServer(this, options);
-                await doh.StartAsync(cancellationToken).ConfigureAwait(false);
-                _doh = doh;
-                _logger.LogInformation("DNS over HTTPS listeners: {Urls}", string.Join(", ", doh.Urls));
-            }
-        }
-        catch (Exception e) when (e is DnsBindException or FormatException or IOException or System.Net.Sockets.SocketException or ArgumentException)
-        {
-            ListenerError = e.Message;
-            _logger.LogError("The listeners did not start: {Reason}", e.Message);
-            await StopListenersAsync().ConfigureAwait(false);
-            ListenerError = e.Message;
-        }
+        await StartDnsListenersAsync(cancellationToken).ConfigureAwait(false);
+        await StartDohAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async Task StopListenersAsync()
     {
-        DnsServer? dns = Interlocked.Exchange(ref _dns, null);
-        DohServer? doh = Interlocked.Exchange(ref _doh, null);
-        if (dns is not null) await dns.DisposeAsync().ConfigureAwait(false);
-        if (doh is not null)
+        await StopDnsListenersAsync().ConfigureAwait(false);
+        await StopDohAsync().ConfigureAwait(false);
+    }
+
+    private async Task StartDnsListenersAsync(CancellationToken cancellationToken)
+    {
+        string listen = DnsListenText();
+        _listenKey = listen;
+        ListenerError = null;
+        try
         {
-            try
-            {
-                await doh.StopAsync().ConfigureAwait(false);
-            }
-            finally
-            {
-                await doh.DisposeAsync().ConfigureAwait(false);
-            }
+            string[] specs = SplitList(listen);
+            if (specs.Length == 0) return;
+            bool needsCertificate = specs.Any(s => s.StartsWith("tls://", StringComparison.OrdinalIgnoreCase) || s.StartsWith("dot://", StringComparison.OrdinalIgnoreCase));
+            X509Certificate2? certificate = null;
+            X509Certificate2Collection? chain = null;
+            if (needsCertificate) (certificate, chain) = await GetCertificateAsync(cancellationToken).ConfigureAwait(false);
+
+            var options = new DnsServerOptions { ErrorHandler = (e, where) => _logger.LogWarning("DNS listener: {Where}: {Error}", where, e.Message) };
+            foreach (string spec in specs) options.Endpoints.AddRange(DnsListenEndpoint.Parse(spec, certificate, chain));
+            var dns = new DnsServer(this, options);
+            dns.Start();
+            _dns = dns;
+            _logger.LogInformation("DNS listeners: {Endpoints}", string.Join(", ", dns.LocalEndPoints));
+        }
+        catch (Exception e) when (e is DnsBindException or FormatException or IOException or System.Net.Sockets.SocketException or ArgumentException)
+        {
+            _logger.LogError("The DNS listeners did not start: {Reason}", e.Message);
+            await StopDnsListenersAsync().ConfigureAwait(false);
+            ListenerError = e.Message;
         }
     }
 
+    /// <summary>The end points of one entry of <see cref="DnsConfigKeys.DohListen"/>: "*", "*:port", "address", or "address:port".</summary>
+    public static IEnumerable<IPEndPoint> ParseDohEndPoints(string spec)
+    {
+        if (spec == "*" || spec.StartsWith("*:", StringComparison.Ordinal))
+        {
+            int port = 443;
+            if (spec.Length > 2 && (!int.TryParse(spec.AsSpan(2), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out port) || port > IPEndPoint.MaxPort))
+                throw new FormatException($"The DNS over HTTPS address '{spec}' has no valid port.");
+            // One dual-mode socket on [::] takes IPv4 and IPv6, as Kestrel does for "any address". A second socket on
+            // 0.0.0.0 conflicts with it on Linux (address already in use), for TCP and for QUIC.
+            return [new IPEndPoint(System.Net.Sockets.Socket.OSSupportsIPv6 ? IPAddress.IPv6Any : IPAddress.Any, port)];
+        }
+        // An address without a port gets port 443. The explicit port 0 lets the operating system select the port.
+        if (!IPEndPoint.TryParse(spec, out IPEndPoint? endPoint)) throw new FormatException($"The DNS over HTTPS address '{spec}' is not an IP address with an optional port.");
+        return [HasPort(spec) ? endPoint : new IPEndPoint(endPoint.Address, 443)];
+    }
+
+    private async Task StartDohAsync(CancellationToken cancellationToken)
+    {
+        _dohKey = DohKey();
+        DohError = null;
+        string[] dohSpecs = SplitList(DohListenText());
+        if (dohSpecs.Length == 0) return;
+        DohServer? doh = null;
+        try
+        {
+            (X509Certificate2 certificate, X509Certificate2Collection chain) = await GetCertificateAsync(cancellationToken).ConfigureAwait(false);
+            var options = new DohServerOptions
+            {
+                Certificate = certificate,
+                CertificateChain = chain,
+                Protocols = ParseDohProtocols(_config.Get(DnsConfigKeys.DohProtocols, DnsConfigKeys.DefaultDohProtocols)),
+            };
+            foreach (string spec in dohSpecs) options.Endpoints.AddRange(ParseDohEndPoints(spec));
+            doh = new DohServer(this, options);
+            await doh.StartAsync(cancellationToken).ConfigureAwait(false);
+            _doh = doh;
+            _logger.LogInformation("DNS over HTTPS listeners: {Urls} ({Protocols})", string.Join(", ", doh.Urls), FormatDohProtocols(doh.Protocols));
+            if (doh.Http3Unavailable is { } reason) _logger.LogWarning("DNS over HTTPS runs without HTTP/3: {Reason}", reason);
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // Each failure of the web server (a port in use, an address that is not valid, QUIC) stops DNS over HTTPS only.
+            _logger.LogError("DNS over HTTPS did not start: {Reason}", e.Message);
+            if (doh is not null) await doh.DisposeAsync().ConfigureAwait(false);
+            DohError = e.Message;
+        }
+    }
+
+    private async Task StopDnsListenersAsync()
+    {
+        DnsServer? dns = Interlocked.Exchange(ref _dns, null);
+        if (dns is not null) await dns.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private async Task StopDohAsync()
+    {
+        DohServer? doh = Interlocked.Exchange(ref _doh, null);
+        if (doh is null) return;
+        try
+        {
+            await doh.StopAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            await doh.DisposeAsync().ConfigureAwait(false);
+        }
+    }
     // ----- Stores -----
 
     internal async ValueTask<IKeyValueStore> GetStoreAsync(string store, CancellationToken cancellationToken)
