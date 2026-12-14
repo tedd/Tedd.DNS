@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 
 namespace Tedd.DNS;
 
@@ -21,6 +22,7 @@ public ref struct DnsMessageWriter
     /// <param name="id">The message identifier.</param>
     /// <param name="rawFlags">The second header word. Use <see cref="DnsHeader"/> to compose it.</param>
     /// <param name="compress">Use name compression.</param>
+    [SkipLocalsInit]
     public DnsMessageWriter(Span<byte> buffer, ushort id, ushort rawFlags, bool compress = true)
     {
         if (buffer.Length < DnsHeader.Size) throw new ArgumentException("The buffer is smaller than a DNS header.", nameof(buffer));
@@ -31,9 +33,7 @@ public ref struct DnsMessageWriter
         _dataLengthPosition = 0;
         _truncated = false;
         // Reserve the header. The counts are written by Complete().
-        Span<byte> empty = stackalloc byte[DnsHeader.Size];
-        empty.Clear();
-        _writer.WriteBytes(empty);
+        _writer.WriteEmptyHeader();
     }
 
     /// <summary>Starts a response to <paramref name="request"/>: copies the identifier, opcode, RD bit and CD bit, and sets QR.</summary>
@@ -85,6 +85,7 @@ public ref struct DnsMessageWriter
     }
 
     /// <summary>Copies the question section of <paramref name="request"/> into this message.</summary>
+    [SkipLocalsInit]
     public bool TryCopyQuestions(scoped ReadOnlySpan<byte> request)
     {
         if (!DnsMessageReader.TryCreate(request, out DnsMessageReader reader)) return false;
@@ -181,6 +182,7 @@ public ref struct DnsMessageWriter
     /// </summary>
     public bool TryCopyRecord(scoped in DnsRecordView record) => TryCopyRecord(record.Section, record, record.Ttl);
 
+    [SkipLocalsInit]
     public bool TryCopyRecord(DnsSection section, scoped in DnsRecordView record, uint ttl)
     {
         Span<byte> name = stackalloc byte[DnsName.MaxWireLength];

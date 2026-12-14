@@ -3,6 +3,8 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
 
 namespace Tedd.DNS.Client;
 
@@ -77,6 +79,7 @@ public sealed class CachingDnsClient : IDnsClient
     private sealed class Entry
     {
         public required byte[] Response;
+        public ushort[]? TtlOffsets;
         public long StoredAt;
         public long ExpiresAt;
         /// <summary>The earliest time for the next background refresh; a refresh moves it forward.</summary>
@@ -103,6 +106,8 @@ public sealed class CachingDnsClient : IDnsClient
     /// <summary>Compares key arrays by content and permits lookups with a span.</summary>
     private sealed class KeyComparer : IEqualityComparer<byte[]>, IAlternateEqualityComparer<ReadOnlySpan<byte>, byte[]>
     {
+        private static readonly ulong s_seed = (ulong)Random.Shared.NextInt64();
+
         public bool Equals(byte[]? x, byte[]? y) => x.AsSpan().SequenceEqual(y);
         public int GetHashCode([DisallowNull] byte[] obj) => GetHashCode(obj.AsSpan());
         public bool Equals(ReadOnlySpan<byte> alternate, byte[] other) => alternate.SequenceEqual(other);
@@ -110,6 +115,33 @@ public sealed class CachingDnsClient : IDnsClient
 
         public int GetHashCode(ReadOnlySpan<byte> alternate)
         {
+            if (Sse42.X64.IsSupported)
+            {
+                int len = alternate.Length;
+                ulong h = s_seed ^ ((ulong)(uint)len * 0x9E3779B97F4A7C15UL);
+                ref byte r = ref MemoryMarshal.GetReference(alternate);
+                nuint i = 0;
+                nuint n = (nuint)len;
+                while (i + 8 <= n)
+                {
+                    h = Sse42.X64.Crc32(h, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref r, i)));
+                    i += 8;
+                }
+                if (i + 4 <= n)
+                {
+                    h = Sse42.Crc32((uint)h, Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref r, i))) | (h & 0xFFFF_FFFF_0000_0000UL);
+                    i += 4;
+                }
+                while (i < n)
+                {
+                    h = Sse42.Crc32((uint)h, Unsafe.Add(ref r, i)) | (h & 0xFFFF_FFFF_0000_0000UL);
+                    i++;
+                }
+                h ^= h >> 33;
+                h *= 0xFF51AFD7ED558CCDUL;
+                h ^= h >> 33;
+                return (int)h;
+            }
             var hash = new HashCode();
             hash.AddBytes(alternate);
             return hash.ToHashCode();
@@ -124,6 +156,7 @@ public sealed class CachingDnsClient : IDnsClient
     private readonly bool _ownsInner;
     private readonly DnsCacheOptions _options;
     private readonly TimeProvider _time;
+    private readonly long _timestampFrequency;
     private readonly ConcurrentDictionary<byte[], Entry> _entries = new(new KeyComparer());
     private readonly ConcurrentDictionary<byte[], Entry>.AlternateLookup<ReadOnlySpan<byte>> _lookup;
     private readonly CancellationTokenSource _lifetime = new();
@@ -151,6 +184,7 @@ public sealed class CachingDnsClient : IDnsClient
         _options = options ?? new DnsCacheOptions();
         _ownsInner = ownsInner;
         _time = timeProvider ?? TimeProvider.System;
+        _timestampFrequency = _time.TimestampFrequency;
         _lookup = _entries.GetAlternateLookup<ReadOnlySpan<byte>>();
         Upstream = new UpstreamClient(this);
     }
@@ -229,7 +263,7 @@ public sealed class CachingDnsClient : IDnsClient
         if (now >= expiresAt && IsPastRetention(expiresAt, now, RetentionMilliseconds)) return false;
         if (_lookup.TryGetValue(key, out Entry? existing) && existing.StoredAt >= storedAt) return false;
         if (_entries.Count >= _options.MaxEntries) Evict();
-        _entries[key] = new Entry { Response = message, StoredAt = storedAt, ExpiresAt = expiresAt };
+        _entries[key] = new Entry { Response = message, TtlOffsets = ExtractTtlOffsets(message), StoredAt = storedAt, ExpiresAt = expiresAt };
         return true;
     }
 
@@ -237,6 +271,7 @@ public sealed class CachingDnsClient : IDnsClient
     public void Clear() => _entries.Clear();
 
     /// <summary>Removes the entries of one name for all types.</summary>
+    [SkipLocalsInit]
     public void Remove(DnsName name)
     {
         Span<byte> lower = stackalloc byte[DnsName.MaxWireLength];
@@ -284,9 +319,12 @@ public sealed class CachingDnsClient : IDnsClient
     /// <summary>The time in milliseconds of a monotonic clock.</summary>
     private long Now
     {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            long timestamp = _time.GetTimestamp(), frequency = _time.TimestampFrequency;
+            long timestamp = _time.GetTimestamp();
+            long frequency = _timestampFrequency;
+            if (frequency == 10_000_000L) return timestamp / 10_000L;
             return timestamp / frequency * 1000 + timestamp % frequency * 1000 / frequency;
         }
     }
@@ -316,7 +354,7 @@ public sealed class CachingDnsClient : IDnsClient
         BinaryPrimitives.WriteUInt16BigEndian(key[nameLength..], (ushort)question.Type);
         BinaryPrimitives.WriteUInt16BigEndian(key[(nameLength + 2)..], (ushort)question.Class);
         byte flags = (byte)((header.Flags & DnsHeaderFlags.CheckingDisabled) != 0 ? 1 : 0);
-        if (header.AdditionalCount != 0 && DnsMessageInfo.TryGetEdns(query, out DnsEdnsView edns))
+        if (header.AdditionalCount != 0 && DnsMessageInfo.TryGetEdnsFromPosition(query, reader.Position, in header, out DnsEdnsView edns))
         {
             // A query without EDNS(0) must not receive a cached response that has an OPT record.
             flags |= 4;
@@ -332,6 +370,7 @@ public sealed class CachingDnsClient : IDnsClient
     /// response, for which a background refresh starts.
     /// </summary>
     /// <returns>The response length, or 0 for a miss.</returns>
+    [SkipLocalsInit]
     public int TryGetCached(ReadOnlySpan<byte> query, Span<byte> responseBuffer)
     {
         Span<byte> key = stackalloc byte[MaxKeyLength];
@@ -343,6 +382,7 @@ public sealed class CachingDnsClient : IDnsClient
     /// (<see cref="DnsCacheOptions.StaleSeconds"/>). Its records get the TTL <see cref="DnsCacheOptions.StaleTtl"/>.
     /// </summary>
     /// <returns>The response length, or 0 if the cache has no response.</returns>
+    [SkipLocalsInit]
     public int TryGetStale(ReadOnlySpan<byte> query, Span<byte> responseBuffer)
     {
         Span<byte> key = stackalloc byte[MaxKeyLength];
@@ -381,23 +421,51 @@ public sealed class CachingDnsClient : IDnsClient
         // Restore the identifier and the RD bit of this query.
         query[..2].CopyTo(response);
         response[2] = (byte)((response[2] & 0xFE) | (query[2] & 0x01));
-        if (staleTtl is uint ttl) CapTtls(response, ttl);
-        else AgeTtls(response, (uint)Math.Min(uint.MaxValue, (now - entry.StoredAt) / 1000));
+        if (staleTtl is uint ttl) CapTtls(response, entry.TtlOffsets, ttl);
+        else AgeTtls(response, entry.TtlOffsets, (uint)Math.Min(uint.MaxValue, (now - entry.StoredAt) / 1000));
 
         if (refresh) StartRefresh(entry, query, now);
         else if (staleTtl is not null) Interlocked.Increment(ref _staleHits);
         return stored.Length;
     }
 
-    /// <summary>Lowers the TTL of every record by the age of the cache entry.</summary>
-    private static void AgeTtls(Span<byte> response, uint ageSeconds)
+    private static ushort[]? ExtractTtlOffsets(ReadOnlySpan<byte> response)
     {
-        if (ageSeconds == 0 || !DnsMessageReader.TryCreate(response, out DnsMessageReader reader)) return;
+        if (!DnsMessageReader.TryCreate(response, out DnsMessageReader reader)) return null;
+        int total = reader.Header.AnswerCount + reader.Header.AuthorityCount + reader.Header.AdditionalCount;
+        if (total == 0) return null;
+        Span<ushort> stackOffsets = total <= 32 ? stackalloc ushort[32] : default;
+        List<ushort>? heapOffsets = total > 32 ? new List<ushort>(total) : null;
+        int count = 0;
         while (reader.TryReadRecord(out DnsRecordView record))
         {
             if (record.Type == DnsRecordType.OPT) continue;
-            int ttlOffset = record.DataOffset - 6;
-            BinaryPrimitives.WriteUInt32BigEndian(response[ttlOffset..], record.Ttl > ageSeconds ? record.Ttl - ageSeconds : 0);
+            ushort off = (ushort)(record.DataOffset - 6);
+            if (heapOffsets is not null) heapOffsets.Add(off);
+            else stackOffsets[count++] = off;
+        }
+        if (heapOffsets is not null) return heapOffsets.Count == 0 ? null : [.. heapOffsets];
+        return count == 0 ? null : stackOffsets[..count].ToArray();
+    }
+
+    /// <summary>Lowers the TTL of every record by the age of the cache entry.</summary>
+    private static void AgeTtls(Span<byte> response, ushort[]? ttlOffsets, uint ageSeconds)
+    {
+        if (ageSeconds == 0 || ttlOffsets is null) return;
+        foreach (ushort offset in ttlOffsets)
+        {
+            uint ttl = BinaryPrimitives.ReadUInt32BigEndian(response[offset..]);
+            BinaryPrimitives.WriteUInt32BigEndian(response[offset..], ttl > ageSeconds ? ttl - ageSeconds : 0);
+        }
+    }
+
+    private static void CapTtls(Span<byte> response, ushort[]? ttlOffsets, uint maxTtl)
+    {
+        if (ttlOffsets is null) return;
+        foreach (ushort offset in ttlOffsets)
+        {
+            uint ttl = BinaryPrimitives.ReadUInt32BigEndian(response[offset..]);
+            if (ttl > maxTtl) BinaryPrimitives.WriteUInt32BigEndian(response[offset..], maxTtl);
         }
     }
 
@@ -501,6 +569,7 @@ public sealed class CachingDnsClient : IDnsClient
     }
 
     /// <summary>Stores a response if it is cacheable: a complete NOERROR or NXDOMAIN answer to a standard query.</summary>
+    [SkipLocalsInit]
     public void Store(ReadOnlySpan<byte> query, ReadOnlySpan<byte> response)
     {
         if (!DnsHeader.TryRead(response, out DnsHeader header) || header.IsTruncated) return;
@@ -519,7 +588,7 @@ public sealed class CachingDnsClient : IDnsClient
         if (_entries.Count >= _options.MaxEntries) Evict();
         else Cleanup(now);
         byte[] stored = key[..keyLength].ToArray();
-        var entry = new Entry { Response = response.ToArray(), StoredAt = now, ExpiresAt = now + ttl * 1000L };
+        var entry = new Entry { Response = response.ToArray(), TtlOffsets = ExtractTtlOffsets(response), StoredAt = now, ExpiresAt = now + ttl * 1000L };
         _entries[stored] = entry;
         // The writer of a shared store takes the change later: the answer to the client does not wait for the store.
         // A newer response of the same key replaces the older one, which then is not written.

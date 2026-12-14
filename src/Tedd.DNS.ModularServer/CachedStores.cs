@@ -98,11 +98,11 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
     private sealed class Snapshot(string[] values)
     {
         public readonly string[] Values = values;
-        private readonly Lazy<HashSet<string>.AlternateLookup<ReadOnlySpan<char>>> _set = new(() => BuildSet(values));
+        private readonly Lazy<FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>>> _set = new(() => BuildSet(values));
         private readonly Lazy<(Regex[] Expressions, string[] Invalid)> _regex = new(() => BuildRegex(values));
         private readonly Lazy<DnsWildcardSet> _wildcards = new(() => new DnsWildcardSet(values));
 
-        public HashSet<string>.AlternateLookup<ReadOnlySpan<char>> Set => _set.Value;
+        public FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> Set => _set.Value;
         public Regex[] Expressions => _regex.Value.Expressions;
         public IReadOnlyList<string> Invalid => _regex.IsValueCreated ? _regex.Value.Invalid : [];
         public DnsWildcardSet Wildcards => _wildcards.Value;
@@ -130,7 +130,7 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
         return value;
     }
 
-    private static HashSet<string>.AlternateLookup<ReadOnlySpan<char>> BuildSet(string[] values)
+    private static FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> BuildSet(string[] values)
     {
         var set = new HashSet<string>(values.Length, StringComparer.OrdinalIgnoreCase);
         var lookup = set.GetAlternateLookup<ReadOnlySpan<char>>();
@@ -139,7 +139,7 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
             ReadOnlySpan<char> normal = Normalize(value);
             if (!normal.IsEmpty) lookup.Add(normal);
         }
-        return lookup;
+        return set.ToFrozenSet(StringComparer.OrdinalIgnoreCase).GetAlternateLookup<ReadOnlySpan<char>>();
     }
 
     private static (Regex[], string[]) BuildRegex(string[] values)
@@ -185,7 +185,7 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
     {
         if (name.Length > 1 && name[^1] == '.') name = name[..^1];
         if (name.IsEmpty) return false;
-        HashSet<string>.AlternateLookup<ReadOnlySpan<char>> set = _snapshot.Set;
+        FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> set = _snapshot.Set;
         while (true)
         {
             if (set.Contains(name)) return true;

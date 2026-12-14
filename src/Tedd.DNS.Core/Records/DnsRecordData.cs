@@ -145,7 +145,7 @@ public abstract class DnsRecordData : IEquatable<DnsRecordData>
     public static DnsRecordData Parse(DnsRecordType type, string text, DnsName origin) => Parse(type, PresentationToken.Tokenize(text), 0, origin);
 
     /// <summary>
-    /// Parses RDATA from the tokens of <see cref="PresentationToken.Tokenize"/>, from the token at <paramref name="start"/>
+    /// Parses RDATA from the tokens of <see cref="PresentationToken.Tokenize(string)"/>, from the token at <paramref name="start"/>
     /// to the end of the list. With <paramref name="origin"/>, the rules of a zone file apply, as for
     /// <see cref="Parse(DnsRecordType, string, DnsName)"/>.
     /// </summary>
@@ -241,6 +241,7 @@ public abstract class DnsRecordData : IEquatable<DnsRecordData>
         }
     }
 
+    [System.Runtime.CompilerServices.SkipLocalsInit]
     private static bool CopyWithNames(scoped in DnsRecordView record, ref DnsWireWriter writer, int prefix, int nameCount, bool compress)
     {
         ReadOnlySpan<byte> data = record.Data;
@@ -307,10 +308,20 @@ public readonly struct PresentationToken
     /// </summary>
     public static List<PresentationToken> Tokenize(string text)
     {
-        var tokens = new List<PresentationToken>();
-        var sb = new StringBuilder();
+        var tokens = new List<PresentationToken>(8);
+        Tokenize(text.AsSpan(), tokens);
+        return tokens;
+    }
+
+    /// <summary>
+    /// Splits zone-file text into tokens, appending them to <paramref name="tokens"/>.
+    /// </summary>
+    public static void Tokenize(ReadOnlySpan<char> text, List<PresentationToken> tokens)
+    {
+        StringBuilder? sb = null;
         int i = 0;
-        while (i < text.Length)
+        int len = text.Length;
+        while (i < len)
         {
             char c = text[i];
             if (char.IsWhiteSpace(c) || c is '(' or ')')
@@ -320,36 +331,68 @@ public readonly struct PresentationToken
             }
             if (c == ';')
             {
-                while (i < text.Length && text[i] != '\n') i++;
+                int nl = text[i..].IndexOf('\n');
+                if (nl < 0) break;
+                i += nl + 1;
                 continue;
             }
+            if (c == '"')
+            {
+                i++;
+                int qStart = i;
+                while (i < len && text[i] != '"')
+                {
+                    if (text[i] == '\\' && i + 1 < len) i += 2;
+                    else i++;
+                }
+                if (i >= len) DnsFormatException.Throw("Unterminated quotation mark.");
+                tokens.Add(new PresentationToken(text.Slice(qStart, i - qStart).ToString(), true));
+                i++;
+                continue;
+            }
+            int tokStart = i;
+            bool hasQuote = false;
+            while (i < len)
+            {
+                c = text[i];
+                if (c == '"')
+                {
+                    hasQuote = true;
+                    break;
+                }
+                if (char.IsWhiteSpace(c) || c is '(' or ')' or ';') break;
+                if (c == '\\' && i + 1 < len) i += 2;
+                else i++;
+            }
+            if (!hasQuote)
+            {
+                tokens.Add(new PresentationToken(text.Slice(tokStart, i - tokStart).ToString(), false));
+                continue;
+            }
+            sb ??= new StringBuilder(64);
             sb.Clear();
-            bool quoted = c == '"';
-            bool pureQuoted = quoted;
-            while (i < text.Length)
+            sb.Append(text.Slice(tokStart, i - tokStart));
+            while (i < len)
             {
                 c = text[i];
                 if (c == '"')
                 {
                     i++;
-                    while (i < text.Length && text[i] != '"')
+                    while (i < len && text[i] != '"')
                     {
-                        if (text[i] == '\\' && i + 1 < text.Length) sb.Append(text[i++]);
+                        if (text[i] == '\\' && i + 1 < len) sb.Append(text[i++]);
                         sb.Append(text[i++]);
                     }
-                    if (i >= text.Length) DnsFormatException.Throw("Unterminated quotation mark.");
+                    if (i >= len) DnsFormatException.Throw("Unterminated quotation mark.");
                     i++;
-                    if (pureQuoted) break;
                     continue;
                 }
                 if (char.IsWhiteSpace(c) || c is '(' or ')' or ';') break;
-                pureQuoted = false;
-                if (c == '\\' && i + 1 < text.Length) sb.Append(text[i++]);
+                if (c == '\\' && i + 1 < len) sb.Append(text[i++]);
                 sb.Append(text[i++]);
             }
-            tokens.Add(new PresentationToken(sb.ToString(), quoted && pureQuoted));
+            tokens.Add(new PresentationToken(sb.ToString(), false));
         }
-        return tokens;
     }
 }
 

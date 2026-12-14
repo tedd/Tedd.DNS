@@ -1,5 +1,5 @@
-using System.Text.RegularExpressions;
-using Tedd;
+using System.Collections.Frozen;
+using System.Runtime.CompilerServices;
 
 namespace Tedd.DNS.Modular;
 
@@ -15,11 +15,33 @@ namespace Tedd.DNS.Modular;
 /// </remarks>
 public sealed class DnsWildcardSet
 {
-    private static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(100);
+    private readonly struct ScannedPattern
+    {
+        public readonly string Pattern;
+        public readonly string Prefix;
+        public readonly string Suffix;
+        public readonly int MinLength;
 
-    private readonly HashSet<string>.AlternateLookup<ReadOnlySpan<char>> _exact;
-    private readonly HashSet<string>.AlternateLookup<ReadOnlySpan<char>> _suffix;
-    private readonly (WildcardMatch Matcher, string Pattern)[] _scanned;
+        public ScannedPattern(string pattern)
+        {
+            Pattern = pattern;
+            ReadOnlySpan<char> span = pattern.AsSpan();
+            int firstWild = span.IndexOfAny('*', '?');
+            Prefix = firstWild > 0 ? pattern[..firstWild] : "";
+            int lastWild = span.LastIndexOfAny('*', '?');
+            Suffix = lastWild >= 0 && lastWild < span.Length - 1 ? pattern[(lastWild + 1)..] : "";
+            int minLen = 0;
+            foreach (char c in span)
+                if (c != '*') minLen++;
+            MinLength = minLen;
+        }
+    }
+
+    private readonly FrozenSet<string> _exactSet;
+    private readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> _exact;
+    private readonly FrozenSet<string> _suffixSet;
+    private readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> _suffix;
+    private readonly ScannedPattern[] _scanned;
 
     /// <summary>The number of patterns, without duplicates.</summary>
     public int Count { get; }
@@ -34,23 +56,27 @@ public sealed class DnsWildcardSet
         var exact = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var suffix = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var scannedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var scanned = new List<(WildcardMatch, string)>();
+        var scanned = new List<ScannedPattern>();
         foreach (string value in patterns)
         {
-            string pattern = Normalize(value).ToString();
-            if (pattern.Length == 0) continue;
-            if (pattern.AsSpan().IndexOfAny('*', '?') < 0) exact.Add(pattern);
-            else if (IsSuffixPattern(pattern)) suffix.Add(pattern[2..]);
+            ReadOnlySpan<char> normalized = Normalize(value);
+            if (normalized.IsEmpty) continue;
+            string pattern = normalized.Length == value.Length ? value : normalized.ToString();
+            if (normalized.IndexOfAny('*', '?') < 0) exact.Add(pattern);
+            else if (IsSuffixPattern(normalized)) suffix.Add(pattern[2..]);
             else if (scannedNames.Add(pattern))
-                scanned.Add((new WildcardMatch(pattern, WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant, MatchTimeout), pattern));
+                scanned.Add(new ScannedPattern(pattern));
         }
-        _exact = exact.GetAlternateLookup<ReadOnlySpan<char>>();
-        _suffix = suffix.GetAlternateLookup<ReadOnlySpan<char>>();
+        _exactSet = exact.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+        _exact = _exactSet.GetAlternateLookup<ReadOnlySpan<char>>();
+        _suffixSet = suffix.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+        _suffix = _suffixSet.GetAlternateLookup<ReadOnlySpan<char>>();
         _scanned = [.. scanned];
-        Count = exact.Count + suffix.Count + scanned.Count;
+        Count = _exactSet.Count + _suffixSet.Count + _scanned.Length;
     }
 
     /// <summary>The form of a pattern or a name in the set: no surrounding white space and no last period. Empty for a blank value or a comment.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ReadOnlySpan<char> Normalize(ReadOnlySpan<char> value)
     {
         value = value.Trim();
@@ -60,8 +86,8 @@ public sealed class DnsWildcardSet
     }
 
     /// <summary>True for "*.&lt;literal&gt;": the star is the only wildcard and a period follows it.</summary>
-    private static bool IsSuffixPattern(string pattern) =>
-        pattern.Length > 2 && pattern[0] == '*' && pattern[1] == '.' && pattern.AsSpan(2).IndexOfAny('*', '?') < 0;
+    private static bool IsSuffixPattern(ReadOnlySpan<char> pattern) =>
+        pattern.Length > 2 && pattern[0] == '*' && pattern[1] == '.' && pattern[2..].IndexOfAny('*', '?') < 0;
 
     /// <summary>True if one of the patterns matches the full name.</summary>
     public bool IsMatch(ReadOnlySpan<char> name) => Find(name, out _, wantPattern: false);
@@ -74,12 +100,12 @@ public sealed class DnsWildcardSet
         pattern = null;
         name = Normalize(name);
         if (name.IsEmpty) return false;
-        if (_exact.TryGetValue(name, out string? exact))
+        if (_exactSet.Count > 0 && _exact.TryGetValue(name, out string? exact))
         {
             pattern = exact;
             return true;
         }
-        if (_suffix.Set.Count > 0)
+        if (_suffixSet.Count > 0)
         {
             // "*.example.com" matches each name that ends with ".example.com": look for each parent domain of the name.
             ReadOnlySpan<char> rest = name;
@@ -93,19 +119,72 @@ public sealed class DnsWildcardSet
                 return true;
             }
         }
-        foreach ((WildcardMatch matcher, string text) in _scanned)
+        ScannedPattern[] scanned = _scanned;
+        for (int i = 0; i < scanned.Length; i++)
         {
-            try
+            ref readonly ScannedPattern sp = ref scanned[i];
+            if (name.Length < sp.MinLength) continue;
+            if (sp.Prefix.Length > 0 && !name.StartsWith(sp.Prefix, StringComparison.OrdinalIgnoreCase)) continue;
+            if (sp.Suffix.Length > 0 && !name.EndsWith(sp.Suffix, StringComparison.OrdinalIgnoreCase)) continue;
+            if (MatchGlobIgnoreCase(name, sp.Pattern))
             {
-                if (!matcher.IsMatch(name)) continue;
-                pattern = text;
+                pattern = sp.Pattern;
                 return true;
-            }
-            catch (RegexMatchTimeoutException)
-            {
-                // A pattern that exceeds its time limit does not match.
             }
         }
         return false;
+    }
+
+    /// <summary>
+    /// Guaranteed O(text.Length * pattern.Length) iterative glob match for '*' and '?'.
+    /// Zero allocations, zero recursion, no exponential backtracking.
+    /// </summary>
+    private static bool MatchGlobIgnoreCase(ReadOnlySpan<char> text, ReadOnlySpan<char> pattern)
+    {
+        int ti = 0, pi = 0;
+        int starPi = -1, starTi = 0;
+        int tLen = text.Length, pLen = pattern.Length;
+        while (ti < tLen)
+        {
+            if (pi < pLen)
+            {
+                char pc = pattern[pi];
+                if (pc == '?' || CharsEqualIgnoreCase(pc, text[ti]))
+                {
+                    ti++;
+                    pi++;
+                    continue;
+                }
+                if (pc == '*')
+                {
+                    starPi = pi++;
+                    starTi = ti;
+                    continue;
+                }
+            }
+            if (starPi >= 0)
+            {
+                pi = starPi + 1;
+                ti = ++starTi;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        while (pi < pLen && pattern[pi] == '*') pi++;
+        return pi == pLen;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool CharsEqualIgnoreCase(char a, char b)
+    {
+        if (a == b) return true;
+        if ((a | b) <= 0x7F)
+        {
+            uint la = (uint)(a | 0x20);
+            return la == (uint)(b | 0x20) && (la - 'a') <= ('z' - 'a');
+        }
+        return char.ToUpperInvariant(a) == char.ToUpperInvariant(b);
     }
 }

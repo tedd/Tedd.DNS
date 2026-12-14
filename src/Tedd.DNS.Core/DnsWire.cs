@@ -101,6 +101,7 @@ public ref struct DnsWireReader
     }
 
     /// <summary>Reads a possibly compressed name. Allocates the array that backs the result.</summary>
+    [SkipLocalsInit]
     public DnsName ReadName()
     {
         Span<byte> buffer = stackalloc byte[DnsName.MaxWireLength];
@@ -113,7 +114,8 @@ public ref struct DnsWireReader
 internal struct NameOffsetTable
 {
     public const int Length = 64;
-    private ushort _element0;
+    // Packed: low 16 bits = offset (< 0x4000), bits 16..23 = first label length (1..63), bits 24..31 = first label byte | 0x20.
+    private uint _element0;
 }
 
 /// <summary>
@@ -161,7 +163,14 @@ public ref struct DnsWireWriter
     {
         _pos = position;
         Overflowed = false;
-        while (_offsetCount > 0 && _offsets[_offsetCount - 1] >= position) _offsetCount--;
+        while (_offsetCount > 0 && (_offsets[_offsetCount - 1] & 0xFFFFu) >= (uint)position) _offsetCount--;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void WriteEmptyHeader()
+    {
+        _buffer[..DnsHeader.Size].Clear();
+        _pos = DnsHeader.Size;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -263,9 +272,10 @@ public ref struct DnsWireWriter
                 Fail(start, startOffsets);
                 return;
             }
-            if (pointers)
+            uint tag = ((uint)len << 16) | ((uint)(name[n + 1] | 0x20) << 24);
+            if (pointers && _offsetCount > 0)
             {
-                int target = FindSuffix(name[n..]);
+                int target = FindSuffix(name[n..], tag);
                 if (target >= 0)
                 {
                     WriteUInt16((ushort)(0xC000 | target));
@@ -273,7 +283,7 @@ public ref struct DnsWireWriter
                 }
             }
             if (Compress && !LowercaseNames && _pos < 0x4000 && _offsetCount < NameOffsetTable.Length)
-                _offsets[_offsetCount++] = (ushort)_pos;
+                _offsets[_offsetCount++] = (uint)_pos | tag;
             if (!Reserve(1 + len)) break;
             if (LowercaseNames) DnsNameWire.ToLower(name.Slice(n, 1 + len), _buffer[_pos..]);
             else name.Slice(n, 1 + len).CopyTo(_buffer[_pos..]);
@@ -295,12 +305,15 @@ public ref struct DnsWireWriter
         Overflowed = true;
     }
 
-    private readonly int FindSuffix(scoped ReadOnlySpan<byte> suffix)
+    private readonly int FindSuffix(scoped ReadOnlySpan<byte> suffix, uint tag)
     {
         ReadOnlySpan<byte> written = _buffer[.._pos];
-        for (int i = 0; i < _offsetCount; i++)
+        int count = _offsetCount;
+        for (int i = 0; i < count; i++)
         {
-            int offset = _offsets[i];
+            uint entry = _offsets[i];
+            if ((entry & 0xFFFF0000u) != tag) continue;
+            int offset = (int)(entry & 0xFFFFu);
             if (DnsNameWire.CompressedEquals(written, offset, suffix)) return offset;
         }
         return -1;

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 
 namespace Tedd.DNS;
 
@@ -28,6 +29,7 @@ public readonly ref struct DnsQuestionView
     public bool NameEquals(ReadOnlySpan<byte> wireName) => DnsNameWire.CompressedEquals(_message, NameOffset, wireName);
 
     /// <summary>Returns the name as an object that owns its memory. Allocates.</summary>
+    [SkipLocalsInit]
     public DnsName GetName()
     {
         Span<byte> buffer = stackalloc byte[DnsName.MaxWireLength];
@@ -76,6 +78,7 @@ public readonly ref struct DnsRecordView
 
     public bool NameEquals(ReadOnlySpan<byte> wireName) => DnsNameWire.CompressedEquals(_message, NameOffset, wireName);
 
+    [SkipLocalsInit]
     public DnsName GetName()
     {
         Span<byte> buffer = stackalloc byte[DnsName.MaxWireLength];
@@ -282,14 +285,52 @@ public static class DnsMessageInfo
     public static bool TryGetEdns(ReadOnlySpan<byte> message, out DnsEdnsView edns)
     {
         edns = default;
-        if (!DnsMessageReader.TryCreate(message, out DnsMessageReader reader) || reader.Header.AdditionalCount == 0) return false;
-        while (reader.TryReadRecord(out DnsRecordView record))
+        if (!DnsHeader.TryRead(message, out DnsHeader header) || header.AdditionalCount == 0) return false;
+        return TryGetEdnsAfterQuestions(message, DnsHeader.Size, header.QuestionCount, header.AnswerCount + header.AuthorityCount, header.AdditionalCount, out edns);
+    }
+
+    /// <summary>Finds the OPT record starting from an already-parsed position after the question section.</summary>
+    public static bool TryGetEdnsFromPosition(ReadOnlySpan<byte> message, int pos, in DnsHeader header, out DnsEdnsView edns)
+        => TryGetEdnsAfterQuestions(message, pos, 0, header.AnswerCount + header.AuthorityCount, header.AdditionalCount, out edns);
+
+    private static bool TryGetEdnsAfterQuestions(ReadOnlySpan<byte> message, int pos, int questionsToSkip, int recordsToSkip, int additionalCount, out DnsEdnsView edns)
+    {
+        edns = default;
+        int len = message.Length;
+        for (int i = 0; i < questionsToSkip; i++)
         {
-            if (record.Type == DnsRecordType.OPT && record.Section == DnsSection.Additional)
+            if (!DnsNameWire.TrySkip(message, pos, out int nameLen)) return false;
+            pos += nameLen + 4;
+            if (pos > len) return false;
+        }
+        for (int i = 0; i < recordsToSkip; i++)
+        {
+            if (!DnsNameWire.TrySkip(message, pos, out int nameLen)) return false;
+            int p = pos + nameLen;
+            if (p + 10 > len) return false;
+            int rdLen = BinaryPrimitives.ReadUInt16BigEndian(message[(p + 8)..]);
+            pos = p + 10 + rdLen;
+            if (pos > len) return false;
+        }
+        for (int i = 0; i < additionalCount; i++)
+        {
+            int nameLen;
+            if (pos < len && message[pos] == 0) nameLen = 1;
+            else if (!DnsNameWire.TryMeasure(message, pos, out nameLen)) return false;
+            int p = pos + nameLen;
+            if (p + 10 > len) return false;
+            var type = (DnsRecordType)BinaryPrimitives.ReadUInt16BigEndian(message[p..]);
+            int rdLen = BinaryPrimitives.ReadUInt16BigEndian(message[(p + 8)..]);
+            int dataOffset = p + 10;
+            if (dataOffset + rdLen > len) return false;
+            if (type == DnsRecordType.OPT)
             {
-                edns = new DnsEdnsView(record.RawClass, record.Ttl, record.Data);
+                ushort cls = BinaryPrimitives.ReadUInt16BigEndian(message[(p + 2)..]);
+                uint ttl = BinaryPrimitives.ReadUInt32BigEndian(message[(p + 4)..]);
+                edns = new DnsEdnsView(cls, ttl, message.Slice(dataOffset, rdLen));
                 return true;
             }
+            pos = dataOffset + rdLen;
         }
         return false;
     }
@@ -301,14 +342,42 @@ public static class DnsMessageInfo
     {
         payloadSize = 0;
         offset = 0;
-        if (!DnsMessageReader.TryCreate(message, out DnsMessageReader reader) || reader.Header.AdditionalCount == 0) return false;
-        while (reader.TryReadRecord(out DnsRecordView record))
+        if (!DnsHeader.TryRead(message, out DnsHeader header) || header.AdditionalCount == 0) return false;
+        int pos = DnsHeader.Size, len = message.Length;
+        for (int i = 0; i < header.QuestionCount; i++)
         {
-            if (record.Type != DnsRecordType.OPT || record.Section != DnsSection.Additional) continue;
-            payloadSize = record.RawClass;
-            // The CLASS field is 8 octets before the RDATA: CLASS (2), TTL (4), RDLENGTH (2).
-            offset = record.DataOffset - 8;
-            return true;
+            if (!DnsNameWire.TrySkip(message, pos, out int nameLen)) return false;
+            pos += nameLen + 4;
+            if (pos > len) return false;
+        }
+        int skip = header.AnswerCount + header.AuthorityCount;
+        for (int i = 0; i < skip; i++)
+        {
+            if (!DnsNameWire.TrySkip(message, pos, out int nameLen)) return false;
+            int p = pos + nameLen;
+            if (p + 10 > len) return false;
+            int rdLen = BinaryPrimitives.ReadUInt16BigEndian(message[(p + 8)..]);
+            pos = p + 10 + rdLen;
+            if (pos > len) return false;
+        }
+        for (int i = 0; i < header.AdditionalCount; i++)
+        {
+            int nameLen;
+            if (pos < len && message[pos] == 0) nameLen = 1;
+            else if (!DnsNameWire.TryMeasure(message, pos, out nameLen)) return false;
+            int p = pos + nameLen;
+            if (p + 10 > len) return false;
+            var type = (DnsRecordType)BinaryPrimitives.ReadUInt16BigEndian(message[p..]);
+            int rdLen = BinaryPrimitives.ReadUInt16BigEndian(message[(p + 8)..]);
+            int dataOffset = p + 10;
+            if (dataOffset + rdLen > len) return false;
+            if (type == DnsRecordType.OPT)
+            {
+                payloadSize = BinaryPrimitives.ReadUInt16BigEndian(message[(p + 2)..]);
+                offset = p + 2;
+                return true;
+            }
+            pos = dataOffset + rdLen;
         }
         return false;
     }
@@ -332,16 +401,34 @@ public static class DnsMessageInfo
     /// </summary>
     public static uint GetMinimumTtl(ReadOnlySpan<byte> message, uint maximum = 86400)
     {
-        uint min = maximum;
-        if (!DnsMessageReader.TryCreate(message, out DnsMessageReader reader)) return 0;
-        bool any = false;
-        while (reader.TryReadRecord(out DnsRecordView record))
+        if (!DnsHeader.TryRead(message, out DnsHeader header)) return 0;
+        int total = header.AnswerCount + header.AuthorityCount;
+        if (total == 0) return 0;
+        int pos = DnsHeader.Size, len = message.Length;
+        for (int i = 0; i < header.QuestionCount; i++)
         {
-            if (record.Type == DnsRecordType.OPT || record.Section == DnsSection.Additional) continue;
+            if (!DnsNameWire.TrySkip(message, pos, out int nameLen)) return 0;
+            pos += nameLen + 4;
+            if (pos > len) return 0;
+        }
+        uint min = maximum;
+        bool any = false;
+        int answerCount = header.AnswerCount;
+        for (int i = 0; i < total; i++)
+        {
+            if (!DnsNameWire.TrySkip(message, pos, out int nameLen)) break;
+            int p = pos + nameLen;
+            if (p + 10 > len) break;
+            var type = (DnsRecordType)BinaryPrimitives.ReadUInt16BigEndian(message[p..]);
+            uint ttl = BinaryPrimitives.ReadUInt32BigEndian(message[(p + 4)..]);
+            int rdLen = BinaryPrimitives.ReadUInt16BigEndian(message[(p + 8)..]);
+            int dataOffset = p + 10;
+            if (dataOffset + rdLen > len) break;
+            pos = dataOffset + rdLen;
+            if (type == DnsRecordType.OPT) continue;
             any = true;
-            uint ttl = record.Ttl;
-            if (record.Type == DnsRecordType.SOA && record.Section == DnsSection.Authority && record.DataLength >= 20)
-                ttl = Math.Min(ttl, BinaryPrimitives.ReadUInt32BigEndian(record.Data[^4..]));
+            if (type == DnsRecordType.SOA && i >= answerCount && rdLen >= 20)
+                ttl = Math.Min(ttl, BinaryPrimitives.ReadUInt32BigEndian(message[(pos - 4)..]));
             if (ttl < min) min = ttl;
         }
         return any ? min : 0;
@@ -351,6 +438,7 @@ public static class DnsMessageInfo
     /// Verifies that <paramref name="response"/> answers <paramref name="query"/>: same identifier, the QR bit set,
     /// and an identical first question. A response without a question section is accepted on the identifier alone.
     /// </summary>
+    [SkipLocalsInit]
     public static bool IsResponseTo(ReadOnlySpan<byte> query, ReadOnlySpan<byte> response)
     {
         if (!DnsHeader.TryRead(query, out DnsHeader q) || !DnsHeader.TryRead(response, out DnsHeader r)) return false;

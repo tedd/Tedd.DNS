@@ -1,5 +1,8 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Tedd.DNS;
 
@@ -66,6 +69,7 @@ public readonly struct DnsName : IEquatable<DnsName>, IComparable<DnsName>
     public static DnsName Parse(string text) => Parse(text.AsSpan());
 
     /// <summary>Parses presentation format. Allocates one array for the result.</summary>
+    [SkipLocalsInit]
     public static bool TryParse(ReadOnlySpan<char> text, out DnsName name)
     {
         Span<byte> buffer = stackalloc byte[MaxWireLength];
@@ -205,6 +209,7 @@ public readonly struct DnsName : IEquatable<DnsName>, IComparable<DnsName>
     /// <summary>Presentation format without a trailing dot. The root name gives ".".</summary>
     public override string ToString() => ToString(trailingDot: false);
 
+    [SkipLocalsInit]
     public string ToString(bool trailingDot)
     {
         Span<char> buffer = stackalloc char[DnsNameWire.MaxPresentationLength];
@@ -398,15 +403,52 @@ public static class DnsNameWire
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> FoldAsciiLower(Vector128<byte> v)
+    {
+        Vector128<byte> isUpper = Vector128.LessThanOrEqual(v - Vector128.Create((byte)'A'), Vector128.Create((byte)('Z' - 'A')));
+        return v | (isUpper & Vector128.Create((byte)0x20));
+    }
+
     /// <summary>ASCII case-insensitive comparison of two uncompressed names, or of two label bodies.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool EqualsIgnoreCase(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
     {
-        if (a.Length != b.Length) return false;
+        int len = a.Length;
+        if (len != b.Length) return false;
+        if (Vector128.IsHardwareAccelerated && len >= Vector128<byte>.Count)
+            return EqualsIgnoreCaseVector128(a, b);
         if (a.SequenceEqual(b)) return true;
-        for (int i = 0; i < a.Length; i++)
+        return EqualsIgnoreCaseScalar(a, b);
+    }
+
+    private static bool EqualsIgnoreCaseVector128(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        ref byte rA = ref MemoryMarshal.GetReference(a);
+        ref byte rB = ref MemoryMarshal.GetReference(b);
+        nuint len = (nuint)a.Length;
+        nuint last = len - (nuint)Vector128<byte>.Count;
+        nuint i = 0;
+        while (i < last)
         {
-            byte x = a[i], y = b[i];
+            Vector128<byte> va = Vector128.LoadUnsafe(ref rA, i);
+            Vector128<byte> vb = Vector128.LoadUnsafe(ref rB, i);
+            if (va != vb && FoldAsciiLower(va) != FoldAsciiLower(vb)) return false;
+            i += (nuint)Vector128<byte>.Count;
+        }
+        Vector128<byte> tailA = Vector128.LoadUnsafe(ref rA, last);
+        Vector128<byte> tailB = Vector128.LoadUnsafe(ref rB, last);
+        return tailA == tailB || FoldAsciiLower(tailA) == FoldAsciiLower(tailB);
+    }
+
+    private static bool EqualsIgnoreCaseScalar(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        ref byte rA = ref MemoryMarshal.GetReference(a);
+        ref byte rB = ref MemoryMarshal.GetReference(b);
+        for (nuint i = 0, len = (nuint)a.Length; i < len; i++)
+        {
+            byte x = Unsafe.Add(ref rA, i);
+            byte y = Unsafe.Add(ref rB, i);
             if (x == y) continue;
             // Label length octets are at most 63, so a fold of the range 'A'..'Z' cannot change them.
             if ((uint)(x - 'A') <= 'Z' - 'A') x |= 0x20;
@@ -419,18 +461,71 @@ public static class DnsNameWire
     /// <summary>Case-insensitive hash of an uncompressed name.</summary>
     public static int GetHashCode(ReadOnlySpan<byte> wire)
     {
-        uint hash = 2166136261u ^ (uint)s_hashSeed;
+        int len = wire.Length;
+        if (Sse42.X64.IsSupported && Vector128.IsHardwareAccelerated)
+        {
+            ulong hash = (uint)s_hashSeed ^ ((ulong)(uint)len * 0x9E3779B97F4A7C15UL);
+            ref byte r0 = ref MemoryMarshal.GetReference(wire);
+            if (len >= Vector128<byte>.Count)
+            {
+                nuint ulen = (nuint)len;
+                nuint last = ulen - (nuint)Vector128<byte>.Count;
+                nuint i = 0;
+                while (i < last)
+                {
+                    Vector128<ulong> lower = FoldAsciiLower(Vector128.LoadUnsafe(ref r0, i)).AsUInt64();
+                    hash = Sse42.X64.Crc32(hash, lower.GetElement(0));
+                    hash = Sse42.X64.Crc32(hash, lower.GetElement(1));
+                    i += (nuint)Vector128<byte>.Count;
+                }
+                Vector128<ulong> tail = FoldAsciiLower(Vector128.LoadUnsafe(ref r0, last)).AsUInt64();
+                hash = Sse42.X64.Crc32(hash, tail.GetElement(0));
+                hash = Sse42.X64.Crc32(hash, tail.GetElement(1));
+                return (int)hash;
+            }
+            if (len >= sizeof(ulong))
+            {
+                ulong first = FoldAsciiLower(Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<ulong>(ref r0)).AsByte()).AsUInt64().ToScalar();
+                ulong last = FoldAsciiLower(Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref r0, len - sizeof(ulong)))).AsByte()).AsUInt64().ToScalar();
+                hash = Sse42.X64.Crc32(hash, first);
+                hash = Sse42.X64.Crc32(hash, last);
+                return (int)hash;
+            }
+            uint h32 = (uint)hash;
+            for (int i = 0; i < len; i++)
+            {
+                byte b = Unsafe.Add(ref r0, i);
+                if ((uint)(b - 'A') <= 'Z' - 'A') b |= 0x20;
+                h32 = Sse42.Crc32(h32, b);
+            }
+            return (int)h32;
+        }
+        uint fnv = 2166136261u ^ (uint)s_hashSeed;
         foreach (byte raw in wire)
         {
             byte b = raw;
             if ((uint)(b - 'A') <= 'Z' - 'A') b |= 0x20;
-            hash = (hash ^ b) * 16777619u;
+            fnv = (fnv ^ b) * 16777619u;
         }
-        return (int)hash;
+        return (int)fnv;
     }
 
     public static bool HasUpperCase(ReadOnlySpan<byte> wire)
     {
+        int len = wire.Length;
+        if (Vector128.IsHardwareAccelerated && len >= Vector128<byte>.Count)
+        {
+            ref byte r0 = ref MemoryMarshal.GetReference(wire);
+            nuint last = (nuint)(len - Vector128<byte>.Count);
+            Vector128<byte> vA = Vector128.Create((byte)'A');
+            Vector128<byte> vRange = Vector128.Create((byte)('Z' - 'A'));
+            for (nuint i = 0; i < last; i += (nuint)Vector128<byte>.Count)
+            {
+                if (Vector128.LessThanOrEqual(Vector128.LoadUnsafe(ref r0, i) - vA, vRange) != Vector128<byte>.Zero)
+                    return true;
+            }
+            return Vector128.LessThanOrEqual(Vector128.LoadUnsafe(ref r0, last) - vA, vRange) != Vector128<byte>.Zero;
+        }
         foreach (byte b in wire) if ((uint)(b - 'A') <= 'Z' - 'A') return true;
         return false;
     }
@@ -438,11 +533,29 @@ public static class DnsNameWire
     /// <summary>Copies a name and folds ASCII letters to lower case.</summary>
     public static void ToLower(ReadOnlySpan<byte> wire, Span<byte> destination)
     {
-        for (int i = 0; i < wire.Length; i++)
+        int len = wire.Length;
+        if ((uint)destination.Length < (uint)len)
+            throw new IndexOutOfRangeException();
+        if (Vector128.IsHardwareAccelerated && len >= Vector128<byte>.Count)
         {
-            byte b = wire[i];
+            ref byte src = ref MemoryMarshal.GetReference(wire);
+            ref byte dst = ref MemoryMarshal.GetReference(destination);
+            if (Unsafe.AreSame(ref src, ref dst) || !wire.Overlaps(destination))
+            {
+                nuint last = (nuint)(len - Vector128<byte>.Count);
+                for (nuint i = 0; i < last; i += (nuint)Vector128<byte>.Count)
+                    FoldAsciiLower(Vector128.LoadUnsafe(ref src, i)).StoreUnsafe(ref dst, i);
+                FoldAsciiLower(Vector128.LoadUnsafe(ref src, last)).StoreUnsafe(ref dst, last);
+                return;
+            }
+        }
+        ref byte s0 = ref MemoryMarshal.GetReference(wire);
+        ref byte d0 = ref MemoryMarshal.GetReference(destination);
+        for (nuint i = 0, ulen = (nuint)len; i < ulen; i++)
+        {
+            byte b = Unsafe.Add(ref s0, i);
             if ((uint)(b - 'A') <= 'Z' - 'A') b |= 0x20;
-            destination[i] = b;
+            Unsafe.Add(ref d0, i) = b;
         }
     }
 
@@ -462,36 +575,49 @@ public static class DnsNameWire
     }
 
     /// <summary>Canonical order: compare labels from the rightmost, as lower-case octet strings.</summary>
+    [SkipLocalsInit]
     public static int CompareCanonical(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
     {
+        if (a.SequenceEqual(b)) return 0;
         Span<byte> offsetsA = stackalloc byte[128];
         Span<byte> offsetsB = stackalloc byte[128];
         int countA = LabelOffsets(a, offsetsA), countB = LabelOffsets(b, offsetsB);
         int i = countA - 1, j = countB - 1;
         for (; i >= 0 && j >= 0; i--, j--)
         {
-            ReadOnlySpan<byte> la = a.Slice(offsetsA[i] + 1, a[offsetsA[i]]);
-            ReadOnlySpan<byte> lb = b.Slice(offsetsB[j] + 1, b[offsetsB[j]]);
-            int min = Math.Min(la.Length, lb.Length);
+            int offA = offsetsA[i], offB = offsetsB[j];
+            int lenA = a[offA], lenB = b[offB];
+            ref byte rA = ref Unsafe.Add(ref MemoryMarshal.GetReference(a), offA + 1);
+            ref byte rB = ref Unsafe.Add(ref MemoryMarshal.GetReference(b), offB + 1);
+            int min = Math.Min(lenA, lenB);
             for (int k = 0; k < min; k++)
             {
-                byte x = la[k], y = lb[k];
-                if ((uint)(x - 'A') <= 'Z' - 'A') x |= 0x20;
-                if ((uint)(y - 'A') <= 'Z' - 'A') y |= 0x20;
-                if (x != y) return x < y ? -1 : 1;
+                byte x = Unsafe.Add(ref rA, k), y = Unsafe.Add(ref rB, k);
+                if (x != y)
+                {
+                    if ((uint)(x - 'A') <= 'Z' - 'A') x |= 0x20;
+                    if ((uint)(y - 'A') <= 'Z' - 'A') y |= 0x20;
+                    if (x != y) return x < y ? -1 : 1;
+                }
             }
-            if (la.Length != lb.Length) return la.Length < lb.Length ? -1 : 1;
+            if (lenA != lenB) return lenA < lenB ? -1 : 1;
         }
         return countA.CompareTo(countB);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int LabelOffsets(ReadOnlySpan<byte> wire, Span<byte> offsets)
     {
-        int count = 0, pos = 0;
-        while (pos < wire.Length && wire[pos] != 0 && count < offsets.Length)
+        int count = 0, pos = 0, len = wire.Length;
+        ref byte w = ref MemoryMarshal.GetReference(wire);
+        ref byte o = ref MemoryMarshal.GetReference(offsets);
+        while (pos < len)
         {
-            offsets[count++] = (byte)pos;
-            pos += 1 + wire[pos];
+            byte labelLen = Unsafe.Add(ref w, pos);
+            if (labelLen == 0) break;
+            if (count >= 128) break;
+            Unsafe.Add(ref o, count++) = (byte)pos;
+            pos += 1 + labelLen;
         }
         return count;
     }
@@ -500,23 +626,29 @@ public static class DnsNameWire
     public static bool TryParse(ReadOnlySpan<char> text, Span<byte> destination, out int written)
     {
         written = 0;
-        if (destination.IsEmpty) return false;
-        if (text.Length == 0 || (text.Length == 1 && text[0] == '.'))
+        int destLen = destination.Length;
+        if (destLen == 0) return false;
+        int textLen = text.Length;
+        if (textLen == 0 || (textLen == 1 && text[0] == '.'))
         {
             destination[0] = 0;
             written = 1;
             return true;
         }
+        int maxLen = Math.Min(destLen, DnsName.MaxWireLength);
+        int maxDataPos = maxLen - 1;
+        ref char src = ref MemoryMarshal.GetReference(text);
+        ref byte dst = ref MemoryMarshal.GetReference(destination);
         int labelStart = 0, pos = 1, labelLength = 0;
-        for (int i = 0; i < text.Length; i++)
+        for (int i = 0; i < textLen; i++)
         {
-            char c = text[i];
+            char c = Unsafe.Add(ref src, i);
             if (c == '.')
             {
                 if (labelLength == 0) return false;
-                destination[labelStart] = (byte)labelLength;
+                Unsafe.Add(ref dst, labelStart) = (byte)labelLength;
                 labelStart = pos;
-                if (pos >= destination.Length || pos >= DnsName.MaxWireLength) return false;
+                if (pos >= maxLen) return false;
                 pos++;
                 labelLength = 0;
                 continue;
@@ -524,12 +656,12 @@ public static class DnsNameWire
             byte b;
             if (c == '\\')
             {
-                if (i + 1 >= text.Length) return false;
-                char next = text[i + 1];
+                if (i + 1 >= textLen) return false;
+                char next = Unsafe.Add(ref src, i + 1);
                 if (char.IsAsciiDigit(next))
                 {
-                    if (i + 3 >= text.Length || !char.IsAsciiDigit(text[i + 2]) || !char.IsAsciiDigit(text[i + 3])) return false;
-                    int value = (next - '0') * 100 + (text[i + 2] - '0') * 10 + (text[i + 3] - '0');
+                    if (i + 3 >= textLen || !char.IsAsciiDigit(Unsafe.Add(ref src, i + 2)) || !char.IsAsciiDigit(Unsafe.Add(ref src, i + 3))) return false;
+                    int value = (next - '0') * 100 + (Unsafe.Add(ref src, i + 2) - '0') * 10 + (Unsafe.Add(ref src, i + 3) - '0');
                     if (value > 255) return false;
                     b = (byte)value;
                     i += 3;
@@ -544,76 +676,131 @@ public static class DnsNameWire
             else if (c > 0x7F) return false;
             else b = (byte)c;
 
-            if (labelLength == DnsName.MaxLabelLength || pos >= destination.Length || pos >= DnsName.MaxWireLength - 1) return false;
-            destination[pos++] = b;
+            if (labelLength == DnsName.MaxLabelLength || pos >= maxDataPos) return false;
+            Unsafe.Add(ref dst, pos++) = b;
             labelLength++;
         }
         if (labelLength == 0)
         {
             // The text ended with a dot: the reserved length octet is the root label.
-            destination[labelStart] = 0;
+            Unsafe.Add(ref dst, labelStart) = 0;
             written = pos;
             return true;
         }
-        destination[labelStart] = (byte)labelLength;
-        if (pos >= destination.Length) return false;
-        destination[pos++] = 0;
+        Unsafe.Add(ref dst, labelStart) = (byte)labelLength;
+        if (pos >= destLen) return false;
+        Unsafe.Add(ref dst, pos++) = 0;
         written = pos;
         return true;
     }
+
+    // 0 = safe printable ASCII, 1 = backslash escape (\c), 2 = decimal escape (\DDD)
+    private static ReadOnlySpan<byte> FormatCharClass =>
+    [
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, // 0x00..0x0F
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, // 0x10..0x1F
+        2, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, // 0x20..0x2F (' ', '"', '$', '(', ')', '.')
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, // 0x30..0x3F (';')
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x40..0x4F ('@')
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, // 0x50..0x5F ('\')
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x60..0x6F
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2  // 0x70..0x7F (0x7F)
+    ];
 
     /// <summary>Converts wire format to presentation format with RFC 1035 escapes.</summary>
     public static bool TryFormat(ReadOnlySpan<byte> wire, Span<char> destination, out int charsWritten, bool trailingDot = false)
     {
         charsWritten = 0;
-        if (wire.Length <= 1 || wire[0] == 0)
+        int wireLen = wire.Length;
+        int destLen = destination.Length;
+        if (wireLen <= 1 || wire[0] == 0)
         {
-            if (destination.IsEmpty) return false;
+            if (destLen == 0) return false;
             destination[0] = '.';
             charsWritten = 1;
             return true;
         }
+        ref byte src = ref MemoryMarshal.GetReference(wire);
+        ref char dst = ref MemoryMarshal.GetReference(destination);
+        ref byte cls = ref MemoryMarshal.GetReference(FormatCharClass);
         int pos = 0, w = 0;
-        while (pos < wire.Length && wire[pos] != 0)
+        while (pos < wireLen)
         {
-            int len = wire[pos++];
-            if (pos + len > wire.Length) return false;
+            int len = Unsafe.Add(ref src, pos++);
+            if (len == 0) break;
+            if (pos + len > wireLen) return false;
             if (w != 0)
             {
-                if (w >= destination.Length) return false;
-                destination[w++] = '.';
+                if (w >= destLen) return false;
+                Unsafe.Add(ref dst, w++) = '.';
             }
-            for (int i = 0; i < len; i++)
+            if (w + len <= destLen)
             {
-                byte b = wire[pos + i];
-                if (b is (byte)'.' or (byte)'\\' or (byte)'"' or (byte)';' or (byte)'(' or (byte)')' or (byte)'@' or (byte)'$')
+                int i = 0;
+                for (; i < len; i++)
                 {
-                    if (w + 2 > destination.Length) return false;
-                    destination[w++] = '\\';
-                    destination[w++] = (char)b;
+                    byte b = Unsafe.Add(ref src, pos + i);
+                    if (b < 0x80 && Unsafe.Add(ref cls, b) == 0)
+                    {
+                        Unsafe.Add(ref dst, w++) = (char)b;
+                    }
+                    else
+                    {
+                        if (!WriteEscapedByte(b, ref dst, destLen, ref w)) return false;
+                        // Continue remaining bytes with bounds checking
+                        for (i++; i < len; i++)
+                        {
+                            byte rb = Unsafe.Add(ref src, pos + i);
+                            if (rb < 0x80 && Unsafe.Add(ref cls, rb) == 0)
+                            {
+                                if (w >= destLen) return false;
+                                Unsafe.Add(ref dst, w++) = (char)rb;
+                            }
+                            else if (!WriteEscapedByte(rb, ref dst, destLen, ref w)) return false;
+                        }
+                        break;
+                    }
                 }
-                else if (b is < 0x21 or > 0x7E)
+            }
+            else
+            {
+                for (int i = 0; i < len; i++)
                 {
-                    if (w + 4 > destination.Length) return false;
-                    destination[w++] = '\\';
-                    destination[w++] = (char)('0' + b / 100);
-                    destination[w++] = (char)('0' + b / 10 % 10);
-                    destination[w++] = (char)('0' + b % 10);
-                }
-                else
-                {
-                    if (w >= destination.Length) return false;
-                    destination[w++] = (char)b;
+                    byte b = Unsafe.Add(ref src, pos + i);
+                    if (b < 0x80 && Unsafe.Add(ref cls, b) == 0)
+                    {
+                        if (w >= destLen) return false;
+                        Unsafe.Add(ref dst, w++) = (char)b;
+                    }
+                    else if (!WriteEscapedByte(b, ref dst, destLen, ref w)) return false;
                 }
             }
             pos += len;
         }
         if (trailingDot)
         {
-            if (w >= destination.Length) return false;
-            destination[w++] = '.';
+            if (w >= destLen) return false;
+            Unsafe.Add(ref dst, w++) = '.';
         }
         charsWritten = w;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool WriteEscapedByte(byte b, ref char dst, int destLen, ref int w)
+    {
+        if (b < 0x80 && Unsafe.Add(ref MemoryMarshal.GetReference(FormatCharClass), b) == 1)
+        {
+            if (w + 2 > destLen) return false;
+            Unsafe.Add(ref dst, w++) = '\\';
+            Unsafe.Add(ref dst, w++) = (char)b;
+            return true;
+        }
+        if (w + 4 > destLen) return false;
+        Unsafe.Add(ref dst, w++) = '\\';
+        Unsafe.Add(ref dst, w++) = (char)('0' + b / 100);
+        Unsafe.Add(ref dst, w++) = (char)('0' + b / 10 % 10);
+        Unsafe.Add(ref dst, w++) = (char)('0' + b % 10);
         return true;
     }
 }

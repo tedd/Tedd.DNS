@@ -55,6 +55,7 @@ public sealed class DnsZoneFile
     private readonly List<DnsRecord> _records = [];
     private readonly List<DnsZoneFileError> _errors = [];
     private readonly List<FileStamp> _stamps = [];
+    private readonly List<PresentationToken> _tokens = new(16);
     private DnsName _origin;
     private DnsName? _owner;
     private uint? _ttlDirective, _lastTtl, _soaMinimum;
@@ -340,7 +341,7 @@ public sealed class DnsZoneFile
             try
             {
                 _entryLine = startLine;
-                ReadEntry(text[start..Math.Min(position, text.Length)]);
+                ReadEntry(text.AsSpan(start, Math.Min(position, text.Length) - start));
             }
             catch (Exception e) when (e is FormatException or ArgumentException or OverflowException)
             {
@@ -350,19 +351,20 @@ public sealed class DnsZoneFile
         }
     }
 
-    private void ReadEntry(string entry)
+    private void ReadEntry(ReadOnlySpan<char> entry)
     {
-        List<PresentationToken> tokens = PresentationToken.Tokenize(entry);
-        if (tokens.Count == 0) return;
-        if (!tokens[0].Quoted && tokens[0].Text.StartsWith('$'))
+        _tokens.Clear();
+        PresentationToken.Tokenize(entry, _tokens);
+        if (_tokens.Count == 0) return;
+        if (!_tokens[0].Quoted && _tokens[0].Text.StartsWith('$'))
         {
-            ReadDirective(tokens);
+            ReadDirective(_tokens);
             return;
         }
         // An entry that starts with white space has the owner name of the record before it.
         bool hasOwner = entry[0] is not (' ' or '\t');
-        if (hasOwner) ReadRecord(tokens, 1, DnsName.Parse(tokens[0].Text, _origin));
-        else ReadRecord(tokens, 0, null);
+        if (hasOwner) ReadRecord(_tokens, 1, DnsName.Parse(_tokens[0].Text, _origin));
+        else ReadRecord(_tokens, 0, null);
     }
 
     private void ReadDirective(List<PresentationToken> tokens)
