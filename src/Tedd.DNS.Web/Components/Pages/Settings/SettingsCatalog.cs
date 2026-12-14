@@ -70,6 +70,7 @@ public static class SettingsCatalog
         new(UiConfigKeys.PasswordSignIn, "\"true\" or \"false\": the sign-in page shows the password form.", "true", SignInPage, "Sign-in"),
         new(UiConfigKeys.PasskeySignIn, "\"true\" or \"false\": the sign-in page offers passkeys.", "true", SignInPage, "Sign-in"),
         new(UiConfigKeys.McpEnabled, "\"true\" or \"false\": the MCP server at /mcp accepts the access tokens that users make on the page Your account → AI access (MCP).", "true", McpPage, "AI access (MCP)"),
+        new(UiConfigKeys.UpdateCheckEnabled, "\"true\" or \"false\": periodically check GitHub for a newer version of Tedd.DNS and notify users in the web interface.", "true", SystemPage, "System"),
     ];
 
     private static readonly Dictionary<string, SettingsKeyInfo> ByKey = All.ToDictionary(info => info.Key, StringComparer.Ordinal);

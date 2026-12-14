@@ -42,6 +42,12 @@ window.teddDns = {
     },
     origin() {
         return window.location.origin;
+    },
+    dismissedUpdate() {
+        try { return localStorage.getItem("tedd-dismissed-update") || ""; } catch { return ""; }
+    },
+    dismissUpdate(version) {
+        try { localStorage.setItem("tedd-dismissed-update", version || ""); } catch { /* See above. */ }
     }
 };
 window.teddDns.applyTheme();

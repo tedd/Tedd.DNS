@@ -5,6 +5,7 @@
 @inject DnsServerHost Host
 @inject QueryLogIndex Log
 @inject SettingsSystemInfo SystemInfo
+@inject UpdateCheckService Updates
 @inject IJSRuntime JS
 
 <SettingsPage Title="System" Icon="server" Lead="What runs here, where the data is stored, which addresses the servers listen on, and how much work the DNS server did.">
@@ -14,6 +15,18 @@
                 <dt>Version</dt>
                 <dd>
                     <strong>Tedd.DNS @SystemInfo.Version</strong>
+                    @if (Updates.IsUpdateAvailable)
+                    {
+                        <span class="badge badge-local">Update available: @Updates.LatestVersion</span>
+                    }
+                    else if (!Updates.IsEnabled)
+                    {
+                        <span class="badge badge-muted">Update check off</span>
+                    }
+                    else if (Updates.LastCheckedAt is not null && Updates.LastError is null)
+                    {
+                        <span class="badge badge-ok">Up to date</span>
+                    }
                     @if (SystemInfo.Revision is { } revision)
                     {
                         <span class="settings-source mono">Source revision @revision</span>
@@ -36,6 +49,44 @@
                 <dd class="mono">@SystemInfo.ContentRoot</dd>
             </dl>
         </div>
+        @if (Updates.IsUpdateAvailable)
+        {
+            <div class="settings-note">
+                <div class="alert" role="status" style="margin-bottom:0">
+                    <Icon Name="download" />
+                    <div>
+                        <strong>Tedd.DNS @Updates.LatestVersion is available</strong> (this installation runs @Updates.CurrentVersion).
+                        @if (SystemInfo.IsContainer)
+                        {
+                            <div class="muted">Pull the newer container image (<code>ghcr.io/tedd/tedd-dns:latest</code>) and recreate the container. Your <code>/data</code> volume keeps all settings and data.</div>
+                        }
+                        else
+                        {
+                            <div class="muted">Pull the latest source (<code>git pull</code>), run <code>dotnet publish</code> into the program directory, and restart the service.</div>
+                        }
+                        <div style="margin-top:.35rem">
+                            <a href="@Updates.ReleaseUrl" target="_blank" rel="noopener noreferrer">View on GitHub</a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        }
+        <SettingsRow Name="Check for updates" Key="@UiConfigKeys.UpdateCheckEnabled" Help="Periodically checks GitHub for a newer version of Tedd.DNS and notifies users in the web interface. No data about your installation is sent.">
+            <div class="settings-inline">
+                <Toggle Value="Updates.IsEnabled" ValueChanged="SetUpdateCheckAsync" Label="Check for updates">@(Updates.IsEnabled ? "On" : "Off")</Toggle>
+                <button type="button" class="btn btn-sm" disabled="@(Busy || Updates.IsChecking)" @onclick="CheckForUpdatesAsync">
+                    <Icon Name="refresh" /> @(Updates.IsChecking ? "Checking…" : "Check now")
+                </button>
+            </div>
+            @if (Updates.LastError is { } updateError)
+            {
+                <span class="settings-source">Last check failed@(Updates.LastCheckedAt is { } failedAt ? $" ({Clock.Format(failedAt, "yyyy-MM-dd HH:mm")})" : ""): @updateError</span>
+            }
+            else if (Updates.LastCheckedAt is { } checkedAt)
+            {
+                <span class="settings-source">Last checked @Clock.Format(checkedAt, "yyyy-MM-dd HH:mm")@(Updates.LatestVersion is { } latest ? $" · latest {latest}" : "").</span>
+            }
+        </SettingsRow>
     </SettingsCard>
 
     <SettingsCard Title="Storage" Icon="database" Sub="Start-up settings. A change needs a new start of the program.">
@@ -395,9 +446,18 @@
     protected override void OnInitialized()
     {
         base.OnInitialized();
+        Updates.Changed += OnUpdatesChanged;
         (module, moduleConfiguration) = (SystemInfo.Module, SystemInfo.ModuleConfiguration);
         ReadServer();
         StartTimer(TimeSpan.FromSeconds(2));
+    }
+
+    private void OnUpdatesChanged() => _ = InvokeAsync(StateHasChanged);
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) Updates.Changed -= OnUpdatesChanged;
+        base.Dispose(disposing);
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -445,6 +505,20 @@
         await Host.NotifyChangedAsync();
         ReadServer();
     }, "The store was read.", "The store could not be read");
+
+    private Task SetUpdateCheckAsync(bool enabled) => RunAsync(async () =>
+    {
+        await Settings.SetAsync(UiConfigKeys.UpdateCheckEnabled, enabled);
+        if (enabled && Updates.LastCheckedAt is null) _ = Updates.CheckNowAsync();
+    }, enabled ? "Update checks are on." : "Update checks are off.", "The setting was not saved");
+
+    private async Task CheckForUpdatesAsync()
+    {
+        bool ok = await Updates.CheckNowAsync();
+        if (!ok) Toasts.Error("The update check failed: " + (Updates.LastError ?? "unknown error"));
+        else if (Updates.IsUpdateAvailable) Toasts.Show($"Tedd.DNS {Updates.LatestVersion} is available.");
+        else Toasts.Show($"Tedd.DNS {Updates.CurrentVersion} is up to date.");
+    }
 
     private Task ReadLogAsync() => RunAsync(() => Log.RefreshAsync(flush: true), "The query log was read.", "The query log could not be read");
 

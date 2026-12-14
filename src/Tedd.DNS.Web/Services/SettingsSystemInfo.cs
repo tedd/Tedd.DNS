@@ -34,6 +34,11 @@ public sealed partial class SettingsSystemInfo(IConfiguration configuration, IWe
     /// <summary>The source revision that the program was built from, or null.</summary>
     public string? Revision { get; } = InformationalVersion().Split('+') is { Length: > 1 } parts ? parts[1] : null;
 
+    /// <summary>True if this process appears to be running inside a container.</summary>
+    public bool IsContainer { get; } = string.Equals(Environment.GetEnvironmentVariable("DOTNET_RUNNING_IN_CONTAINER"), "true", StringComparison.OrdinalIgnoreCase)
+        || File.Exists("/.dockerenv")
+        || File.Exists("/run/.containerenv");
+
     public string Runtime => RuntimeInformation.FrameworkDescription;
     public string OperatingSystem => $"{RuntimeInformation.OSDescription} ({RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()})";
     public string MachineName => Environment.MachineName;

@@ -14,13 +14,15 @@ ARG DOTNET_VERSION=10.0
 # ---- Build: runs on the platform of the build computer and compiles for the target architecture. ----
 FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:${DOTNET_VERSION} AS build
 ARG TARGETARCH
+ARG SOURCE_REVISION=""
 WORKDIR /source
 COPY . .
 # Framework-dependent, not trimmed, not single-file: the storage modules load from the program folder and the
 # C# scripts compile at run time.
-RUN dotnet publish src/Tedd.DNS.Web/Tedd.DNS.Web.csproj -c Release -a $TARGETARCH --self-contained false -o /out/web \
- && dotnet publish src/Tedd.DNS.ModularServer.Host/Tedd.DNS.ModularServer.Host.csproj -c Release -a $TARGETARCH --self-contained false -o /out/server \
- && dotnet publish src/Tedd.DNS.SimpleDnsServer/Tedd.DNS.SimpleDnsServer.csproj -c Release -a $TARGETARCH --self-contained false -o /out/simple \
+RUN rev_arg="${SOURCE_REVISION:+-p:SourceRevisionId=$SOURCE_REVISION}" \
+ && dotnet publish src/Tedd.DNS.Web/Tedd.DNS.Web.csproj -c Release -a $TARGETARCH --self-contained false $rev_arg -o /out/web \
+ && dotnet publish src/Tedd.DNS.ModularServer.Host/Tedd.DNS.ModularServer.Host.csproj -c Release -a $TARGETARCH --self-contained false $rev_arg -o /out/server \
+ && dotnet publish src/Tedd.DNS.SimpleDnsServer/Tedd.DNS.SimpleDnsServer.csproj -c Release -a $TARGETARCH --self-contained false $rev_arg -o /out/simple \
  && mkdir -p /out/data
 
 # ---- QUIC library for HTTP/3 (DNS over HTTPS) ----

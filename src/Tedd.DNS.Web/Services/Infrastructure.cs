@@ -132,6 +132,8 @@ public static class UiConfigKeys
     public const string PasskeySignIn = "ui.passkeySignIn";
     /// <summary>"true" (default) or "false": the MCP server at /mcp accepts the access tokens of the users. "false" refuses all tokens.</summary>
     public const string McpEnabled = "mcp.enabled";
+    /// <summary>"true" (default) or "false": periodically check GitHub for a newer version of Tedd.DNS and notify users in the web interface.</summary>
+    public const string UpdateCheckEnabled = "ui.updateCheck";
 }
 
 /// <summary>Read and write access to the configuration values of the store, with a copy in memory.</summary>

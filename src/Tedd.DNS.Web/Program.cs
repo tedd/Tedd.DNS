@@ -92,6 +92,7 @@ builder.Services.AddSingleton<CertificateService>();
 builder.Services.AddSingleton<BackupService>();
 builder.Services.AddSingleton<PiHoleImportService>();
 builder.Services.AddSingleton<OwnSessionKeeper>();
+builder.Services.AddSingleton<UpdateCheckService>();
 builder.Services.AddScoped<UserContext>();
 builder.Services.AddScoped<UserAdminService>();
 builder.Services.AddScoped<BrowserClock>();
@@ -106,6 +107,22 @@ builder.Services.AddHostedService(services => services.GetRequiredService<DataUp
 builder.Services.AddHostedService(services => services.GetRequiredService<DnsServerHost>());
 builder.Services.AddHostedService(services => services.GetRequiredService<GravityService>());
 builder.Services.AddHostedService(services => services.GetRequiredService<QueryLogIndex>());
+builder.Services.AddHostedService(services => services.GetRequiredService<UpdateCheckService>());
+builder.Services.AddHttpClient(UpdateCheckService.HttpClientName, client =>
+    {
+        client.Timeout = TimeSpan.FromSeconds(15);
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Tedd.DNS");
+        client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        client.DefaultRequestHeaders.Accept.ParseAdd("application/xml");
+        client.DefaultRequestHeaders.Accept.ParseAdd("*/*");
+    })
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        AutomaticDecompression = DecompressionMethods.All,
+        MaxAutomaticRedirections = 5,
+        ConnectTimeout = TimeSpan.FromSeconds(10),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+    });
 builder.Services.AddHttpClient("gravity", client =>
     {
         client.Timeout = TimeSpan.FromMinutes(5);

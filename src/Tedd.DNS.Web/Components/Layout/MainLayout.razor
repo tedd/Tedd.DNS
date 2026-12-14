@@ -6,6 +6,7 @@
 @inject NavigationManager Navigation
 @inject DnsServerHost Host
 @inject DataUpgradeService Upgrade
+@inject UpdateCheckService Updates
 @inject BrowserClock Clock
 @inject IJSRuntime JS
 
@@ -82,6 +83,28 @@
                     </Authorized>
                 </AuthorizeView>
             }
+            @if (Updates.IsUpdateAvailable && !string.Equals(dismissedUpdateVersion, Updates.LatestVersion, StringComparison.Ordinal))
+            {
+                <AuthorizeView>
+                    <Authorized>
+                        <div class="alert" role="status">
+                            <Icon Name="download" />
+                            <span class="grow">
+                                A newer version of Tedd.DNS is available: <strong>@Updates.LatestVersion</strong> (this server runs @Updates.CurrentVersion).
+                                @if (context.User.IsInRole(AppRoles.Admin))
+                                {
+                                    <text> <a href="settings">Update details</a> · <a href="@Updates.ReleaseUrl" target="_blank" rel="noopener noreferrer">GitHub</a></text>
+                                }
+                                else
+                                {
+                                    <text> <a href="@Updates.ReleaseUrl" target="_blank" rel="noopener noreferrer">GitHub</a></text>
+                                }
+                            </span>
+                            <button type="button" class="btn btn-ghost btn-icon" style="margin:-.3rem -.35rem -.3rem 0" @onclick="DismissUpdateAsync" title="Dismiss until the next version" aria-label="Dismiss update notification"><Icon Name="x" /></button>
+                        </div>
+                    </Authorized>
+                </AuthorizeView>
+            }
             <ErrorBoundary @ref="boundary">
                 @Body
             </ErrorBoundary>
@@ -103,12 +126,14 @@
     private ErrorBoundary? boundary;
     private Timer? timer;
     private string serverText = "", serverDetail = "", serverTone = "";
+    private string dismissedUpdateVersion = "";
 
     protected override void OnInitialized()
     {
         path = Navigation.ToBaseRelativePath(Navigation.Uri).Split('?', '#')[0];
         Navigation.LocationChanged += OnLocationChanged;
         Upgrade.Changed += OnUpgradeChanged;
+        Updates.Changed += OnUpdatesChanged;
         ReadServer();
         timer = new Timer(_ =>
         {
@@ -124,6 +149,11 @@
         try
         {
             Clock.Set(await JS.InvokeAsync<int>("teddDns.timezoneOffset"));
+            dismissedUpdateVersion = await JS.InvokeAsync<string>("teddDns.dismissedUpdate");
+            if (Updates.IsUpdateAvailable && string.Equals(dismissedUpdateVersion, Updates.LatestVersion, StringComparison.Ordinal))
+            {
+                StateHasChanged();
+            }
         }
         catch (Exception e) when (e is JSException or InvalidOperationException or OperationCanceledException or JSDisconnectedException)
         {
@@ -163,6 +193,22 @@
 
     private void OnUpgradeChanged() => _ = InvokeAsync(StateHasChanged);
 
+    private void OnUpdatesChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private async Task DismissUpdateAsync()
+    {
+        if (Updates.LatestVersion is not { Length: > 0 } version) return;
+        dismissedUpdateVersion = version;
+        try
+        {
+            await JS.InvokeVoidAsync("teddDns.dismissUpdate", version);
+        }
+        catch (Exception e) when (e is JSException or InvalidOperationException or OperationCanceledException or JSDisconnectedException)
+        {
+            // Dismissed for this connection even if storage is blocked.
+        }
+    }
+
     private async Task ToggleThemeAsync() => await JS.InvokeVoidAsync("teddDns.toggleTheme");
 
     private static string Initial(string? name) => string.IsNullOrEmpty(name) ? "?" : name[..1];
@@ -171,6 +217,7 @@
     {
         Navigation.LocationChanged -= OnLocationChanged;
         Upgrade.Changed -= OnUpgradeChanged;
+        Updates.Changed -= OnUpdatesChanged;
         timer?.Dispose();
     }
 }
