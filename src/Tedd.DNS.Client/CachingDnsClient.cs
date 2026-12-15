@@ -393,11 +393,25 @@ public sealed class CachingDnsClient : IDnsClient
         pos += 4;
 
         byte flags = (byte)((Unsafe.Add(ref qRef, 3) & 0x10) != 0 ? 1 : 0); // CD bit is bit 4 of byte 3.
+        uint anNs = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref qRef, 6));
         ushort additionalCount = BinaryPrimitives.ReadUInt16BigEndian(query.Slice(10, 2));
         if (additionalCount != 0)
         {
-            DnsHeader.TryRead(query, out DnsHeader header);
-            if (DnsMessageInfo.TryGetEdnsFromPosition(query, pos, in header, out DnsEdnsView edns))
+            // Fast path: standard EDNS(0) query with 0 answers, 0 authorities, 1 additional OPT record at root name.
+            if (anNs == 0 && additionalCount == 1 && pos + 11 <= qLen
+                && Unsafe.Add(ref qRef, pos) == 0
+                && Unsafe.Add(ref qRef, pos + 1) == 0
+                && Unsafe.Add(ref qRef, pos + 2) == (byte)DnsRecordType.OPT)
+            {
+                int rdLen = (Unsafe.Add(ref qRef, pos + 9) << 8) | Unsafe.Add(ref qRef, pos + 10);
+                if (pos + 11 + rdLen <= qLen)
+                {
+                    flags |= 4;
+                    if ((Unsafe.Add(ref qRef, pos + 7) & 0x80) != 0) flags |= 2;
+                }
+            }
+            else if (DnsHeader.TryRead(query, out DnsHeader header)
+                && DnsMessageInfo.TryGetEdnsFromPosition(query, pos, in header, out DnsEdnsView edns))
             {
                 // A query without EDNS(0) must not receive a cached response that has an OPT record.
                 flags |= 4;
