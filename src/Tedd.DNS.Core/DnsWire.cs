@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace Tedd.DNS;
 
@@ -305,11 +306,21 @@ public ref struct DnsWireWriter
             }
             if (Compress && !LowercaseNames && _pos < 0x4000 && _offsetCount < NameOffsetTable.Length)
                 _offsets[_offsetCount++] = (uint)_pos | tag;
-            if (!Reserve(1 + len)) break;
-            if (LowercaseNames) DnsNameWire.ToLower(name.Slice(n, 1 + len), _buffer[_pos..]);
-            else name.Slice(n, 1 + len).CopyTo(_buffer[_pos..]);
-            _pos += 1 + len;
-            n += 1 + len;
+        if (!Reserve(1 + len)) break;
+            int labelTotal = 1 + len;
+            if (!LowercaseNames)
+            {
+                Unsafe.CopyBlockUnaligned(
+                    ref Unsafe.Add(ref MemoryMarshal.GetReference(_buffer), (nuint)_pos),
+                    ref Unsafe.Add(ref MemoryMarshal.GetReference(name), (nuint)n),
+                    (uint)labelTotal);
+            }
+            else
+            {
+                DnsNameWire.ToLower(name.Slice(n, labelTotal), _buffer[_pos..]);
+            }
+            _pos += labelTotal;
+            n += labelTotal;
         }
         if (Overflowed)
         {
@@ -328,11 +339,12 @@ public ref struct DnsWireWriter
 
     private readonly int FindSuffix(scoped ReadOnlySpan<byte> suffix, uint tag)
     {
-        ReadOnlySpan<byte> written = _buffer[.._pos];
         int count = _offsetCount;
-        for (int i = 0; i < count; i++)
+        ReadOnlySpan<byte> written = _buffer[.._pos];
+        ReadOnlySpan<uint> offsets = ((ReadOnlySpan<uint>)_offsets)[..count];
+        for (int i = 0; i < offsets.Length; i++)
         {
-            uint entry = _offsets[i];
+            uint entry = offsets[i];
             if ((entry & 0xFFFF0000u) != tag) continue;
             int offset = (int)(entry & 0xFFFFu);
             if (DnsNameWire.CompressedEquals(written, offset, suffix)) return offset;
