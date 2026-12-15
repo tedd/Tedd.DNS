@@ -346,21 +346,65 @@ public sealed class CachingDnsClient : IDnsClient
     internal static bool TryBuildKey(ReadOnlySpan<byte> query, Span<byte> key, out int keyLength)
     {
         keyLength = 0;
-        if (!DnsMessageReader.TryCreate(query, out DnsMessageReader reader)) return false;
-        DnsHeader header = reader.Header;
-        if (header.IsResponse || header.OpCode != DnsOpCode.Query || header.QuestionCount != 1) return false;
-        if (!reader.TryReadQuestion(out DnsQuestionView question) || !question.TryGetName(key, out int nameLength)) return false;
-        DnsNameWire.ToLower(key[..nameLength], key);
-        BinaryPrimitives.WriteUInt16BigEndian(key[nameLength..], (ushort)question.Type);
-        BinaryPrimitives.WriteUInt16BigEndian(key[(nameLength + 2)..], (ushort)question.Class);
-        byte flags = (byte)((header.Flags & DnsHeaderFlags.CheckingDisabled) != 0 ? 1 : 0);
-        if (header.AdditionalCount != 0 && DnsMessageInfo.TryGetEdnsFromPosition(query, reader.Position, in header, out DnsEdnsView edns))
+        int qLen = query.Length;
+        if (qLen < DnsHeader.Size + 5) return false;
+
+        ref byte qRef = ref MemoryMarshal.GetReference(query);
+        // QR == 0 (bit 7 of byte 2) and OpCode == 0 (bits 6..3 of byte 2) => (query[2] & 0xF8) == 0.
+        if ((Unsafe.Add(ref qRef, 2) & 0xF8) != 0) return false;
+        // QuestionCount == 1 (big-endian at offset 4).
+        if (Unsafe.Add(ref qRef, 4) != 0 || Unsafe.Add(ref qRef, 5) != 1) return false;
+
+        ref byte kRef = ref MemoryMarshal.GetReference(key);
+        int pos = DnsHeader.Size;
+        int nameLength = 0;
+        int maxName = Math.Min(key.Length - 5, DnsName.MaxWireLength);
+        while (true)
         {
-            // A query without EDNS(0) must not receive a cached response that has an OPT record.
-            flags |= 4;
-            if (edns.DnssecOk) flags |= 2;
+            if (pos >= qLen) return false;
+            byte labelLen = Unsafe.Add(ref qRef, pos);
+            if (labelLen == 0)
+            {
+                if (nameLength >= maxName) return false;
+                Unsafe.Add(ref kRef, nameLength) = 0;
+                nameLength++;
+                pos++;
+                break;
+            }
+            // The first question cannot contain a valid backward compression pointer; reject pointers or reserved bits.
+            if (labelLen > DnsName.MaxLabelLength) return false;
+            int nextPos = pos + 1 + labelLen;
+            int nextName = nameLength + 1 + labelLen;
+            if (nextPos >= qLen || nextName >= maxName) return false;
+            Unsafe.Add(ref kRef, nameLength) = labelLen;
+            for (int i = 1; i <= labelLen; i++)
+            {
+                byte b = Unsafe.Add(ref qRef, pos + i);
+                if ((uint)(b - 'A') <= ('Z' - 'A')) b = (byte)(b | 0x20);
+                Unsafe.Add(ref kRef, nameLength + i) = b;
+            }
+            pos = nextPos;
+            nameLength = nextName;
         }
-        key[nameLength + 4] = flags;
+        if (pos + 4 > qLen) return false;
+
+        // Copy QTYPE + QCLASS (4 bytes) directly in one unaligned 32-bit move.
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref kRef, nameLength), Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref qRef, pos)));
+        pos += 4;
+
+        byte flags = (byte)((Unsafe.Add(ref qRef, 3) & 0x10) != 0 ? 1 : 0); // CD bit is bit 4 of byte 3.
+        ushort additionalCount = BinaryPrimitives.ReadUInt16BigEndian(query.Slice(10, 2));
+        if (additionalCount != 0)
+        {
+            DnsHeader.TryRead(query, out DnsHeader header);
+            if (DnsMessageInfo.TryGetEdnsFromPosition(query, pos, in header, out DnsEdnsView edns))
+            {
+                // A query without EDNS(0) must not receive a cached response that has an OPT record.
+                flags |= 4;
+                if (edns.DnssecOk) flags |= 2;
+            }
+        }
+        Unsafe.Add(ref kRef, nameLength + 4) = flags;
         keyLength = nameLength + 5;
         return true;
     }
