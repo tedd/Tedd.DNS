@@ -99,6 +99,7 @@ public readonly struct DnsName : IEquatable<DnsName>, IComparable<DnsName>
     /// Parses a name of a zone file: "@" is <paramref name="origin"/>, and a name without a period at its end is
     /// relative to <paramref name="origin"/>. A name with a period at its end is complete.
     /// </summary>
+    [SkipLocalsInit]
     public static bool TryParse(ReadOnlySpan<char> text, DnsName origin, out DnsName name)
     {
         if (text is "@")
@@ -106,21 +107,48 @@ public readonly struct DnsName : IEquatable<DnsName>, IComparable<DnsName>
             name = origin;
             return true;
         }
-        if (text.IsEmpty || !TryParse(text, out name))
+        if (text.IsEmpty)
         {
             name = default;
             return false;
         }
-        if (origin.IsRoot || EndsWithPeriod(text)) return true;
-        ReadOnlySpan<byte> relative = name.Wire[..^1], suffix = origin.Wire;
-        if (relative.Length + suffix.Length > MaxWireLength)
+        Span<byte> buffer = stackalloc byte[MaxWireLength];
+        if (!DnsNameWire.TryParse(text, buffer, out int written))
+        {
+            if (!TryParse(text, out name))
+            {
+                name = default;
+                return false;
+            }
+            if (origin.IsRoot || EndsWithPeriod(text)) return true;
+            ReadOnlySpan<byte> rel = name.Wire[..^1], suf = origin.Wire;
+            if (rel.Length + suf.Length > MaxWireLength)
+            {
+                name = default;
+                return false;
+            }
+            byte[] combined = GC.AllocateUninitializedArray<byte>(rel.Length + suf.Length);
+            rel.CopyTo(combined);
+            suf.CopyTo(combined.AsSpan(rel.Length));
+            name = new DnsName(combined);
+            return true;
+        }
+        if (origin.IsRoot || EndsWithPeriod(text))
+        {
+            name = written == 1 ? default : new DnsName(buffer[..written].ToArray());
+            return true;
+        }
+        int relLen = written - 1;
+        ReadOnlySpan<byte> suffix = origin.Wire;
+        int totalLen = relLen + suffix.Length;
+        if (totalLen > MaxWireLength)
         {
             name = default;
             return false;
         }
-        byte[] wire = new byte[relative.Length + suffix.Length];
-        relative.CopyTo(wire);
-        suffix.CopyTo(wire.AsSpan(relative.Length));
+        byte[] wire = GC.AllocateUninitializedArray<byte>(totalLen);
+        buffer[..relLen].CopyTo(wire);
+        suffix.CopyTo(wire.AsSpan(relLen));
         name = new DnsName(wire);
         return true;
     }
