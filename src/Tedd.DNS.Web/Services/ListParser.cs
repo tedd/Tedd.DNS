@@ -338,20 +338,72 @@ public sealed class ListParser
     {
         invalid = false;
         text = text.TrimEnd('.');
-        if (text.IsEmpty || LocalNames.GetAlternateLookup<ReadOnlySpan<char>>().Contains(text) || IPAddress.TryParse(text, out _)) return null;
-        // A name with characters outside ASCII is changed to its "xn--" form; that path allocates, but it is rare.
-        string? converted = null;
-        if (!System.Text.Ascii.IsValid(text))
+        if (text.IsEmpty || LocalNames.GetAlternateLookup<ReadOnlySpan<char>>().Contains(text)) return null;
+        if ((char.IsAsciiDigit(text[0]) || text.Contains(':')) && IPAddress.TryParse(text, out _)) return null;
+
+        // Fast single-pass ASCII path: validates labels (1..63), total length (<= 253), counts labels, and checks case.
+        int len = text.Length;
+        int label = 0, labels = 1;
+        bool hasUpper = false, nonAscii = false;
+        if (len <= 253)
         {
-            converted = DnsData.ToHostName(text);
-            if (converted is null)
+            for (int i = 0; i < len; i++)
             {
-                invalid = true;
-                return null;
+                char c = text[i];
+                if (c == '.')
+                {
+                    if (label == 0) { invalid = true; return null; }
+                    label = 0;
+                    labels++;
+                }
+                else if ((uint)(c - 'a') <= ('z' - 'a') || (uint)(c - '0') <= ('9' - '0') || c is '-' or '_')
+                {
+                    if (++label > 63) { invalid = true; return null; }
+                }
+                else if ((uint)(c - 'A') <= ('Z' - 'A'))
+                {
+                    hasUpper = true;
+                    if (++label > 63) { invalid = true; return null; }
+                }
+                else if (c > '\x7F')
+                {
+                    nonAscii = true;
+                    break;
+                }
+                else
+                {
+                    invalid = true;
+                    return null;
+                }
             }
-            text = converted;
+            if (!nonAscii)
+            {
+                if (label == 0) { invalid = true; return null; }
+                if (labels < 2)
+                {
+                    invalid = !hostsFile;
+                    return null;
+                }
+                if (!hasUpper) return text.ToString();
+                return string.Create(len, text, static (dst, src) =>
+                {
+                    for (int i = 0; i < src.Length; i++)
+                    {
+                        char c = src[i];
+                        dst[i] = (uint)(c - 'A') <= ('Z' - 'A') ? (char)(c | 0x20) : c;
+                    }
+                });
+            }
         }
-        if (!DnsData.IsAsciiHostName(text) || !DnsName.TryParse(text, out DnsName name))
+        else if (System.Text.Ascii.IsValid(text))
+        {
+            invalid = true;
+            return null;
+        }
+
+        // A name with characters outside ASCII is changed to its "xn--" form; that path allocates, but it is rare.
+        string? converted = DnsData.ToHostName(text);
+        if (converted is null || !DnsData.IsAsciiHostName(converted) || !DnsName.TryParse(converted, out DnsName name))
         {
             invalid = true;
             return null;
