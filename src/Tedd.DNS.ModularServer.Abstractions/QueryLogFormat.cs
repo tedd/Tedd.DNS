@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace Tedd.DNS.Modular;
 
@@ -75,26 +77,40 @@ public static class DnsQueryLogFormat
         int length = 2 + 4 + 2 + 2 + 1 + 1 + addressLength + 2 + questionName.Length + 2 + response.Length;
         if (length > destination.Length || length - 2 > ushort.MaxValue) return 0;
 
-        long elapsedUnits = elapsedTicks <= 0 ? 0 : elapsedTicks / (TimeSpan.TicksPerMicrosecond * 100);
+        ulong elapsedUnits = elapsedTicks <= 0 ? 0UL : (ulong)elapsedTicks / (ulong)(TimeSpan.TicksPerMicrosecond * 100);
         int transport = protocol switch { DnsTransportProtocol.Tcp => 1, DnsTransportProtocol.Tls => 2, DnsTransportProtocol.Https => 3, _ => 0 };
-        BinaryPrimitives.WriteUInt16BigEndian(destination, (ushort)(length - 2));
-        (long seconds, long milliseconds) = Math.DivRem(Math.Max(0, unixMilliseconds), 1000);
-        BinaryPrimitives.WriteUInt32BigEndian(destination[2..], (uint)Math.Min(seconds, uint.MaxValue));
-        BinaryPrimitives.WriteUInt16BigEndian(destination[6..], (ushort)milliseconds);
-        BinaryPrimitives.WriteUInt16BigEndian(destination[8..], (ushort)Math.Min(elapsedUnits, ushort.MaxValue));
-        destination[10] = (byte)((source.IsIPv6 ? 1 : 0) | (transport << 1) | ((int)status << 4));
-        destination[11] = tag;
+        ulong unixMs = unixMilliseconds <= 0 ? 0UL : (ulong)unixMilliseconds;
+        ulong seconds = unixMs / 1000UL;
+        uint milliseconds = (uint)(unixMs - seconds * 1000UL);
+
+        ref byte dst = ref MemoryMarshal.GetReference(destination);
+        ushort bodyLen = (ushort)(length - 2);
+        uint sec32 = seconds >= uint.MaxValue ? uint.MaxValue : (uint)seconds;
+        ushort ms16 = (ushort)milliseconds;
+        ushort elapsed16 = elapsedUnits >= ushort.MaxValue ? ushort.MaxValue : (ushort)elapsedUnits;
+        byte flags = (byte)((source.IsIPv6 ? 1 : 0) | (transport << 1) | ((int)status << 4));
+
+        Unsafe.WriteUnaligned(ref dst, BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(bodyLen) : bodyLen);
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 2), BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(sec32) : sec32);
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 6), BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(ms16) : ms16);
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 8), BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(elapsed16) : elapsed16);
+        Unsafe.Add(ref dst, 10) = flags;
+        Unsafe.Add(ref dst, 11) = tag;
+
         int position = 12;
-        if (source.IsEmpty) destination.Slice(position, 4).Clear();
-        else source.WriteBytes(destination[position..]);
+        if (source.IsEmpty) Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 12), 0u);
+        else source.WriteBytes(destination.Slice(12, addressLength));
         position += addressLength;
-        BinaryPrimitives.WriteUInt16BigEndian(destination[position..], (ushort)questionType);
+        ushort qType = (ushort)questionType;
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, position), BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(qType) : qType);
         position += 2;
-        questionName.CopyTo(destination[position..]);
+        Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, position), ref MemoryMarshal.GetReference(questionName), (uint)questionName.Length);
         position += questionName.Length;
-        BinaryPrimitives.WriteUInt16BigEndian(destination[position..], (ushort)response.Length);
+        ushort respLen = (ushort)response.Length;
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, position), BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(respLen) : respLen);
         position += 2;
-        response.CopyTo(destination[position..]);
+        if (respLen != 0)
+            Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, position), ref MemoryMarshal.GetReference(response), respLen);
         return length;
     }
 
