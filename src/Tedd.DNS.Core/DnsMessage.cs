@@ -80,11 +80,28 @@ public sealed class DnsMessage
     /// <summary>The complete response code. A value above 15 needs <see cref="Edns"/>; it is created on write if absent.</summary>
     public DnsResponseCode ResponseCode { get; set; }
 
-    public List<DnsQuestion> Questions { get; } = new(1);
-    public List<DnsRecord> Answers { get; } = [];
-    public List<DnsRecord> Authorities { get; } = [];
+    public DnsMessage()
+    {
+        Questions = new List<DnsQuestion>(1);
+        Answers = [];
+        Authorities = [];
+        Additionals = [];
+    }
+
+    private DnsMessage(DnsHeader header, int qCap, int aCap, int authCap, int addCap)
+    {
+        _header = header;
+        Questions = qCap > 0 ? new List<DnsQuestion>(qCap) : [];
+        Answers = aCap > 0 ? new List<DnsRecord>(aCap) : [];
+        Authorities = authCap > 0 ? new List<DnsRecord>(authCap) : [];
+        Additionals = addCap > 0 ? new List<DnsRecord>(addCap) : [];
+    }
+
+    public List<DnsQuestion> Questions { get; }
+    public List<DnsRecord> Answers { get; }
+    public List<DnsRecord> Authorities { get; }
     /// <summary>Additional records without the OPT pseudo-record, which is <see cref="Edns"/>.</summary>
-    public List<DnsRecord> Additionals { get; } = [];
+    public List<DnsRecord> Additionals { get; }
 
     /// <summary>EDNS(0) parameters, or null if the message has no OPT record.</summary>
     public DnsEdns? Edns { get; set; }
@@ -132,8 +149,17 @@ public sealed class DnsMessage
     public static DnsMessage Parse(ReadOnlySpan<byte> data)
     {
         if (!DnsMessageReader.TryCreate(data, out DnsMessageReader reader)) DnsFormatException.Throw("The message is shorter than a DNS header.");
-        var message = new DnsMessage { _header = reader.Header };
-        int code = (int)reader.Header.ResponseCode;
+        DnsHeader header = reader.Header;
+        // Cap pre-sized capacity by the maximum number of questions/records that can physically fit in data.
+        int bodyBytes = data.Length - DnsHeader.Size;
+        int maxRecords = bodyBytes / 11 + 1;
+        var message = new DnsMessage(
+            header,
+            Math.Min(header.QuestionCount, bodyBytes / 5 + 1),
+            Math.Min(header.AnswerCount, maxRecords),
+            Math.Min(header.AuthorityCount, maxRecords),
+            header.AdditionalCount > 1 ? Math.Min(header.AdditionalCount - 1, maxRecords) : 0);
+        int code = (int)header.ResponseCode;
         while (reader.TryReadQuestion(out DnsQuestionView q)) message.Questions.Add(q.ToQuestion());
         while (reader.TryReadRecord(out DnsRecordView r))
         {
