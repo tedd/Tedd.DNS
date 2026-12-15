@@ -474,13 +474,20 @@ public sealed class CachingDnsClient : IDnsClient
 
         byte[] stored = entry.Response;
         if (stored.Length > responseBuffer.Length) return 0;
-        stored.CopyTo(responseBuffer);
+        Unsafe.CopyBlockUnaligned(ref MemoryMarshal.GetReference(responseBuffer), ref MemoryMarshal.GetArrayDataReference(stored), (uint)stored.Length);
         Span<byte> response = responseBuffer[..stored.Length];
         // Restore the identifier and the RD bit of this query.
-        query[..2].CopyTo(response);
-        response[2] = (byte)((response[2] & 0xFE) | (query[2] & 0x01));
+        ref byte rRef = ref MemoryMarshal.GetReference(response);
+        ref byte qRef = ref MemoryMarshal.GetReference(query);
+        Unsafe.WriteUnaligned(ref rRef, Unsafe.ReadUnaligned<ushort>(ref qRef));
+        Unsafe.Add(ref rRef, 2) = (byte)((Unsafe.Add(ref rRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
         if (staleTtl is uint ttl) CapTtls(response, entry.TtlOffsets, ttl);
-        else AgeTtls(response, entry.TtlOffsets, (uint)Math.Min(uint.MaxValue, (now - entry.StoredAt) / 1000));
+        else
+        {
+            long elapsedMs = now - entry.StoredAt;
+            uint ageSeconds = elapsedMs <= 0 ? 0u : (uint)Math.Min(uint.MaxValue, (ulong)elapsedMs / 1000UL);
+            AgeTtls(response, entry.TtlOffsets, ageSeconds);
+        }
 
         if (refresh) StartRefresh(entry, query, now);
         else if (staleTtl is not null) Interlocked.Increment(ref _staleHits);
@@ -510,20 +517,34 @@ public sealed class CachingDnsClient : IDnsClient
     private static void AgeTtls(Span<byte> response, ushort[]? ttlOffsets, uint ageSeconds)
     {
         if (ageSeconds == 0 || ttlOffsets is null) return;
-        foreach (ushort offset in ttlOffsets)
+        ref byte rRef = ref MemoryMarshal.GetReference(response);
+        uint maxOffset = (uint)response.Length - 4u;
+        for (int i = 0; i < ttlOffsets.Length; i++)
         {
-            uint ttl = BinaryPrimitives.ReadUInt32BigEndian(response[offset..]);
-            BinaryPrimitives.WriteUInt32BigEndian(response[offset..], ttl > ageSeconds ? ttl - ageSeconds : 0);
+            uint offset = ttlOffsets[i];
+            if (offset > maxOffset) continue;
+            ref byte slot = ref Unsafe.Add(ref rRef, (nuint)offset);
+            uint raw = Unsafe.ReadUnaligned<uint>(ref slot);
+            uint ttl = BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(raw) : raw;
+            uint aged = ttl > ageSeconds ? ttl - ageSeconds : 0;
+            Unsafe.WriteUnaligned(ref slot, BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(aged) : aged);
         }
     }
 
     private static void CapTtls(Span<byte> response, ushort[]? ttlOffsets, uint maxTtl)
     {
         if (ttlOffsets is null) return;
-        foreach (ushort offset in ttlOffsets)
+        ref byte rRef = ref MemoryMarshal.GetReference(response);
+        uint maxOffset = (uint)response.Length - 4u;
+        uint maxTtlBe = BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(maxTtl) : maxTtl;
+        for (int i = 0; i < ttlOffsets.Length; i++)
         {
-            uint ttl = BinaryPrimitives.ReadUInt32BigEndian(response[offset..]);
-            if (ttl > maxTtl) BinaryPrimitives.WriteUInt32BigEndian(response[offset..], maxTtl);
+            uint offset = ttlOffsets[i];
+            if (offset > maxOffset) continue;
+            ref byte slot = ref Unsafe.Add(ref rRef, (nuint)offset);
+            uint raw = Unsafe.ReadUnaligned<uint>(ref slot);
+            uint ttl = BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(raw) : raw;
+            if (ttl > maxTtl) Unsafe.WriteUnaligned(ref slot, maxTtlBe);
         }
     }
 
