@@ -122,38 +122,48 @@ public static class DnsQueryLogFormat
         record = default;
         consumed = 0;
         if (source.Length < 2) return false;
-        int length = BinaryPrimitives.ReadUInt16BigEndian(source) + 2;
+        ref byte src = ref MemoryMarshal.GetReference(source);
+        ushort rawBodyLen = Unsafe.ReadUnaligned<ushort>(ref src);
+        int length = (BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(rawBodyLen) : rawBodyLen) + 2;
         if (length > source.Length || length < 2 + 4 + 2 + 2 + 1 + 1 + 4 + 2 + 1 + 2) return false;
-        ReadOnlySpan<byte> data = source[..length];
-        byte flags = data[10];
+
+        byte flags = Unsafe.Add(ref src, 10);
         int addressLength = (flags & 1) != 0 ? 16 : 4;
         int position = 12;
         if (position + addressLength + 2 > length) return false;
-        ReadOnlySpan<byte> address = data.Slice(position, addressLength);
+        ReadOnlySpan<byte> address = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref src, position), addressLength);
         position += addressLength;
-        ushort type = BinaryPrimitives.ReadUInt16BigEndian(data[position..]);
+        ushort rawType = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, position));
+        ushort type = BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(rawType) : rawType;
         position += 2;
         int nameStart = position;
         // The name is uncompressed: labels until the root label.
         while (true)
         {
             if (position >= length) return false;
-            int label = data[position];
+            int label = Unsafe.Add(ref src, position);
             if (label > 63) return false;
             position += 1 + label;
             if (label == 0) break;
         }
         if (position - nameStart > DnsName.MaxWireLength || position + 2 > length) return false;
-        ReadOnlySpan<byte> name = data[nameStart..position];
-        int responseLength = BinaryPrimitives.ReadUInt16BigEndian(data[position..]);
+        ReadOnlySpan<byte> name = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref src, nameStart), position - nameStart);
+        ushort rawRespLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, position));
+        int responseLength = BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(rawRespLen) : rawRespLen;
         position += 2;
         if (position + responseLength != length) return false;
 
-        ushort milliseconds = BinaryPrimitives.ReadUInt16BigEndian(data[6..]);
+        ulong secMsElapsed = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, 2));
+        if (BitConverter.IsLittleEndian) secMsElapsed = BinaryPrimitives.ReverseEndianness(secMsElapsed);
+        uint seconds = (uint)(secMsElapsed >> 32);
+        ushort milliseconds = (ushort)(secMsElapsed >> 16);
         if (milliseconds > 999) return false;
-        record = new DnsQueryLogRecord(BinaryPrimitives.ReadUInt32BigEndian(data[2..]), milliseconds, BinaryPrimitives.ReadUInt16BigEndian(data[8..]),
+        ushort elapsed = (ushort)secMsElapsed;
+
+        record = new DnsQueryLogRecord(seconds, milliseconds, elapsed,
             ((flags >> 1) & 3) switch { 1 => DnsTransportProtocol.Tcp, 2 => DnsTransportProtocol.Tls, 3 => DnsTransportProtocol.Https, _ => DnsTransportProtocol.Udp },
-            (DnsQueryStatus)(flags >> 4), data[11], address, (DnsRecordType)type, name, data.Slice(position, responseLength));
+            (DnsQueryStatus)(flags >> 4), Unsafe.Add(ref src, 11), address, (DnsRecordType)type, name,
+            MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref src, position), responseLength));
         consumed = length;
         return true;
     }
