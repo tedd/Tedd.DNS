@@ -198,7 +198,7 @@ public sealed class ListParser
         {
             int space = line.IndexOfAny(' ', '\t');
             if (line.StartsWith("||") || line.StartsWith("@@")) syntax = ListSyntax.Adblock;
-            else if (space > 0 && IPAddress.TryParse(line[..space], out _)) syntax = ListSyntax.Hosts;
+            else if (space > 0 && IsHostsAddress(line[..space])) syntax = ListSyntax.Hosts;
             else if (syntax == ListSyntax.Hosts) syntax = ListSyntax.Lines;
         }
         return syntax switch
@@ -225,6 +225,9 @@ public sealed class ListParser
         return Check(line, hostsFile: false, entries);
     }
 
+    private static bool IsHostsAddress(ReadOnlySpan<char> token) =>
+        token is "0.0.0.0" or "127.0.0.1" or "::" or "::1" or "0:0:0:0:0:0:0:0" || IPAddress.TryParse(token, out _);
+
     private LineResult ReadHostsLine(ReadOnlySpan<char> line, List<string> entries)
     {
         // In a hosts file, a comment starts at "#" and ends at the end of the line.
@@ -233,7 +236,7 @@ public sealed class ListParser
         if (line.IsEmpty) return LineResult.None;
         int space = line.IndexOfAny(' ', '\t');
         // The address only marks the line. The server never uses it.
-        if (space <= 0 || !IPAddress.TryParse(line[..space], out _)) return LineResult.Ignored;
+        if (space <= 0 || !IsHostsAddress(line[..space])) return LineResult.Ignored;
         line = line[space..].TrimStart();
         LineResult result = LineResult.None;
         while (!line.IsEmpty)
