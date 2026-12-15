@@ -284,6 +284,7 @@ public sealed class DnsZoneFile
     /// <summary>Splits the text into entries (a line, or the lines that parentheses join) and parses each one.</summary>
     private void Read(string text)
     {
+        if (text.Length > 256) _records.EnsureCapacity(_records.Count + Math.Min(text.Length / 40, 65536));
         int position = text.StartsWith('﻿') ? 1 : 0, line = 1;
         while (position < text.Length)
         {
