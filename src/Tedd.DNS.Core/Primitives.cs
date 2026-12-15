@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Collections.Frozen;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 
 namespace Tedd.DNS;
@@ -144,21 +146,33 @@ public static class DnsMnemonics
         return "TYPE" + ((ushort)type).ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
+    private static readonly FrozenDictionary<string, DnsRecordType> RecordTypeByName = BuildRecordTypeLookup();
+
+    private static FrozenDictionary<string, DnsRecordType> BuildRecordTypeLookup()
+    {
+        var map = new Dictionary<string, DnsRecordType>(StringComparer.OrdinalIgnoreCase);
+        foreach (DnsRecordType value in Enum.GetValues<DnsRecordType>())
+        {
+            if (value == DnsRecordType.None) continue;
+            map[value.ToString()] = value;
+        }
+        map["NSAP-PTR"] = DnsRecordType.NSAPPTR;
+        return map.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+    }
+
     /// <summary>Parses a mnemonic or the RFC 3597 form "TYPE123".</summary>
     public static bool TryParseRecordType(ReadOnlySpan<char> text, out DnsRecordType type)
     {
         type = DnsRecordType.None;
         if (text.IsEmpty) return false;
-        if (text.StartsWith("TYPE", StringComparison.OrdinalIgnoreCase) && ushort.TryParse(text[4..], System.Globalization.NumberStyles.None, null, out ushort n))
-        {
-            type = (DnsRecordType)n;
-            return true;
-        }
-        if (text.Equals("NSAP-PTR", StringComparison.OrdinalIgnoreCase)) { type = DnsRecordType.NSAPPTR; return true; }
-        if (!IsMnemonic(text)) return false;
-        if (Enum.TryParse(text, ignoreCase: true, out DnsRecordType parsed) && Enum.IsDefined(parsed) && parsed != DnsRecordType.None)
+        if (RecordTypeByName.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(text, out DnsRecordType parsed))
         {
             type = parsed;
+            return true;
+        }
+        if (text.Length > 4 && text.StartsWith("TYPE", StringComparison.OrdinalIgnoreCase) && ushort.TryParse(text[4..], NumberStyles.None, null, out ushort n))
+        {
+            type = (DnsRecordType)n;
             return true;
         }
         return false;
@@ -166,31 +180,27 @@ public static class DnsMnemonics
 
     public static string ToMnemonic(this DnsClass cls)
         => Enum.IsDefined(cls) ? (cls switch { DnsClass.None => "NONE", DnsClass.Any => "ANY", _ => cls.ToString() })
-                               : "CLASS" + ((ushort)cls).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                               : "CLASS" + ((ushort)cls).ToString(CultureInfo.InvariantCulture);
 
     public static bool TryParseClass(ReadOnlySpan<char> text, out DnsClass cls)
     {
         cls = DnsClass.IN;
-        if (text.StartsWith("CLASS", StringComparison.OrdinalIgnoreCase) && ushort.TryParse(text[5..], System.Globalization.NumberStyles.None, null, out ushort n))
+        if (text.Length == 2)
+        {
+            if (text.Equals("IN", StringComparison.OrdinalIgnoreCase)) { cls = DnsClass.IN; return true; }
+            if (text.Equals("CH", StringComparison.OrdinalIgnoreCase)) { cls = DnsClass.CH; return true; }
+            if (text.Equals("HS", StringComparison.OrdinalIgnoreCase)) { cls = DnsClass.HS; return true; }
+            if (text.Equals("CS", StringComparison.OrdinalIgnoreCase)) { cls = DnsClass.CS; return true; }
+            return false;
+        }
+        if (text.Length == 3 && text.Equals("ANY", StringComparison.OrdinalIgnoreCase)) { cls = DnsClass.Any; return true; }
+        if (text.Length == 4 && text.Equals("NONE", StringComparison.OrdinalIgnoreCase)) { cls = DnsClass.None; return true; }
+        if (text.Length > 5 && text.StartsWith("CLASS", StringComparison.OrdinalIgnoreCase) && ushort.TryParse(text[5..], NumberStyles.None, null, out ushort n))
         {
             cls = (DnsClass)n;
             return true;
         }
-        if (!IsMnemonic(text) || !Enum.TryParse(text, ignoreCase: true, out DnsClass parsed) || !Enum.IsDefined(parsed)) return false;
-        cls = parsed;
-        return true;
-    }
-
-    /// <summary>
-    /// True if the text has the shape of a mnemonic: a letter followed by letters and digits. Enum.TryParse alone
-    /// also accepts numbers with a sign, surrounding white space, and comma-separated lists of names.
-    /// </summary>
-    private static bool IsMnemonic(ReadOnlySpan<char> text)
-    {
-        if (text.IsEmpty || !char.IsAsciiLetter(text[0])) return false;
-        foreach (char c in text)
-            if (!char.IsAsciiLetterOrDigit(c)) return false;
-        return true;
+        return false;
     }
 
     public static string ToMnemonic(this DnsResponseCode code) => code switch
