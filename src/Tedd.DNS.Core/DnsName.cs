@@ -265,24 +265,30 @@ public static class DnsNameWire
     {
         written = 0;
         consumed = 0;
+        int msgLen = message.Length;
+        int destLen = destination.Length;
+        int maxLabelEnd = (destLen < DnsName.MaxWireLength ? destLen : DnsName.MaxWireLength) - 1;
+        ref byte srcRef = ref MemoryMarshal.GetReference(message);
+        ref byte dstRef = ref MemoryMarshal.GetReference(destination);
         int pos = offset, w = 0, hops = 0;
         bool jumped = false;
         while (true)
         {
-            if ((uint)pos >= (uint)message.Length) return false;
-            byte len = message[pos];
+            if ((uint)pos >= (uint)msgLen) return false;
+            byte len = Unsafe.Add(ref srcRef, (nuint)pos);
             if (len == 0)
             {
-                if (w >= destination.Length) return false;
-                destination[w++] = 0;
+                if (w >= destLen) return false;
+                Unsafe.Add(ref dstRef, (nuint)w) = 0;
+                w++;
                 if (!jumped) consumed = pos + 1 - offset;
                 written = w;
                 return true;
             }
             if ((len & 0xC0) == 0xC0)
             {
-                if (pos + 1 >= message.Length) return false;
-                int pointer = ((len & 0x3F) << 8) | message[pos + 1];
+                if (pos + 1 >= msgLen) return false;
+                int pointer = ((len & 0x3F) << 8) | Unsafe.Add(ref srcRef, (nuint)(pos + 1));
                 if (!jumped)
                 {
                     consumed = pos + 2 - offset;
@@ -296,9 +302,8 @@ public static class DnsNameWire
             }
             if ((len & 0xC0) != 0) return false;
             int total = 1 + len;
-            if (pos + total > message.Length) return false;
-            if (w + total > destination.Length || w + total > DnsName.MaxWireLength - 1) return false;
-            message.Slice(pos, total).CopyTo(destination[w..]);
+            if (pos + total > msgLen || w + total > maxLabelEnd) return false;
+            Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dstRef, (nuint)w), ref Unsafe.Add(ref srcRef, (nuint)pos), (uint)total);
             w += total;
             pos += total;
         }
