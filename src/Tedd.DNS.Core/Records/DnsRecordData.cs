@@ -313,6 +313,52 @@ public readonly struct PresentationToken
         return tokens;
     }
 
+    private static string InternCommonToken(ReadOnlySpan<char> span) => span.Length switch
+    {
+        1 => span[0] switch
+        {
+            'A' => "A",
+            '@' => "@",
+            _ => span.ToString(),
+        },
+        2 => span switch
+        {
+            "IN" => "IN",
+            "NS" => "NS",
+            "MX" => "MX",
+            "DS" => "DS",
+            _ => span.ToString(),
+        },
+        3 => span switch
+        {
+            "TXT" => "TXT",
+            "SOA" => "SOA",
+            "PTR" => "PTR",
+            "SRV" => "SRV",
+            "CAA" => "CAA",
+            _ => span.ToString(),
+        },
+        4 => span switch
+        {
+            "AAAA" => "AAAA",
+            "NSEC" => "NSEC",
+            "SVCB" => "SVCB",
+            _ => span.ToString(),
+        },
+        5 => span switch
+        {
+            "CNAME" => "CNAME",
+            "HTTPS" => "HTTPS",
+            "RRSIG" => "RRSIG",
+            "NSEC3" => "NSEC3",
+            _ => span.ToString(),
+        },
+        _ => span.ToString(),
+    };
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static bool IsTokenSpace(char c) => c is ' ' or '\t' or '\r' or '\n' || (c > '\x7F' && char.IsWhiteSpace(c));
+
     /// <summary>
     /// Splits zone-file text into tokens, appending them to <paramref name="tokens"/>.
     /// </summary>
@@ -324,7 +370,7 @@ public readonly struct PresentationToken
         while (i < len)
         {
             char c = text[i];
-            if (char.IsWhiteSpace(c) || c is '(' or ')')
+            if (IsTokenSpace(c) || c is '(' or ')')
             {
                 i++;
                 continue;
@@ -340,10 +386,13 @@ public readonly struct PresentationToken
             {
                 i++;
                 int qStart = i;
-                while (i < len && text[i] != '"')
+                while (i < len)
                 {
-                    if (text[i] == '\\' && i + 1 < len) i += 2;
-                    else i++;
+                    int next = text[i..].IndexOfAny('"', '\\');
+                    if (next < 0) { i = len; break; }
+                    i += next;
+                    if (text[i] == '"') break;
+                    i += (i + 1 < len) ? 2 : 1;
                 }
                 if (i >= len) DnsFormatException.Throw("Unterminated quotation mark.");
                 tokens.Add(new PresentationToken(text.Slice(qStart, i - qStart).ToString(), true));
@@ -360,13 +409,13 @@ public readonly struct PresentationToken
                     hasQuote = true;
                     break;
                 }
-                if (char.IsWhiteSpace(c) || c is '(' or ')' or ';') break;
+                if (IsTokenSpace(c) || c is '(' or ')' or ';') break;
                 if (c == '\\' && i + 1 < len) i += 2;
                 else i++;
             }
             if (!hasQuote)
             {
-                tokens.Add(new PresentationToken(text.Slice(tokStart, i - tokStart).ToString(), false));
+                tokens.Add(new PresentationToken(InternCommonToken(text.Slice(tokStart, i - tokStart)), false));
                 continue;
             }
             sb ??= new StringBuilder(64);
@@ -387,7 +436,7 @@ public readonly struct PresentationToken
                     i++;
                     continue;
                 }
-                if (char.IsWhiteSpace(c) || c is '(' or ')' or ';') break;
+                if (IsTokenSpace(c) || c is '(' or ')' or ';') break;
                 if (c == '\\' && i + 1 < len) sb.Append(text[i++]);
                 sb.Append(text[i++]);
             }
