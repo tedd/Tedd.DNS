@@ -21,6 +21,7 @@ public sealed class DnsWildcardSet
         public readonly string Prefix;
         public readonly string Suffix;
         public readonly int MinLength;
+        public readonly bool IsSingleStar;
 
         public ScannedPattern(string pattern)
         {
@@ -30,6 +31,7 @@ public sealed class DnsWildcardSet
             Prefix = firstWild > 0 ? pattern[..firstWild] : "";
             int lastWild = span.LastIndexOfAny('*', '?');
             Suffix = lastWild >= 0 && lastWild < span.Length - 1 ? pattern[(lastWild + 1)..] : "";
+            IsSingleStar = firstWild >= 0 && firstWild == lastWild && span[firstWild] == '*';
             int minLen = 0;
             foreach (char c in span)
                 if (c != '*') minLen++;
@@ -39,8 +41,12 @@ public sealed class DnsWildcardSet
 
     private readonly FrozenSet<string> _exactSet;
     private readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> _exact;
+    private readonly int _minExactLength;
+    private readonly int _maxExactLength;
     private readonly FrozenSet<string> _suffixSet;
     private readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> _suffix;
+    private readonly int _minSuffixLength;
+    private readonly int _maxSuffixLength;
     private readonly ScannedPattern[] _scanned;
 
     /// <summary>The number of patterns, without duplicates.</summary>
@@ -69,10 +75,29 @@ public sealed class DnsWildcardSet
         }
         _exactSet = exact.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
         _exact = _exactSet.GetAlternateLookup<ReadOnlySpan<char>>();
+        ComputeLengthBounds(_exactSet, out _minExactLength, out _maxExactLength);
         _suffixSet = suffix.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
         _suffix = _suffixSet.GetAlternateLookup<ReadOnlySpan<char>>();
+        ComputeLengthBounds(_suffixSet, out _minSuffixLength, out _maxSuffixLength);
         _scanned = [.. scanned];
         Count = _exactSet.Count + _suffixSet.Count + _scanned.Length;
+    }
+
+    private static void ComputeLengthBounds(FrozenSet<string> set, out int minLen, out int maxLen)
+    {
+        if (set.Count == 0)
+        {
+            minLen = int.MaxValue;
+            maxLen = -1;
+            return;
+        }
+        minLen = int.MaxValue;
+        maxLen = 0;
+        foreach (string item in set)
+        {
+            if (item.Length < minLen) minLen = item.Length;
+            if (item.Length > maxLen) maxLen = item.Length;
+        }
     }
 
     /// <summary>The form of a pattern or a name in the set: no surrounding white space and no last period. Empty for a blank value or a comment.</summary>
@@ -100,20 +125,24 @@ public sealed class DnsWildcardSet
         pattern = null;
         name = Normalize(name);
         if (name.IsEmpty) return false;
-        if (_exactSet.Count > 0 && _exact.TryGetValue(name, out string? exact))
+        if (_exactSet.Count > 0 && name.Length >= _minExactLength && name.Length <= _maxExactLength && _exact.TryGetValue(name, out string? exact))
         {
             pattern = exact;
             return true;
         }
-        if (_suffixSet.Count > 0)
+        if (_suffixSet.Count > 0 && name.Length > _minSuffixLength + 1)
         {
             // "*.example.com" matches each name that ends with ".example.com": look for each parent domain of the name.
             ReadOnlySpan<char> rest = name;
+            int minSuffix = _minSuffixLength;
+            int maxSuffix = _maxSuffixLength;
             while (true)
             {
                 int dot = rest.IndexOf('.');
                 if (dot < 0 || dot == rest.Length - 1) break;
                 rest = rest[(dot + 1)..];
+                if (rest.Length < minSuffix) break;
+                if (rest.Length > maxSuffix) continue;
                 if (!_suffix.TryGetValue(rest, out string? parent)) continue;
                 if (wantPattern) pattern = "*." + parent;
                 return true;
@@ -126,7 +155,7 @@ public sealed class DnsWildcardSet
             if (name.Length < sp.MinLength) continue;
             if (sp.Prefix.Length > 0 && !name.StartsWith(sp.Prefix, StringComparison.OrdinalIgnoreCase)) continue;
             if (sp.Suffix.Length > 0 && !name.EndsWith(sp.Suffix, StringComparison.OrdinalIgnoreCase)) continue;
-            if (MatchGlobIgnoreCase(name, sp.Pattern))
+            if (sp.IsSingleStar || MatchGlobIgnoreCase(name, sp.Pattern))
             {
                 pattern = sp.Pattern;
                 return true;
