@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 
@@ -281,54 +282,91 @@ public sealed class DnsZoneFile
         return _errors.Count <= MaxErrors;
     }
 
+    private static readonly SearchValues<char> EntrySpecialChars = SearchValues.Create("\n\";()\\");
+
+    private static bool HasNonSpace(ReadOnlySpan<char> span)
+    {
+        for (int i = 0; i < span.Length; i++)
+        {
+            char c = span[i];
+            if (c is not (' ' or '\t' or '\r') && (c <= '\x7F' || !char.IsWhiteSpace(c))) return true;
+        }
+        return false;
+    }
+
     /// <summary>Splits the text into entries (a line, or the lines that parentheses join) and parses each one.</summary>
     private void Read(string text)
     {
         if (text.Length > 256) _records.EnsureCapacity(_records.Count + Math.Min(text.Length / 40, 65536));
+        ReadOnlySpan<char> span = text.AsSpan();
+        int len = span.Length;
         int position = text.StartsWith('﻿') ? 1 : 0, line = 1;
-        while (position < text.Length)
+        while (position < len)
         {
             int start = position, startLine = line, depth = 0;
             bool quoted = false, hasContent = false;
             string? error = null;
-            for (; position < text.Length; position++)
+            while (position < len)
             {
-                char c = text[position];
-                if (c == '\n')
+                if (quoted)
                 {
-                    line++;
-                    if (quoted) error ??= "A quotation mark is not closed.";
-                    if (depth == 0 || quoted)
+                    int next = span.Slice(position).IndexOfAny('\n', '"', '\\');
+                    if (next < 0) { position = len; break; }
+                    position += next;
+                    char q = span[position];
+                    if (q == '"') { quoted = false; position++; }
+                    else if (q == '\\') { position += (position + 1 < len && span[position + 1] != '\n') ? 2 : 1; }
+                    else
                     {
+                        line++;
+                        error ??= "A quotation mark is not closed.";
                         position++;
                         break;
                     }
+                    continue;
                 }
-                else if (quoted)
+
+                int idx = span.Slice(position).IndexOfAny(EntrySpecialChars);
+                if (idx < 0)
                 {
-                    if (c == '"') quoted = false;
-                    else if (c == '\\' && position + 1 < text.Length && text[position + 1] != '\n') position++;
+                    if (!hasContent && HasNonSpace(span.Slice(position))) hasContent = true;
+                    position = len;
+                    break;
                 }
-                else if (c == '"') quoted = hasContent = true;
+                if (idx > 0)
+                {
+                    if (!hasContent && HasNonSpace(span.Slice(position, idx))) hasContent = true;
+                    position += idx;
+                }
+                char c = span[position];
+                if (c == '\n')
+                {
+                    line++;
+                    position++;
+                    if (depth == 0) break;
+                }
+                else if (c == '"') { quoted = hasContent = true; position++; }
                 else if (c == ';')
                 {
                     // A comment: to the end of the line.
-                    while (position + 1 < text.Length && text[position + 1] != '\n') position++;
+                    int nl = span.Slice(position + 1).IndexOf('\n');
+                    if (nl < 0) { position = len; break; }
+                    position += 1 + nl;
                 }
-                else if (c == '(') depth++;
+                else if (c == '(') { depth++; position++; }
                 else if (c == ')')
                 {
                     if (depth == 0) error ??= "A ')' has no '(' before it.";
                     else depth--;
+                    position++;
                 }
-                else if (c == '\\')
+                else // '\\'
                 {
                     hasContent = true;
-                    if (position + 1 < text.Length && text[position + 1] != '\n') position++;
+                    position += (position + 1 < len && span[position + 1] != '\n') ? 2 : 1;
                 }
-                else if (!char.IsWhiteSpace(c)) hasContent = true;
             }
-            if (position >= text.Length && error is null)
+            if (position >= len && error is null)
             {
                 if (quoted) error = "A quotation mark is not closed.";
                 else if (depth > 0) error = "A '(' is not closed.";
@@ -342,7 +380,7 @@ public sealed class DnsZoneFile
             try
             {
                 _entryLine = startLine;
-                ReadEntry(text.AsSpan(start, Math.Min(position, text.Length) - start));
+                ReadEntry(span.Slice(start, Math.Min(position, len) - start));
             }
             catch (Exception e) when (e is FormatException or ArgumentException or OverflowException)
             {
