@@ -72,8 +72,7 @@ public ref struct DnsMessageWriter
         if (_section != DnsSection.Question) throw new InvalidOperationException("Questions must be written before records.");
         int start = _writer.Position;
         _writer.WriteName(wireName);
-        _writer.WriteUInt16((ushort)type);
-        _writer.WriteUInt16((ushort)cls);
+        _writer.WriteQuestionTrailer((ushort)type, (ushort)cls);
         if (_writer.Overflowed)
         {
             _writer.Rollback(start);
@@ -109,11 +108,7 @@ public ref struct DnsMessageWriter
         _section = section;
         _recordStart = _writer.Position;
         _writer.WriteName(wireName);
-        _writer.WriteUInt16((ushort)type);
-        _writer.WriteUInt16(cls);
-        _writer.WriteUInt32(ttl);
-        _dataLengthPosition = _writer.Position;
-        _writer.WriteUInt16(0);
+        _dataLengthPosition = _writer.WriteRecordHeader((ushort)type, cls, ttl);
     }
 
     /// <summary>The writer for the RDATA of the record that <see cref="BeginRecord"/> started.</summary>

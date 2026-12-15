@@ -242,6 +242,27 @@ public ref struct DnsWireWriter
     /// <summary>Overwrites a 16-bit value at an earlier position.</summary>
     public readonly void PatchUInt16(int position, ushort value) => BinaryPrimitives.WriteUInt16BigEndian(_buffer[position..], value);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void WriteQuestionTrailer(ushort type, ushort cls)
+    {
+        if (!Reserve(4)) return;
+        BinaryPrimitives.WriteUInt32BigEndian(_buffer.Slice(_pos, 4), ((uint)type << 16) | cls);
+        _pos += 4;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int WriteRecordHeader(ushort type, ushort cls, uint ttl)
+    {
+        if (!Reserve(10)) return _pos;
+        Span<byte> dst = _buffer.Slice(_pos, 10);
+        BinaryPrimitives.WriteUInt64BigEndian(dst, ((ulong)type << 48) | ((ulong)cls << 32) | ttl);
+        dst[8] = 0;
+        dst[9] = 0;
+        int rdLenPos = _pos + 8;
+        _pos += 10;
+        return rdLenPos;
+    }
+
     public void WriteName(DnsName name, bool allowCompression = true) => WriteName(name.Wire, allowCompression);
 
     /// <summary>
