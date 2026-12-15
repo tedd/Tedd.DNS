@@ -615,14 +615,18 @@ public static class DnsNameWire
         Span<byte> offsetsA = stackalloc byte[128];
         Span<byte> offsetsB = stackalloc byte[128];
         int countA = LabelOffsets(a, offsetsA), countB = LabelOffsets(b, offsetsB);
+        ref byte aRef = ref MemoryMarshal.GetReference(a);
+        ref byte bRef = ref MemoryMarshal.GetReference(b);
+        ref byte oA = ref MemoryMarshal.GetReference(offsetsA);
+        ref byte oB = ref MemoryMarshal.GetReference(offsetsB);
         int i = countA - 1, j = countB - 1;
         for (; i >= 0 && j >= 0; i--, j--)
         {
-            int offA = offsetsA[i], offB = offsetsB[j];
-            int lenA = a[offA], lenB = b[offB];
-            ref byte rA = ref Unsafe.Add(ref MemoryMarshal.GetReference(a), offA + 1);
-            ref byte rB = ref Unsafe.Add(ref MemoryMarshal.GetReference(b), offB + 1);
-            int min = Math.Min(lenA, lenB);
+            int offA = Unsafe.Add(ref oA, i), offB = Unsafe.Add(ref oB, j);
+            int lenA = Unsafe.Add(ref aRef, offA), lenB = Unsafe.Add(ref bRef, offB);
+            ref byte rA = ref Unsafe.Add(ref aRef, offA + 1);
+            ref byte rB = ref Unsafe.Add(ref bRef, offB + 1);
+            int min = lenA < lenB ? lenA : lenB;
             for (int k = 0; k < min; k++)
             {
                 byte x = Unsafe.Add(ref rA, k), y = Unsafe.Add(ref rB, k);
