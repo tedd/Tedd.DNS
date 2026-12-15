@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace Tedd.DNS.Client;
 
 /// <summary>
@@ -67,7 +69,13 @@ public sealed class DnsNamePattern
         TryParse(text, out DnsNamePattern? pattern, out string? error) ? pattern : throw new FormatException(error);
 
     /// <summary>True if the pattern matches the name.</summary>
-    public bool IsMatch(DnsName name) => IsMatch(name.ToString());
+    [SkipLocalsInit]
+    public bool IsMatch(DnsName name)
+    {
+        if (MatchesAll) return true;
+        Span<char> buffer = stackalloc char[DnsNameWire.MaxPresentationLength];
+        return DnsNameWire.TryFormat(name.Wire, buffer, out int written) ? IsMatch(buffer[..written]) : IsMatch(name.ToString());
+    }
 
     /// <summary>True if the pattern matches the name in presentation form (with or without a trailing dot).</summary>
     public bool IsMatch(ReadOnlySpan<char> name)
