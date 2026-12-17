@@ -1,7 +1,11 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using Tedd.DNS.Client;
 using Tedd.DNS.Modular;
 using Tedd.DNS.ZoneFiles;
 
@@ -533,6 +537,68 @@ public sealed class DnsData(IDnsIoModule io, DnsServerHost host)
 
     /// <summary>The regular expression that matches a domain and all its subdomains.</summary>
     public static string SubdomainExpression(string domain) => @"(\.|^)" + Regex.Escape(domain.Trim().TrimEnd('.').ToLowerInvariant()) + "$";
+
+    /// <summary>True for an IPv4 address with four parts and for an IPv6 address. <see cref="IPAddress.TryParse(string, out IPAddress)"/> alone accepts a number such as "10" too.</summary>
+    public static bool IsAddress(string text, [NotNullWhen(true)] out IPAddress? address) =>
+        IPAddress.TryParse(text, out address)
+        && (address.AddressFamily == AddressFamily.InterNetworkV6 ? text.Contains(':') : address.AddressFamily == AddressFamily.InterNetwork && text.Count(c => c == '.') == 3);
+
+    /// <summary>The reverse-lookup name of an IP address in lower case without a trailing period, for example "10.1.168.192.in-addr.arpa".</summary>
+    public static string ReverseName(IPAddress address) => DnsClientExtensions.GetReverseName(address).ToString(trailingDot: false);
+
+    /// <summary>Parses a reverse-lookup name under <c>in-addr.arpa</c> or <c>ip6.arpa</c> back to its IP address.</summary>
+    public static bool TryParseReverseName(string name, [NotNullWhen(true)] out IPAddress? address)
+    {
+        address = null;
+        ReadOnlySpan<char> span = name.AsSpan().Trim().TrimEnd('.');
+        const string V4Suffix = ".in-addr.arpa";
+        const string V6Suffix = ".ip6.arpa";
+
+        if (span.EndsWith(V4Suffix, StringComparison.OrdinalIgnoreCase))
+        {
+            string[] parts = span[..^V4Suffix.Length].ToString().Split('.');
+            if (parts.Length != 4) return false;
+            Span<byte> bytes = stackalloc byte[4];
+            for (int i = 0; i < 4; i++)
+                if (!byte.TryParse(parts[3 - i], NumberStyles.None, CultureInfo.InvariantCulture, out bytes[i])) return false;
+            address = new IPAddress(bytes);
+            return true;
+        }
+        if (span.EndsWith(V6Suffix, StringComparison.OrdinalIgnoreCase))
+        {
+            string[] parts = span[..^V6Suffix.Length].ToString().Split('.');
+            if (parts.Length != 32) return false;
+            Span<byte> bytes = stackalloc byte[16];
+            for (int i = 0; i < 16; i++)
+            {
+                int p = (15 - i) * 2;
+                if (parts[p].Length != 1 || parts[p + 1].Length != 1) return false;
+                int lo = HexValue(parts[p][0]), hi = HexValue(parts[p + 1][0]);
+                if (lo < 0 || hi < 0) return false;
+                bytes[i] = (byte)((hi << 4) | lo);
+            }
+            address = new IPAddress(bytes);
+            return true;
+        }
+        return false;
+
+        static int HexValue(char c) => c switch
+        {
+            >= '0' and <= '9' => c - '0',
+            >= 'a' and <= 'f' => c - 'a' + 10,
+            >= 'A' and <= 'F' => c - 'A' + 10,
+            _ => -1,
+        };
+    }
+
+    /// <summary>Normalizes the owner name of a local record. For PTR records, an IPv4 or IPv6 address is converted to its reverse-lookup name.</summary>
+    public static string? NormalizeRecordName(string name, string type)
+    {
+        name = name.Trim();
+        if (type.Equals("PTR", StringComparison.OrdinalIgnoreCase) && IsAddress(name, out IPAddress? address))
+            return ReverseName(address);
+        return ToHostName(name)?.ToLowerInvariant();
+    }
 
     /// <summary>Checks a local record. Returns null if it is valid, else the reason.</summary>
     public static string? ValidateRecord(LocalRecord record)

@@ -82,6 +82,8 @@ button.script-open:focus-visible { outline: 2px solid var(--accent); outline-off
 .script-help-members dd { margin: .15rem 0 0; color: var(--text-2); }
 
 /* ---------- Local DNS ---------- */
+.record-reverse-head { border-bottom: none; gap: 1rem; }
+.record-reverse-head .card-sub { margin: .2rem 0 0; }
 .record-tools { flex-wrap: wrap; }
 .record-tools .search { flex: 1 1 16rem; max-width: 30rem; }
 .record-filter { padding: .7rem 1.1rem; border-bottom: 1px solid var(--border); }

@@ -3,12 +3,13 @@
 @implements IDisposable
 
 @using System.Net
-@using System.Net.Sockets
 @using System.Text
 
 @inject DnsData Data
 @inject ScriptService ScriptStore
 @inject StoreWatcher Watcher
+@inject SettingsService Settings
+@inject DnsServerHost Host
 @inject ToastService Toasts
 @inject IJSRuntime JS
 
@@ -19,7 +20,7 @@
         <h1>Local DNS</h1>
         <p class="page-lead">
             Names that this server answers itself, before it asks the upstream servers. Use them to give the devices of your home or office network a name
-            (<span class="mono">nas.home.lan</span> → <span class="mono">192.168.1.10</span>), and to make a second name for a device (a CNAME alias).
+            (<span class="mono">nas.home.lan</span> → <span class="mono">192.168.1.10</span>), a reverse lookup (<span class="mono">PTR</span>), or an alias (<span class="mono">CNAME</span>).
         </p>
     </div>
     <div class="page-actions">
@@ -40,6 +41,20 @@
         <span>@scriptNotice The server does not answer the records of this page. <a href="scripts?script=@LocalScript">Open the script</a></span>
     </div>
 }
+
+<section class="card">
+    <div class="card-head record-reverse-head">
+        <div>
+            <h2>Automatic reverse lookups</h2>
+            <p class="card-sub">
+                Answer reverse lookups (<span class="mono">PTR</span>) automatically for local <span class="mono">A</span> and <span class="mono">AAAA</span> records when no explicit <span class="mono">PTR</span> record exists for the address.
+                <span class="setting-key">@UiConfigKeys.LocalAutoReverse</span>
+            </p>
+        </div>
+        <span class="spacer"></span>
+        <Toggle Value="autoReverse" ValueChanged="SetAutoReverseAsync" Disabled="busy" Label="Answer reverse lookups automatically for A and AAAA records" />
+    </div>
+</section>
 
 <section class="card">
     @if (records is null)
@@ -100,7 +115,13 @@
                         {
                             string? problem = ProblemOf(record);
                             <tr class="@(problem is null ? "" : "row-disabled")" title="@record.ToZoneLine()" @key="record.Id">
-                                <td class="cell-domain">@record.Name</td>
+                                <td class="cell-domain">
+                                    @record.Name
+                                    @if (record.Type.Equals("PTR", StringComparison.OrdinalIgnoreCase) && DnsData.TryParseReverseName(record.Name, out IPAddress? ptrAddress))
+                                    {
+                                        <div class="cell-note mono">@ptrAddress</div>
+                                    }
+                                </td>
                                 <td><span class="badge @TypeBadge(record.Type)">@record.Type.ToUpperInvariant()</span></td>
                                 <td class="cell-domain">
                                     @record.Value
@@ -133,9 +154,16 @@
         <ChildContent>
             <form id="record-form" @onsubmit="SaveAsync">
                 <div class="field">
-                    <label for="record-name">Name</label>
-                    <input id="record-name" class="input mono" autocomplete="off" spellcheck="false" placeholder="@(editType == "PTR" ? "10.1.168.192.in-addr.arpa" : editType == "SRV" ? "_sip._tcp.home.lan" : "nas.home.lan")" value="@editName" @oninput="e => { editName = e.Value?.ToString() ?? string.Empty; Revalidate(); }" aria-describedby="record-name-hint" />
-                    <p class="field-hint" id="record-name-hint">The full name that a device asks for. Use a domain that is not on the internet, for example <code>home.lan</code> or <code>home.arpa</code>.</p>
+                    <label for="record-name">@(editType == "PTR" ? "Address or reverse name" : "Name")</label>
+                    <input id="record-name" class="input mono" autocomplete="off" spellcheck="false" placeholder="@(editType == "PTR" ? "192.168.1.10 or 10.1.168.192.in-addr.arpa" : editType == "SRV" ? "_sip._tcp.home.lan" : "nas.home.lan")" value="@editName" @oninput="e => { editName = e.Value?.ToString() ?? string.Empty; Revalidate(); }" aria-describedby="record-name-hint" />
+                    @if (editType == "PTR")
+                    {
+                        <p class="field-hint" id="record-name-hint">Enter an IPv4 or IPv6 address (for example <code>192.168.1.10</code> or <code>fd00::10</code>), or a reverse name under <code>in-addr.arpa</code> or <code>ip6.arpa</code>. An IP address is converted automatically.</p>
+                    }
+                    else
+                    {
+                        <p class="field-hint" id="record-name-hint">The full name that a device asks for. Use a domain that is not on the internet, for example <code>home.lan</code> or <code>home.arpa</code>.</p>
+                    }
                 </div>
                 <div class="field-row">
                     <div class="field">
@@ -169,12 +197,18 @@
                     <input id="record-value" class="input mono" autocomplete="off" spellcheck="false" placeholder="@(TypeOf(editType)?.Example)" value="@editValue" @oninput="e => { editValue = e.Value?.ToString() ?? string.Empty; Revalidate(); }" aria-describedby="record-value-hint" />
                     <p class="field-hint" id="record-value-hint">@(TypeOf(editType)?.Hint ?? "The record data in the form of a zone file.") The TTL is the time for which a device may keep the answer; 300 is a good value.</p>
                 </div>
-                @if (editing.Id.Length == 0 && editType is "A" or "AAAA")
+                @if (editType is "A" or "AAAA")
                 {
-                    <label class="check">
-                        <input type="checkbox" checked="@editReverse" @onchange="e => { editReverse = e.Value is true; Revalidate(); }" />
-                        <span>Add the reverse record (PTR) too, so that a lookup of the address gives the name</span>
-                    </label>
+                    <div class="field">
+                        <label class="check">
+                            <input type="checkbox" checked="@editReverse" @onchange="e => { editReverse = e.Value is true; Revalidate(); }" />
+                            <span>Add the reverse record (PTR) too, so that a lookup of the address gives the name</span>
+                        </label>
+                        @if (autoReverse)
+                        {
+                            <p class="field-hint">Automatic reverse lookups are already on; check this only if you want a separate explicit PTR record.</p>
+                        }
+                    </div>
                 }
                 @if (editError is not null && (submitted || (editName.Trim().Length > 0 && editValue.Trim().Length > 0)))
                 {
@@ -205,9 +239,15 @@
                 <textarea id="bulk-text" class="textarea mono bulk-text" spellcheck="false" autocomplete="off" @ref="bulkInput" aria-describedby="bulk-hint"
                           placeholder="@("192.168.1.10  nas.home.lan  files.home.lan\nprinter.home.lan  A  192.168.1.20\nmedia.home.lan  600  IN  CNAME  nas.home.lan")"></textarea>
                 <p class="field-hint" id="bulk-hint">
-                    Two forms are accepted. The form of a hosts file: <code>address name [name …]</code>. The form of a zone file: <code>name [TTL] [IN] type value</code>.
+                    Two forms are accepted. The form of a hosts file: <code>address name [name …]</code>. The form of a zone file: <code>name [TTL] [IN] type value</code> (for <code>PTR</code>, the name may be an IP address).
                     Lines that start with <code>#</code> or <code>;</code> are ignored. A line without a TTL gets @DefaultTtl seconds.
                 </p>
+            </div>
+            <div class="field">
+                <label class="check">
+                    <input type="checkbox" checked="@bulkReverse" @onchange="e => { bulkReverse = e.Value is true; bulkLines = null; }" />
+                    <span>Add reverse records (PTR) for A and AAAA lines too</span>
+                </label>
             </div>
             @if (bulkError is not null)
             {
@@ -306,7 +346,7 @@
         new("A", "A – IPv4 address", "192.168.1.10", "The IPv4 address of the device."),
         new("AAAA", "AAAA – IPv6 address", "fd00::10", "The IPv6 address of the device."),
         new("CNAME", "CNAME – alias for a name", "nas.home.lan", "The name that this name is an alias for. A name with a CNAME record can have no other records."),
-        new("PTR", "PTR – name for an address", "nas.home.lan", "The name of the device with this address. The record name is the address in reverse form, for example 10.1.168.192.in-addr.arpa."),
+        new("PTR", "PTR – name for an address", "nas.home.lan", "The name of the device with this address. The record name can be an IP address (converted automatically) or a reverse name such as 10.1.168.192.in-addr.arpa."),
         new("TXT", "TXT – text", "\"any text\"", "Free text. Text without quotation marks becomes one string."),
         new("MX", "MX – mail server", "10 mail.home.lan", "The preference (the lowest number is used first) and the name of the mail server."),
         new("SRV", "SRV – service", "0 5 5060 sip.home.lan", "Priority, weight, port, and the name of the server. The record name has the form _service._tcp.domain."),
@@ -327,7 +367,7 @@
     private string? loadError, scriptNotice, typeFilter, editError, bulkError;
     private string search = "", editName = "", editType = "A", editValue = "", editTtl = "";
     private int page;
-    private bool zoneView, busy, submitted, editReverse, bulkOpen;
+    private bool zoneView, busy, submitted, editReverse, bulkOpen, bulkReverse, autoReverse;
     private LocalRecord? editing, deleting;
     private List<string> editPreview = [];
     private List<BulkLine>? bulkLines;
@@ -336,8 +376,31 @@
     protected override async Task OnInitializedAsync()
     {
         Watcher.Changed += OnStoreChanged;
+        await Settings.GetAllAsync();
+        autoReverse = Settings.GetBoolean(UiConfigKeys.LocalAutoReverse, false);
         await LoadAsync();
         await ReadScriptAsync();
+    }
+
+    private async Task SetAutoReverseAsync(bool enabled)
+    {
+        if (busy) return;
+        busy = true;
+        try
+        {
+            await Settings.SetAsync(UiConfigKeys.LocalAutoReverse, enabled);
+            await Host.NotifyChangedAsync();
+            autoReverse = enabled;
+            Toasts.Show(enabled ? "Automatic reverse lookups are on." : "Automatic reverse lookups are off.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The setting was not saved: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
     }
 
     private async Task LoadAsync()
@@ -379,6 +442,12 @@
             await ReadScriptAsync();
             StateHasChanged();
         });
+        else if (token == DnsSyncTokens.Config) _ = InvokeAsync(async () =>
+        {
+            await Settings.GetAllAsync();
+            autoReverse = Settings.GetBoolean(UiConfigKeys.LocalAutoReverse, false);
+            StateHasChanged();
+        });
     }
 
     private async Task ReloadAsync()
@@ -395,7 +464,11 @@
     {
         string text = search.Trim();
         List<LocalRecord> result = [.. records!.Where(r => (typeFilter is null || r.Type.Equals(typeFilter, StringComparison.OrdinalIgnoreCase))
-            && (text.Length == 0 || r.Name.Contains(text, StringComparison.OrdinalIgnoreCase) || r.Value.Contains(text, StringComparison.OrdinalIgnoreCase) || r.Type.Contains(text, StringComparison.OrdinalIgnoreCase)))];
+            && (text.Length == 0
+                || r.Name.Contains(text, StringComparison.OrdinalIgnoreCase)
+                || r.Value.Contains(text, StringComparison.OrdinalIgnoreCase)
+                || r.Type.Contains(text, StringComparison.OrdinalIgnoreCase)
+                || (r.Type.Equals("PTR", StringComparison.OrdinalIgnoreCase) && DnsData.TryParseReverseName(r.Name, out IPAddress? addr) && addr.ToString().Contains(text, StringComparison.OrdinalIgnoreCase))))];
         // A delete or a filter can make the current page empty.
         page = Math.Clamp(page, 0, Math.Max(0, (result.Count - 1) / PageSize));
         return result;
@@ -464,7 +537,7 @@
         value = value.Trim();
         if (name.Length == 0)
         {
-            error = "Enter a name such as nas.home.lan.";
+            error = type == "PTR" ? "Enter an IP address (such as 192.168.1.10) or a reverse name under in-addr.arpa or ip6.arpa." : "Enter a name such as nas.home.lan.";
             return null;
         }
         if (name.Contains('*'))
@@ -472,9 +545,11 @@
             error = "A name with * does not work: the server answers a record only for its exact name.";
             return null;
         }
-        if (DnsData.ToHostName(name) is not { } host)
+        if (DnsData.NormalizeRecordName(name, type) is not { } host)
         {
-            error = "Enter a host name such as nas.home.lan: letters, digits, '-' and '_', with periods between the parts.";
+            error = type == "PTR"
+                ? "Enter an IP address (such as 192.168.1.10 or fd00::10) or a reverse name under in-addr.arpa or ip6.arpa."
+                : "Enter a host name such as nas.home.lan: letters, digits, '-' and '_', with periods between the parts.";
             return null;
         }
         if (TypeOf(type) is null && type != keepType)
@@ -489,7 +564,7 @@
         }
         // Text without quotation marks would become one string for each word.
         if (type == "TXT" && !value.StartsWith('"')) value = '"' + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + '"';
-        var record = new LocalRecord { Name = host.ToLowerInvariant(), Type = type, Value = value, Ttl = ttl };
+        var record = new LocalRecord { Name = host, Type = type, Value = value, Ttl = ttl };
         error = DnsData.ValidateRecord(record);
         if (error is not null) return null;
         // The form that the DNS library writes, so that the same record is found when it is written in another way.
@@ -518,21 +593,13 @@
         return null;
     }
 
-    private static string ReverseName(IPAddress address)
-    {
-        byte[] bytes = address.GetAddressBytes();
-        if (bytes.Length == 4) return $"{bytes[3]}.{bytes[2]}.{bytes[1]}.{bytes[0]}.in-addr.arpa";
-        var name = new StringBuilder(72);
-        for (int i = bytes.Length - 1; i >= 0; i--) name.Append("0123456789abcdef"[bytes[i] & 15]).Append('.').Append("0123456789abcdef"[bytes[i] >> 4]).Append('.');
-        return name.Append("ip6.arpa").ToString();
-    }
-
-    /// <summary>The PTR record that belongs to an A or AAAA record, or null if the list has a PTR record for the address already.</summary>
-    private LocalRecord? ReverseOf(LocalRecord record)
+    /// <summary>The PTR record that belongs to an A or AAAA record, or null if the list has a PTR or CNAME record for the address already.</summary>
+    private static LocalRecord? ReverseOf(LocalRecord record, IEnumerable<LocalRecord> existing)
     {
         if (record.Type is not ("A" or "AAAA") || !IPAddress.TryParse(record.Value, out IPAddress? address)) return null;
-        string name = ReverseName(address);
-        return records!.Any(r => r.Type.Equals("PTR", StringComparison.OrdinalIgnoreCase) && SameName(r.Name, name))
+        string name = DnsData.ReverseName(address);
+        return existing.Any(r => r.Type.Equals("PTR", StringComparison.OrdinalIgnoreCase) && SameName(r.Name, name)
+            || r.Type.Equals("CNAME", StringComparison.OrdinalIgnoreCase) && SameName(r.Name, name))
             ? null : new LocalRecord { Name = name, Type = "PTR", Value = record.Name + ".", Ttl = record.Ttl };
     }
 
@@ -572,7 +639,7 @@
         editError = Conflict(record, records, out _);
         if (editError is not null) return result;
         result.Add(record);
-        if (editing.Id.Length == 0 && editReverse && ReverseOf(record) is { } reverse) result.Add(reverse);
+        if (editReverse && ReverseOf(record, records) is { } reverse) result.Add(reverse);
         editPreview = [.. result.Select(r => r.ToZoneLine())];
         return result;
     }
@@ -590,7 +657,9 @@
             foreach (LocalRecord record in changed) await Data.Records.SaveAsync(record);
             await Data.RebuildRuntimeAsync();
             editing = null;
-            Toasts.Show(changed.Count > 1 ? $"Added {changed[0].Name} and its reverse record." : isNew ? $"Added {changed[0].Name}." : $"Saved {changed[0].Name}.");
+            Toasts.Show(changed.Count > 1
+                ? (isNew ? $"Added {changed[0].Name} and its reverse record." : $"Saved {changed[0].Name} and added its reverse record.")
+                : isNew ? $"Added {changed[0].Name}." : $"Saved {changed[0].Name}.");
         }
         catch (Exception e)
         {
@@ -644,6 +713,7 @@
     private void OpenBulk()
     {
         bulkOpen = true;
+        bulkReverse = false;
         bulkLines = null;
         bulkError = null;
     }
@@ -667,7 +737,7 @@
             {
                 await using Stream stream = await reference.OpenReadStreamAsync(MaxBulkBytes);
                 using var reader = new StreamReader(stream, Encoding.UTF8);
-                return ParseBulk(await reader.ReadToEndAsync(), records ?? []);
+                return ParseBulk(await reader.ReadToEndAsync(), records ?? [], bulkReverse);
             }
         }
         catch (Exception e) when (e is JSException or JSDisconnectedException or OperationCanceledException or IOException)
@@ -677,12 +747,16 @@
         }
     }
 
-    /// <summary>True for an IPv4 address with four parts and for an IPv6 address. <see cref="IPAddress.TryParse(string, out IPAddress)"/> alone accepts a number such as "10" too.</summary>
-    private static bool IsAddress(string text, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out IPAddress? address) =>
-        IPAddress.TryParse(text, out address)
-        && (address.AddressFamily == AddressFamily.InterNetworkV6 ? text.Contains(':') : address.AddressFamily == AddressFamily.InterNetwork && text.Count(c => c == '.') == 3);
+    /// <summary>True when a line starting with an IP address is written as a zone-file PTR line ("address [TTL] [IN] PTR target").</summary>
+    private static bool IsPtrZoneLine(string[] parts)
+    {
+        int i = 1;
+        if (i < parts.Length && uint.TryParse(parts[i], out _)) i++;
+        if (i < parts.Length && parts[i].Equals("IN", StringComparison.OrdinalIgnoreCase)) i++;
+        return i + 1 < parts.Length && parts[i].Equals("PTR", StringComparison.OrdinalIgnoreCase);
+    }
 
-    private static List<BulkLine> ParseBulk(string text, List<LocalRecord> existing)
+    private static List<BulkLine> ParseBulk(string text, List<LocalRecord> existing, bool includeReverse)
     {
         var result = new List<BulkLine>();
         // The records that the list will have, so that a line is checked against the lines before it too.
@@ -696,13 +770,30 @@
 
             var found = new List<(LocalRecord? Record, string? Error)>();
             string[] parts = line.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
-            if (IsAddress(parts[0], out IPAddress? address))
+            if (DnsData.IsAddress(parts[0], out IPAddress? address))
             {
-                // The form of a hosts file: an address, then one or more names, then an optional comment.
-                string type = address.AddressFamily == AddressFamily.InterNetwork ? "A" : "AAAA";
-                foreach (string name in parts.Skip(1).TakeWhile(p => p[0] is not ('#' or ';')))
-                    found.Add((Normalize(name, type, address.ToString(), DefaultTtl, null, out string? error), error));
-                if (found.Count == 0) found.Add((null, "A name is missing after the address."));
+                if (IsPtrZoneLine(parts))
+                {
+                    string zoneLine = DnsData.ReverseName(address) + " " + string.Join(' ', parts.Skip(1));
+                    try
+                    {
+                        DnsRecord parsed = DnsRecord.Parse(zoneLine, DefaultTtl);
+                        if (parsed.Class != DnsClass.IN) found.Add((null, "Only the class IN is supported."));
+                        else found.Add((Normalize(parsed.Name.ToString(false), parsed.Type.ToMnemonic(), parsed.Data.ToString(), parsed.Ttl, null, out string? error), error));
+                    }
+                    catch (Exception e) when (e is FormatException or DnsFormatException or ArgumentException or OverflowException)
+                    {
+                        found.Add((null, e.Message));
+                    }
+                }
+                else
+                {
+                    // The form of a hosts file: an address, then one or more names, then an optional comment.
+                    string type = address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? "A" : "AAAA";
+                    foreach (string name in parts.Skip(1).TakeWhile(p => p[0] is not ('#' or ';')))
+                        found.Add((Normalize(name, type, address.ToString(), DefaultTtl, null, out string? error), error));
+                    if (found.Count == 0) found.Add((null, "A name is missing after the address."));
+                }
             }
             else
             {
@@ -728,6 +819,12 @@
                 string? conflict = Conflict(record, all, out bool exists);
                 if (conflict is null) all.Add(record);
                 result.Add(new BulkLine(number, line, conflict is null ? record : null, exists ? null : conflict));
+                if (includeReverse && conflict is null && ReverseOf(record, all) is { } reverse)
+                {
+                    string? reverseConflict = Conflict(reverse, all, out bool reverseExists);
+                    if (reverseConflict is null) all.Add(reverse);
+                    result.Add(new BulkLine(number, reverse.ToZoneLine(), reverseConflict is null ? reverse : null, reverseExists ? null : reverseConflict));
+                }
             }
         }
         return result;

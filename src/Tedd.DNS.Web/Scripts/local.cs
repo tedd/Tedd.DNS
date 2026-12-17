@@ -2,9 +2,14 @@
 // Built-in: answers from the local DNS records of the web interface (list "rt.records", one zone file line each).
 // A CNAME record is followed inside the local records, and upstream if its target is not local.
 //
-// The records come from the page Records of the web interface. Each line has the form of a line of a zone file, for
+// The records come from the page Local DNS of the web interface. Each line has the form of a line of a zone file, for
 // example "nas.home.lan 300 IN A 192.168.1.10". A line without a TTL gets 300 seconds. A line that is not valid is
 // skipped and written to the trace of the script.
+//
+// Settings (page Local DNS of the web interface):
+//   local.autoReverse  "true" or "false" (default): answer reverse lookups (PTR) automatically for local A and AAAA
+//                      records that have no explicit PTR or CNAME record for that address.
+//
 // The answer of this script is authoritative and has the status "Local" in the query log. A name without local records
 // goes on to the next script; a name with local records but none of the asked type gets an empty answer.
 // The script runs before the zones (order 12000) and the blocking (order 20000), so a local record is never blocked.
@@ -22,10 +27,10 @@ public sealed class LocalRecords : DnsScript
         Build();
     }
 
-    /// <summary>Runs when data changes. The table is built again when the list of the records changed.</summary>
+    /// <summary>Runs when data changes. The table is built again when the list of the records or the settings changed.</summary>
     public override ValueTask OnSyncAsync(DnsSyncEvent syncEvent, CancellationToken cancellationToken)
     {
-        if (syncEvent.IsList("rt.records")) Build();
+        if (syncEvent.IsList("rt.records") || syncEvent.Token == "config") Build();
         return default;
     }
 
@@ -46,6 +51,31 @@ public sealed class LocalRecords : DnsScript
             catch (Exception e) when (e is FormatException or DnsFormatException or ArgumentException)
             {
                 Host.Trace($"The local record '{line}' is not valid: {e.Message}");
+            }
+        }
+        if (Host.Config.GetBoolean("local.autoReverse", false))
+        {
+            var explicitReverse = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DnsRecord record in parsed)
+                if (record.Type is DnsRecordType.PTR or DnsRecordType.CNAME) explicitReverse.Add(Key(record.Name));
+
+            var seen = new HashSet<(string Reverse, string Target)>();
+            int explicitCount = parsed.Count;
+            for (int i = 0; i < explicitCount; i++)
+            {
+                DnsRecord record = parsed[i];
+                IPAddress? address = record.Data switch
+                {
+                    ARecordData a4 => a4.Address,
+                    AaaaRecordData a6 => a6.Address,
+                    _ => null,
+                };
+                if (address is null) continue;
+                DnsName reverseName = DnsClientExtensions.GetReverseName(address);
+                string reverseKey = Key(reverseName);
+                if (explicitReverse.Contains(reverseKey)) continue;
+                if (!seen.Add((reverseKey, Key(record.Name)))) continue;
+                parsed.Add(new DnsRecord(reverseName, record.Ttl, new NameRecordData(DnsRecordType.PTR, record.Name)));
             }
         }
         _records = parsed.GroupBy(r => Key(r.Name), StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.OrdinalIgnoreCase);

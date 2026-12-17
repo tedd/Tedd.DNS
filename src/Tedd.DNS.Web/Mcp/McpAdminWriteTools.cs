@@ -91,7 +91,7 @@ public sealed class McpAdminWriteTools(McpData data, ScriptService scripts, IDns
                 return IPAddress.TryParse(value, out IPAddress? v4) && v4.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? null : "Give an IPv4 address.";
             case UiConfigKeys.BlockingIPv6:
                 return IPAddress.TryParse(value, out IPAddress? v6) && v6.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? null : "Give an IPv6 address.";
-            case DnsConfigKeys.CacheEnabled or DnsConfigKeys.LogEnabled or UiConfigKeys.BlockingEnabled:
+            case DnsConfigKeys.CacheEnabled or DnsConfigKeys.LogEnabled or UiConfigKeys.BlockingEnabled or UiConfigKeys.LocalAutoReverse:
                 return IsBool(value) ? null : $"{key} must be true or false.";
             case DnsConfigKeys.SyncSeconds: return Range(1, 86400);
             case DnsConfigKeys.CacheMaxEntries: return Range(16, int.MaxValue);

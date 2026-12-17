@@ -246,8 +246,8 @@ public sealed class McpData(DnsData data, GravityService gravity, ILogger<McpDat
         record.Type = record.Type.Trim().ToUpperInvariant();
         record.Value = record.Value.Trim();
         if (record.Name.Contains('*')) throw new McpException("A name with * does not work: the server answers a record only for its exact name. Use a zone for wildcard records.");
-        if (DnsData.ToHostName(record.Name) is not { } host) throw new McpException("Give a host name such as nas.home.lan: letters, digits, '-' and '_', with periods between the parts.");
-        record.Name = host.ToLowerInvariant();
+        if (DnsData.NormalizeRecordName(record.Name, record.Type) is not { } host) throw new McpException(record.Type == "PTR" ? "Give an IP address or a reverse name under in-addr.arpa or ip6.arpa." : "Give a host name such as nas.home.lan: letters, digits, '-' and '_', with periods between the parts.");
+        record.Name = host;
         // Text without quotation marks would become one string for each word.
         if (record.Type == "TXT" && !record.Value.StartsWith('"')) record.Value = '"' + record.Value.Replace("\\", "\\\\").Replace("\"", "\\\"") + '"';
         if (DnsData.ValidateRecord(record) is { } error) throw new McpException(error);

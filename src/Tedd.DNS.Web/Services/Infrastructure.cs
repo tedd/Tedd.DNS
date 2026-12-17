@@ -111,6 +111,8 @@ public static class UiConfigKeys
     public const string ZonePaths = "zones.paths";
     /// <summary>The time in seconds between two looks of the built-in script "zones" at the zone files on disk (1 to 3600). Default 5.</summary>
     public const string ZonePollSeconds = "zones.pollSeconds";
+    /// <summary>"true" or "false" (default): answer reverse lookups (PTR) automatically for local A and AAAA records that have no explicit PTR record.</summary>
+    public const string LocalAutoReverse = "local.autoReverse";
 
     public const string GoogleEnabled = "sso.google.enabled";
     public const string GoogleClientId = "sso.google.clientId";

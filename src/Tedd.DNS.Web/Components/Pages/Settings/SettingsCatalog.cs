@@ -12,7 +12,7 @@ public sealed record SettingsKeyInfo(string Key, string Description, string Defa
 /// <summary>The known configuration keys, for the page that shows all settings.</summary>
 public static class SettingsCatalog
 {
-    private const string SystemPage = "settings", DnsPage = "settings/dns", BlockingPage = "settings/blocking", PrivacyPage = "settings/privacy", SignInPage = "settings/signin", CertificatePage = "settings/certificate", ZonesPage = "zones", McpPage = "Account/Manage/Mcp";
+    private const string SystemPage = "settings", DnsPage = "settings/dns", BlockingPage = "settings/blocking", PrivacyPage = "settings/privacy", SignInPage = "settings/signin", CertificatePage = "settings/certificate", RecordsPage = "records", ZonesPage = "zones", McpPage = "Account/Manage/Mcp";
 
     public static IReadOnlyList<SettingsKeyInfo> All { get; } =
     [
@@ -58,6 +58,7 @@ public static class SettingsCatalog
         new(UiConfigKeys.RateLimitSeconds, "The length of the rate limit window in seconds (1 to 86400).", "60", DnsPage, "DNS"),
         new(UiConfigKeys.ZonePaths, "Zone files on the disk of the server, one entry for each line: the full path of a zone file, \"zone=path\" to give the zone name of a file, or the full path of a directory, of which each file \"*.zone\" is read. A line that starts with \"#\" is a comment.", "(none)", ZonesPage, "Zones"),
         new(UiConfigKeys.ZonePollSeconds, "The time in seconds between two looks at the zone files on disk (1 to 3600). A file that changed is read again after the second look. Only this page changes the key.", "5", ZonesPage, "Zones"),
+        new(UiConfigKeys.LocalAutoReverse, "\"true\" or \"false\": answer reverse lookups (PTR) automatically for local A and AAAA records that have no explicit PTR record.", "false", RecordsPage, "Local DNS"),
         new(UiConfigKeys.GoogleEnabled, "\"true\" or \"false\": sign-in through Google.", "false", SignInPage, "Sign-in"),
         new(UiConfigKeys.GoogleClientId, "The client ID of the Google OAuth client.", "(none)", SignInPage, "Sign-in"),
         new(UiConfigKeys.GoogleClientSecret, "The client secret of the Google OAuth client, encrypted.", "(none)", SignInPage, "Sign-in", Secret: true),

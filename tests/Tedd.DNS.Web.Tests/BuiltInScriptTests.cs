@@ -508,4 +508,93 @@ public sealed class BuiltInScriptTests
         Assert.AreEqual("nas.home.lan. 60 IN A 192.168.1.10", new LocalRecord { Name = "nas.home.lan.", Type = "a", Value = "192.168.1.10", Ttl = 60 }.ToZoneLine());
         Assert.AreEqual("60", 60.ToString(CultureInfo.InvariantCulture));
     }
+
+    [TestMethod]
+    public void ReverseNameHelpersRoundTripAndNormalizePtrNames()
+    {
+        string v4Reverse = DnsData.ReverseName(System.Net.IPAddress.Parse("192.168.1.10"));
+        Assert.AreEqual("10.1.168.192.in-addr.arpa", v4Reverse);
+        Assert.IsTrue(DnsData.TryParseReverseName(v4Reverse, out System.Net.IPAddress? v4Parsed));
+        Assert.AreEqual(System.Net.IPAddress.Parse("192.168.1.10"), v4Parsed);
+        Assert.IsTrue(DnsData.TryParseReverseName("10.1.168.192.IN-ADDR.ARPA.", out System.Net.IPAddress? v4Upper));
+        Assert.AreEqual(System.Net.IPAddress.Parse("192.168.1.10"), v4Upper);
+
+        string v6Reverse = DnsData.ReverseName(System.Net.IPAddress.Parse("fd00::10"));
+        Assert.AreEqual("0.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa", v6Reverse);
+        Assert.IsTrue(DnsData.TryParseReverseName(v6Reverse, out System.Net.IPAddress? v6Parsed));
+        Assert.AreEqual(System.Net.IPAddress.Parse("fd00::10"), v6Parsed);
+
+        foreach (string bad in new[] { "", "nas.home.lan", "1.2.3.in-addr.arpa", "256.1.1.1.in-addr.arpa", "a.b.c.d.in-addr.arpa", "0.1.ip6.arpa", "g.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa" })
+            Assert.IsFalse(DnsData.TryParseReverseName(bad, out _), bad);
+
+        Assert.AreEqual(v4Reverse, DnsData.NormalizeRecordName("192.168.1.10", "PTR"));
+        Assert.AreEqual(v6Reverse, DnsData.NormalizeRecordName("fd00::10", "PTR"));
+        Assert.AreEqual(v4Reverse, DnsData.NormalizeRecordName("10.1.168.192.IN-ADDR.ARPA.", "PTR"));
+        Assert.AreEqual("nas.home.lan", DnsData.NormalizeRecordName("NAS.home.lan.", "A"));
+        Assert.IsNull(DnsData.NormalizeRecordName("fd00::10", "A"));
+    }
+
+    [TestMethod]
+    public async Task LocalRecordsReverseLookupSupportsAutoReverseAndExplicitPtr()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = "nas.home.lan", Type = "A", Value = "192.168.1.10", Ttl = 120 });
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = "files.home.lan", Type = "A", Value = "192.168.1.10", Ttl = 120 });
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = "nas.home.lan", Type = "AAAA", Value = "fd00::10", Ttl = 120 });
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = "router.home.lan", Type = "A", Value = "192.168.1.1", Ttl = 60 });
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = DnsData.ReverseName(System.Net.IPAddress.Parse("192.168.1.1")), Type = "PTR", Value = "gateway.home.lan.", Ttl = 60 });
+        await host.Data.RebuildRuntimeAsync();
+
+        string nasV4Reverse = DnsData.ReverseName(System.Net.IPAddress.Parse("192.168.1.10"));
+        string nasV6Reverse = DnsData.ReverseName(System.Net.IPAddress.Parse("fd00::10"));
+        string routerReverse = DnsData.ReverseName(System.Net.IPAddress.Parse("192.168.1.1"));
+
+        // Explicit PTR works even when automatic reverse lookup is off.
+        DnsMessage? explicitPtr = await host.AskAsync(routerReverse, DnsRecordType.PTR);
+        Assert.IsNotNull(explicitPtr);
+        Assert.IsTrue(explicitPtr.IsAuthoritative);
+        Assert.HasCount(1, explicitPtr.Answers);
+        Assert.AreEqual("gateway.home.lan", ((NameRecordData)explicitPtr.Answers[0].Data).Target.ToString());
+
+        // With local.autoReverse off (default), no PTR is synthesized for nas.home.lan (forwarded upstream).
+        int before = host.UpstreamRequests;
+        DnsMessage? offReply = await host.AskAsync(nasV4Reverse, DnsRecordType.PTR);
+        Assert.IsNotNull(offReply);
+        Assert.IsEmpty(offReply.Answers);
+        Assert.AreEqual(before + 1, host.UpstreamRequests);
+
+        // Turn local.autoReverse on: IPv4 and IPv6 A/AAAA records answer PTR authoritatively.
+        await host.Settings.SetAsync(UiConfigKeys.LocalAutoReverse, true);
+        await host.Host.NotifyChangedAsync();
+
+        before = host.UpstreamRequests;
+        DnsMessage? autoV4 = await host.AskAsync(nasV4Reverse, DnsRecordType.PTR);
+        Assert.IsNotNull(autoV4);
+        Assert.IsTrue(autoV4.IsAuthoritative);
+        Assert.AreEqual(before, host.UpstreamRequests);
+        string[] v4Targets = [.. autoV4.Answers.Select(a => ((NameRecordData)a.Data).Target.ToString()).Order(StringComparer.Ordinal)];
+        CollectionAssert.AreEqual(new[] { "files.home.lan", "nas.home.lan" }, v4Targets);
+
+        DnsMessage? autoV6 = await host.AskAsync(nasV6Reverse, DnsRecordType.PTR);
+        Assert.IsNotNull(autoV6);
+        Assert.IsTrue(autoV6.IsAuthoritative);
+        Assert.HasCount(1, autoV6.Answers);
+        Assert.AreEqual("nas.home.lan", ((NameRecordData)autoV6.Answers[0].Data).Target.ToString());
+
+        // An explicit PTR record still wins over the auto-generated reverse record.
+        DnsMessage? routerPtr = await host.AskAsync(routerReverse, DnsRecordType.PTR);
+        Assert.IsNotNull(routerPtr);
+        Assert.HasCount(1, routerPtr.Answers);
+        Assert.AreEqual("gateway.home.lan", ((NameRecordData)routerPtr.Answers[0].Data).Target.ToString());
+
+        // Turning local.autoReverse off again stops answering synthesized PTR records.
+        await host.Settings.SetAsync(UiConfigKeys.LocalAutoReverse, false);
+        await host.Host.NotifyChangedAsync();
+
+        before = host.UpstreamRequests;
+        DnsMessage? offAgain = await host.AskAsync(nasV4Reverse, DnsRecordType.PTR);
+        Assert.IsNotNull(offAgain);
+        Assert.IsEmpty(offAgain.Answers);
+        Assert.AreEqual(before + 1, host.UpstreamRequests);
+    }
 }
