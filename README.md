@@ -335,7 +335,7 @@ The tests write their data below `TEDD_DNS_TEST_ROOT`, or below the temporary fo
 
 ## Status and limits
 
-The current version is 0.3.1.
+The current version is 0.4.0.
 
 - The target framework is .NET 10.
 - DNSSEC validation supports the RSA and ECDSA algorithms. Ed25519 and Ed448 are not supported.
