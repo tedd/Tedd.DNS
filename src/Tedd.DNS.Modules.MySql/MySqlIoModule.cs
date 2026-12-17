@@ -36,4 +36,30 @@ public sealed class MySqlIoModule : SqlIoModule
     /// <inheritdoc />
     protected override bool IsTransient(DbException exception) =>
         exception is MySqlException { ErrorCode: MySqlErrorCode.LockDeadlock or MySqlErrorCode.LockWaitTimeout };
+
+    /// <summary>Converts existing uncompressed tables to <c>ROW_FORMAT=COMPRESSED</c>.</summary>
+    protected override async ValueTask EnsureCompressionAsync(DbConnection connection, CancellationToken cancellationToken)
+    {
+        HashSet<string> uncompressed = new(StringComparer.OrdinalIgnoreCase);
+        DbCommand query = connection.CreateCommand();
+        await using (query.ConfigureAwait(false))
+        {
+            query.CommandText = "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND ROW_FORMAT <> 'Compressed'";
+            DbDataReader reader = await query.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await using (reader.ConfigureAwait(false))
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    uncompressed.Add(reader.GetString(0));
+        }
+        foreach (SqlTable table in Schema)
+        {
+            if (!uncompressed.Contains(table.Name)) continue;
+            DbCommand alter = connection.CreateCommand();
+            await using (alter.ConfigureAwait(false))
+            {
+                alter.CommandText = $"ALTER TABLE {Dialect.QuoteIdentifier(table.Name)} ROW_FORMAT=COMPRESSED";
+                alter.CommandTimeout = 600;
+                await alter.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
 }

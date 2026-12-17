@@ -21,11 +21,12 @@ namespace Tedd.DNS.Modules.Sql;
 /// of one store in sequence, on one server and in a cluster.</para>
 /// <para>All values go to the database as parameters.</para>
 /// </remarks>
-public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
+public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanceStore
 {
     private const int QueryLogPageSize = 64;
     private const int MaxAttempts = 8;
     private const int BulkCommandTimeoutSeconds = 600;
+    private const int MaintenanceCommandTimeoutSeconds = 3600;
     /// <summary>The bulk statements stay below this number of text characters, so that a statement does not exceed a packet limit of the server.</summary>
     private const int MaxCharactersPerStatement = 1 << 20;
     private const int BulkInsertThreshold = 5000;
@@ -136,6 +137,22 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
     /// <summary>Runs one time when the module is disposed.</summary>
     protected virtual ValueTask DisposeCoreAsync() => ValueTask.CompletedTask;
 
+    /// <summary>Ensures compression is enabled on existing tables where supported. Called during <see cref="InitializeAsync"/> after tables exist.</summary>
+    protected virtual async ValueTask EnsureCompressionAsync(DbConnection connection, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<string> statements = Dialect.EnsureCompression(Tables);
+        foreach (string sql in statements)
+        {
+            DbCommand command = connection.CreateCommand();
+            await using (command.ConfigureAwait(false))
+            {
+                command.CommandText = sql;
+                command.CommandTimeout = BulkCommandTimeoutSeconds;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
     // ----- Life cycle -----
 
     /// <summary>Creates the tables that do not exist. The call can be repeated.</summary>
@@ -159,6 +176,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
                         foreach (string statement in dialect.CreateTable(table))
                             await session.ExecuteAsync(statement, []).ConfigureAwait(false);
                     await UpgradeSchemaAsync(session, dialect).ConfigureAwait(false);
+                    await EnsureCompressionAsync(connection, cancellationToken).ConfigureAwait(false);
                 }
                 break;
             }
@@ -727,6 +745,24 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
     public async ValueTask<long> PurgeCacheAsync(long expiredBefore, CancellationToken cancellationToken = default) =>
         await RunAsync(async session => (long)await session.ExecuteAsync(session.Sql.CachePurge,
             [new("before", SqlColumnType.Int64, expiredBefore)], BulkCommandTimeoutSeconds).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+
+    // ----- Maintenance -----
+
+    /// <inheritdoc />
+    public string MaintenanceDescription => Dialect.MaintenanceDescription;
+
+    /// <inheritdoc />
+    public async ValueTask RunMaintenanceAsync(CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<string> statements = Dialect.Maintenance(Tables);
+        if (statements.Count == 0) return;
+        await RunAsync(async session =>
+        {
+            foreach (string sql in statements)
+                await session.ExecuteAsync(sql, [], MaintenanceCommandTimeoutSeconds).ConfigureAwait(false);
+            return 0;
+        }, cancellationToken).ConfigureAwait(false);
+    }
 
     // ----- Implementation -----
 

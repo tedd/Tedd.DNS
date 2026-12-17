@@ -212,6 +212,75 @@ public interface IDnsCacheStore
     ValueTask<long> PurgeCacheAsync(long expiredBefore, CancellationToken cancellationToken = default);
 }
 
+/// <summary>How often the server runs periodic storage maintenance (vacuum, index rebuild, statistics update, or journal compaction).</summary>
+public enum StorageMaintenanceInterval
+{
+    Never = 0,
+    Daily = 1,
+    Weekly = 2,
+    Monthly = 3,
+    Yearly = 4,
+}
+
+/// <summary>Parsing, formatting, and due-date calculation for <see cref="StorageMaintenanceInterval"/>.</summary>
+public static class StorageMaintenanceSchedule
+{
+    public const StorageMaintenanceInterval Default = StorageMaintenanceInterval.Monthly;
+
+    /// <summary>Parses a configuration value ("never", "daily", "weekly", "monthly", "yearly"). Returns <paramref name="fallback"/> for null, empty, or unknown text.</summary>
+    public static StorageMaintenanceInterval Parse(string? value, StorageMaintenanceInterval fallback = Default) =>
+        TryParse(value, out StorageMaintenanceInterval interval) ? interval : fallback;
+
+    /// <summary>Tries to parse a configuration value ("never", "daily", "weekly", "monthly", "yearly", case-insensitive).</summary>
+    public static bool TryParse(string? value, out StorageMaintenanceInterval interval)
+    {
+        switch (value?.Trim().ToLowerInvariant())
+        {
+            case "never": interval = StorageMaintenanceInterval.Never; return true;
+            case "daily": interval = StorageMaintenanceInterval.Daily; return true;
+            case "weekly": interval = StorageMaintenanceInterval.Weekly; return true;
+            case "monthly": interval = StorageMaintenanceInterval.Monthly; return true;
+            case "yearly": interval = StorageMaintenanceInterval.Yearly; return true;
+            default: interval = default; return false;
+        }
+    }
+
+    /// <summary>The canonical lower-case configuration value.</summary>
+    public static string ToConfigValue(StorageMaintenanceInterval interval) => interval switch
+    {
+        StorageMaintenanceInterval.Never => "never",
+        StorageMaintenanceInterval.Daily => "daily",
+        StorageMaintenanceInterval.Weekly => "weekly",
+        StorageMaintenanceInterval.Monthly => "monthly",
+        StorageMaintenanceInterval.Yearly => "yearly",
+        _ => "monthly",
+    };
+
+    /// <summary>The time at which the next run is due after <paramref name="since"/>, or null for <see cref="StorageMaintenanceInterval.Never"/>.</summary>
+    public static DateTimeOffset? NextDue(DateTimeOffset since, StorageMaintenanceInterval interval) => interval switch
+    {
+        StorageMaintenanceInterval.Never => null,
+        StorageMaintenanceInterval.Daily => since.AddDays(1),
+        StorageMaintenanceInterval.Weekly => since.AddDays(7),
+        StorageMaintenanceInterval.Monthly => since.AddMonths(1),
+        StorageMaintenanceInterval.Yearly => since.AddYears(1),
+        _ => since.AddMonths(1),
+    };
+}
+
+/// <summary>
+/// Periodic maintenance for a storage module whose underlying files or tables accumulate free space, dead rows, or index
+/// fragmentation from repeated inserts and deletes (for example VACUUM, index rebuild, statistics update, or journal compaction).
+/// </summary>
+public interface IDnsMaintenanceStore
+{
+    /// <summary>A short description of what maintenance performs for this storage type.</summary>
+    string MaintenanceDescription { get; }
+
+    /// <summary>Runs maintenance on the store.</summary>
+    ValueTask RunMaintenanceAsync(CancellationToken cancellationToken = default);
+}
+
 /// <summary>Validation of store, script, token, and configuration key names. One rule set makes a name valid in every module.</summary>
 public static class DnsStoreNames
 {

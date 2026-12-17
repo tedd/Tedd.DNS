@@ -373,4 +373,37 @@ public sealed class FileSystemIoModuleTests : IoModuleContractTests
         await module.DisposeAsync();
         await Assert.ThrowsAsync<ObjectDisposedException>(() => module.GetConfigAsync(Cancellation).AsTask());
     }
+
+    [TestMethod]
+    public async Task RunMaintenanceAsync_CompactsJournals_AndCleansEmptyDirsAndStaleTempFiles()
+    {
+        IDnsIoModule module = await OpenAsync();
+        IDnsMaintenanceStore maintenance = (IDnsMaintenanceStore)module;
+        Assert.IsFalse(string.IsNullOrWhiteSpace(maintenance.MaintenanceDescription));
+
+        // Write and overwrite a key several times so dead lines accumulate in the journal.
+        for (int i = 0; i < 20; i++)
+            await module.SetValueAsync("store", "k", "value-" + i, Cancellation);
+        await module.SetValueAsync("store", "keep", "live", Cancellation);
+        await module.DeleteValueAsync("store", "k", Cancellation);
+
+        string journalPath = PathOf("kv", "store.jsonl");
+        long sizeBefore = new FileInfo(journalPath).Length;
+
+        // Create an empty past querylog hour directory and a stale .tmp file.
+        string emptyHourDir = PathOf("querylog", "2020010100");
+        Directory.CreateDirectory(emptyHourDir);
+        string staleTmp = PathOf("kv", "orphaned.jsonl.tmp");
+        File.WriteAllText(staleTmp, "partial");
+        File.SetLastWriteTimeUtc(staleTmp, DateTime.UtcNow.AddHours(-2));
+
+        await maintenance.RunMaintenanceAsync(Cancellation);
+
+        long sizeAfter = new FileInfo(journalPath).Length;
+        Assert.IsLessThan(sizeBefore, sizeAfter);
+        Assert.IsFalse(Directory.Exists(emptyHourDir));
+        Assert.IsFalse(File.Exists(staleTmp));
+        Assert.AreEqual("live", await module.GetValueAsync("store", "keep", Cancellation));
+        Assert.IsNull(await module.GetValueAsync("store", "k", Cancellation));
+    }
 }

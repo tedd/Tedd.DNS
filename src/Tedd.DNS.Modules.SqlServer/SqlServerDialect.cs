@@ -24,7 +24,7 @@ internal sealed class SqlServerDialect : SqlDialect
 
     protected override string ColumnType(SqlColumn column) => column.Type switch
     {
-        SqlColumnType.Identity => "BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY",
+        SqlColumnType.Identity => "BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY WITH (DATA_COMPRESSION = PAGE)",
         SqlColumnType.Name => $"NVARCHAR({column.Length}) COLLATE {BinaryCollation}",
         SqlColumnType.BinaryText => $"NVARCHAR(MAX) COLLATE {BinaryCollation}",
         SqlColumnType.BinaryKey => $"VARBINARY({column.Length})",
@@ -34,6 +34,8 @@ internal sealed class SqlServerDialect : SqlDialect
         SqlColumnType.Boolean => "BIT",
         _ => "NVARCHAR(MAX)",
     };
+
+    protected override void AppendPrimaryKeyOptions(StringBuilder sql) => sql.Append(" WITH (DATA_COMPRESSION = PAGE)");
 
     public override IReadOnlyList<string> CreateTable(SqlTable table)
     {
@@ -45,9 +47,35 @@ internal sealed class SqlServerDialect : SqlDialect
         {
             sql.Append(index.Unique ? ", CONSTRAINT " : ", INDEX ").Append(QuoteIdentifier(index.Name)).Append(index.Unique ? " UNIQUE NONCLUSTERED (" : " NONCLUSTERED (");
             AppendColumns(sql, index.Columns);
-            sql.Append(')');
+            sql.Append(") WITH (DATA_COMPRESSION = PAGE)");
         }
         return [sql.Append(')').ToString()];
+    }
+
+    public override IReadOnlyList<string> EnsureCompression(IReadOnlyList<SqlTable> tables)
+    {
+        List<string> statements = new(tables.Count);
+        foreach (SqlTable table in tables)
+        {
+            string quoted = QuoteIdentifier(table.Name);
+            statements.Add($"IF EXISTS (SELECT 1 FROM sys.partitions WHERE object_id = OBJECT_ID(N'{quoted}', N'U') AND data_compression = 0) ALTER INDEX ALL ON {quoted} REBUILD WITH (DATA_COMPRESSION = PAGE)");
+        }
+        return statements;
+    }
+
+    public override string MaintenanceDescription =>
+        "Rebuilds all tables and indexes with PAGE compression (ALTER INDEX ALL ... REBUILD) and updates query statistics (UPDATE STATISTICS).";
+
+    public override IReadOnlyList<string> Maintenance(IReadOnlyList<SqlTable> tables)
+    {
+        List<string> statements = new(tables.Count * 2);
+        foreach (SqlTable table in tables)
+        {
+            string quoted = QuoteIdentifier(table.Name);
+            statements.Add($"ALTER INDEX ALL ON {quoted} REBUILD WITH (DATA_COMPRESSION = PAGE)");
+            statements.Add($"UPDATE STATISTICS {quoted}");
+        }
+        return statements;
     }
 
     public override string Limit(string select, int rows) => $"SELECT TOP ({rows}) {select["SELECT ".Length..]}";

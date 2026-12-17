@@ -6,6 +6,7 @@
 @inject QueryLogIndex Log
 @inject SettingsSystemInfo SystemInfo
 @inject UpdateCheckService Updates
+@inject StorageMaintenanceRunner Maintenance
 @inject IJSRuntime JS
 
 <SettingsPage Title="System" Icon="server" Lead="What runs here, where the data is stored, which addresses the servers listen on, and how much work the DNS server did.">
@@ -108,6 +109,49 @@
             }
             <span class="settings-source">From: @moduleConfiguration.Source</span>
         </SettingsRow>
+        @if (Maintenance.IsSupported)
+        {
+            <SettingsRow Name="Storage maintenance" Key="@DnsConfigKeys.StorageMaintenanceInterval" Help="@(maintenanceStatus?.Description ?? "Reclaims unused space, rebuilds indexes, and updates database statistics.")">
+                <div class="settings-inline">
+                    <div class="chips" role="group" aria-label="Storage maintenance interval">
+                        @foreach ((StorageMaintenanceInterval option, string label) in MaintenanceIntervals)
+                        {
+                            <button type="button" class="chip @(maintenanceInterval == option ? "on" : "")"
+                                    aria-pressed="@(maintenanceInterval == option ? "true" : "false")"
+                                    disabled="@Busy" @onclick="() => SetMaintenanceIntervalAsync(option)">@label</button>
+                        }
+                    </div>
+                    <button type="button" class="btn btn-sm" disabled="@(Busy || runningMaintenance || maintenanceStatus?.IsRunning == true)" @onclick="RunMaintenanceNowAsync">
+                        <Icon Name="refresh" /> @(runningMaintenance || maintenanceStatus?.IsRunning == true ? "Running…" : "Run now")
+                    </button>
+                </div>
+                @if (maintenanceStatus is { } ms)
+                {
+                    @if (ms.IsRunning)
+                    {
+                        <span class="settings-source">Maintenance is running@(ms.RunningOnNode is { Length: > 0 } node ? $" on {node}" : "").</span>
+                    }
+                    else if (ms.LastError is { Length: > 0 } err)
+                    {
+                        <span class="settings-source">Last run failed@(ms.LastErrorAt is { } errAt ? $" ({Clock.Format(errAt, "yyyy-MM-dd HH:mm")})" : ""): @err</span>
+                    }
+                    else if (ms.LastRunAt is { } lastAt)
+                    {
+                        <span class="settings-source">
+                            Last run @Clock.Format(lastAt, "yyyy-MM-dd HH:mm")@(ms.LastDurationMs is { } msDur ? $" ({msDur:N0} ms)" : "")@(ms.LastNode is { Length: > 0 } lastNode ? $" on {lastNode}" : "")@(ms.NextRunAt is { } nextAt ? $" · next due {Clock.Format(nextAt, "yyyy-MM-dd HH:mm")}" : "").
+                        </span>
+                    }
+                    else if (ms.NextRunAt is { } firstNext)
+                    {
+                        <span class="settings-source">Not run yet · next due @Clock.Format(firstNext, "yyyy-MM-dd HH:mm").</span>
+                    }
+                    else
+                    {
+                        <span class="settings-source">Scheduled maintenance is off. You can still run it manually.</span>
+                    }
+                }
+            </SettingsRow>
+        }
     </SettingsCard>
 
     <SettingsCard Title="DNS server" Icon="network" Sub="The DNS server inside this process.">
@@ -437,9 +481,21 @@
         (DnsQueryStatus.Custom1, "Custom 1"), (DnsQueryStatus.Custom2, "Custom 2"), (DnsQueryStatus.Custom3, "Custom 3"), (DnsQueryStatus.Custom4, "Custom 4"), (DnsQueryStatus.Unknown, "Unknown"),
     ];
 
+    private static readonly (StorageMaintenanceInterval Value, string Label)[] MaintenanceIntervals =
+    [
+        (StorageMaintenanceInterval.Never, "Never"),
+        (StorageMaintenanceInterval.Daily, "Daily"),
+        (StorageMaintenanceInterval.Weekly, "Weekly"),
+        (StorageMaintenanceInterval.Monthly, "Monthly"),
+        (StorageMaintenanceInterval.Yearly, "Yearly"),
+    ];
+
     private SettingsStartupValue module = default!, moduleConfiguration = default!;
     private ModularDnsServer? server;
     private ModularServerStatistics? statistics;
+    private StorageMaintenanceInterval maintenanceInterval = StorageMaintenanceSchedule.Default;
+    private StorageMaintenanceStatus? maintenanceStatus;
+    private bool runningMaintenance;
     private string? theme;
     private bool confirmScripts;
 
@@ -448,8 +504,21 @@
         base.OnInitialized();
         Updates.Changed += OnUpdatesChanged;
         (module, moduleConfiguration) = (SystemInfo.Module, SystemInfo.ModuleConfiguration);
+        maintenanceInterval = StorageMaintenanceSchedule.Parse(Settings.Get(DnsConfigKeys.StorageMaintenanceInterval, DnsConfigKeys.DefaultStorageMaintenanceInterval));
         ReadServer();
         StartTimer(TimeSpan.FromSeconds(2));
+    }
+
+    protected override Task OnInitializedAsync() => RefreshMaintenanceStatusAsync();
+
+    protected override void OnStoredValuesChanged()
+    {
+        maintenanceInterval = StorageMaintenanceSchedule.Parse(Settings.Get(DnsConfigKeys.StorageMaintenanceInterval, DnsConfigKeys.DefaultStorageMaintenanceInterval));
+        _ = InvokeAsync(async () =>
+        {
+            await RefreshMaintenanceStatusAsync();
+            StateHasChanged();
+        });
     }
 
     private void OnUpdatesChanged() => _ = InvokeAsync(StateHasChanged);
@@ -503,8 +572,55 @@
     private Task ReadStoreAsync() => RunAsync(async () =>
     {
         await Host.NotifyChangedAsync();
+        maintenanceInterval = StorageMaintenanceSchedule.Parse(Settings.Get(DnsConfigKeys.StorageMaintenanceInterval, DnsConfigKeys.DefaultStorageMaintenanceInterval));
+        await RefreshMaintenanceStatusAsync();
         ReadServer();
     }, "The store was read.", "The store could not be read");
+
+    private async Task RefreshMaintenanceStatusAsync()
+    {
+        if (!Maintenance.IsSupported) return;
+        try
+        {
+            maintenanceStatus = await Maintenance.GetStatusAsync(maintenanceInterval);
+        }
+        catch
+        {
+            // Ignore transient read errors; the page still renders.
+        }
+    }
+
+    private Task SetMaintenanceIntervalAsync(StorageMaintenanceInterval interval) => RunAsync(async () =>
+    {
+        await Settings.SetAsync(DnsConfigKeys.StorageMaintenanceInterval, StorageMaintenanceSchedule.ToConfigValue(interval));
+        await Host.NotifyChangedAsync();
+        maintenanceInterval = interval;
+        await RefreshMaintenanceStatusAsync();
+    }, interval == StorageMaintenanceInterval.Never ? "Scheduled storage maintenance is off." : $"Storage maintenance set to {interval.ToString().ToLowerInvariant()}.", "The setting was not saved");
+
+    private async Task RunMaintenanceNowAsync()
+    {
+        if (runningMaintenance) return;
+        runningMaintenance = true;
+        StateHasChanged();
+        try
+        {
+            bool ran = await Maintenance.RunNowAsync();
+            await RefreshMaintenanceStatusAsync();
+            if (ran) Toasts.Show("Storage maintenance completed.");
+            else Toasts.Show("Storage maintenance is already running on another node.");
+        }
+        catch (Exception e)
+        {
+            await RefreshMaintenanceStatusAsync();
+            Toasts.Error("Storage maintenance failed: " + e.Message);
+        }
+        finally
+        {
+            runningMaintenance = false;
+            StateHasChanged();
+        }
+    }
 
     private Task SetUpdateCheckAsync(bool enabled) => RunAsync(async () =>
     {

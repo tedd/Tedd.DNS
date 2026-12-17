@@ -45,7 +45,18 @@ internal sealed class MySqlDialect : SqlDialect
             AppendColumns(sql, index.Columns);
             sql.Append(')');
         }
-        return [sql.Append(") ENGINE=InnoDB").ToString()];
+        return [sql.Append(") ENGINE=InnoDB ROW_FORMAT=COMPRESSED").ToString()];
+    }
+
+    public override string MaintenanceDescription =>
+        "Rebuilds and defragments all InnoDB tables, reclaims free space, and updates index statistics (OPTIMIZE TABLE).";
+
+    public override IReadOnlyList<string> Maintenance(IReadOnlyList<SqlTable> tables)
+    {
+        List<string> statements = new(tables.Count);
+        foreach (SqlTable table in tables)
+            statements.Add($"OPTIMIZE TABLE {QuoteIdentifier(table.Name)}");
+        return statements;
     }
 
     public override string Upsert(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, IReadOnlyList<SqlColumn> keyColumns, int rows)

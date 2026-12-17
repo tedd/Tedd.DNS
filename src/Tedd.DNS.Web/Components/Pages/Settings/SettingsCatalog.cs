@@ -47,6 +47,7 @@ public static class SettingsCatalog
         new(DnsConfigKeys.LogBufferBytes, "The size of one log buffer in bytes (65823 to 67108864).", "262144", PrivacyPage, "Privacy and log"),
         new(DnsConfigKeys.LogResponseBytes, "The largest response in bytes that the log stores in full (0 to 65535). Of a longer response, only the header is stored.", "512", PrivacyPage, "Privacy and log"),
         new(DnsConfigKeys.LogRetentionDays, "The age in days at which a DNS server deletes log data. 0 keeps the data.", "30", PrivacyPage, "Privacy and log"),
+        new(DnsConfigKeys.StorageMaintenanceInterval, "How often a DNS server runs storage maintenance (vacuum, index rebuild, statistics update, or journal compaction): \"never\", \"daily\", \"weekly\", \"monthly\", or \"yearly\".", DnsConfigKeys.DefaultStorageMaintenanceInterval, SystemPage, "System"),
         new(UiConfigKeys.BlockingEnabled, "\"true\" or \"false\": the built-in blocking script blocks.", "true", BlockingPage, "Blocking"),
         new(UiConfigKeys.BlockingDisabledUntil, "With blocking off: the time (Unix seconds) at which blocking is on again. 0 or absent: off until it is turned on.", "0", BlockingPage, "Blocking"),
         new(UiConfigKeys.BlockingMode, "The answer for a blocked name: \"null\", \"nxdomain\", \"nodata\", or \"ip\".", "null", BlockingPage, "Blocking"),

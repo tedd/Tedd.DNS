@@ -93,6 +93,10 @@ builder.Services.AddSingleton<BackupService>();
 builder.Services.AddSingleton<PiHoleImportService>();
 builder.Services.AddSingleton<OwnSessionKeeper>();
 builder.Services.AddSingleton<UpdateCheckService>();
+builder.Services.AddSingleton(services => new StorageMaintenanceRunner(
+    services.GetRequiredService<IDnsIoModule>(),
+    builder.Configuration["Dns:NodeName"] is { Length: > 0 } node ? node : Environment.MachineName,
+    services.GetRequiredService<ILogger<StorageMaintenanceRunner>>()));
 builder.Services.AddScoped<UserContext>();
 builder.Services.AddScoped<UserAdminService>();
 builder.Services.AddScoped<BrowserClock>();

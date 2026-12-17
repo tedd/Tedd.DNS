@@ -6,6 +6,7 @@ namespace Tedd.DNS.Modules.PostgreSql;
 /// <summary>
 /// The SQL of PostgreSQL. Names, keys, and list values have the collation <c>"C"</c>, which compares the octets of the
 /// text (case-sensitive, and the order of the code points in a UTF-8 database).
+/// Variable-length columns (<c>TEXT</c>, <c>VARCHAR</c>, <c>BYTEA</c>) are compressed automatically by PostgreSQL TOAST.
 /// </summary>
 internal sealed class PostgreSqlDialect : SqlDialect
 {
@@ -44,6 +45,21 @@ internal sealed class PostgreSqlDialect : SqlDialect
                 .Append(QuoteIdentifier(index.Name)).Append(" ON ").Append(QuoteIdentifier(table.Name)).Append(" (");
             AppendColumns(sql, index.Columns);
             statements.Add(sql.Append(')').ToString());
+        }
+        return statements;
+    }
+
+    public override string MaintenanceDescription =>
+        "Reclaims dead rows and updates planner statistics (VACUUM ANALYZE), and rebuilds indexes (REINDEX TABLE) on all tables.";
+
+    public override IReadOnlyList<string> Maintenance(IReadOnlyList<SqlTable> tables)
+    {
+        List<string> statements = new(tables.Count * 2);
+        foreach (SqlTable table in tables)
+        {
+            string quoted = QuoteIdentifier(table.Name);
+            statements.Add($"VACUUM (ANALYZE) {quoted}");
+            statements.Add($"REINDEX TABLE {quoted}");
         }
         return statements;
     }

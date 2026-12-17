@@ -145,4 +145,43 @@ public sealed class SqliteIoModuleTests : IoModuleContractTests
             DeleteDatabase(file);
         }
     }
+
+    [TestMethod]
+    public async Task RunMaintenanceAsync_ReclaimsFreePages_AndPreservesData()
+    {
+        IDnsIoModule module = await OpenAsync();
+        IDnsMaintenanceStore maintenance = (IDnsMaintenanceStore)module;
+        Assert.IsFalse(string.IsNullOrWhiteSpace(maintenance.MaintenanceDescription));
+
+        // Insert and delete a substantial amount of data to create free pages in SQLite.
+        byte[] payload = new byte[4096];
+        Array.Fill(payload, (byte)0x5A);
+        for (int i = 0; i < 200; i++)
+            await module.AppendQueryLogAsync(1000 + i, 1, payload, Cancellation);
+        await module.SetValueAsync("keep", "k1", "v1", Cancellation);
+        Assert.AreEqual(200L, await module.PurgeQueryLogAsync(long.MaxValue, Cancellation));
+
+        long freelistBefore;
+        await using (SqliteConnection conn = new(new SqliteConnectionStringBuilder { DataSource = Configuration, Pooling = false }.ToString()))
+        {
+            await conn.OpenAsync(Cancellation);
+            await using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = "PRAGMA freelist_count";
+            freelistBefore = Convert.ToInt64(await cmd.ExecuteScalarAsync(Cancellation));
+        }
+        Assert.IsGreaterThan(0L, freelistBefore);
+
+        await maintenance.RunMaintenanceAsync(Cancellation);
+
+        long freelistAfter;
+        await using (SqliteConnection conn = new(new SqliteConnectionStringBuilder { DataSource = Configuration, Pooling = false }.ToString()))
+        {
+            await conn.OpenAsync(Cancellation);
+            await using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = "PRAGMA freelist_count";
+            freelistAfter = Convert.ToInt64(await cmd.ExecuteScalarAsync(Cancellation));
+        }
+        Assert.AreEqual(0L, freelistAfter);
+        Assert.AreEqual("v1", await module.GetValueAsync("keep", "k1", Cancellation));
+    }
 }

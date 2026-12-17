@@ -42,7 +42,7 @@ namespace Tedd.DNS.Modules.FileSystem;
 /// Windows) is refused.</para>
 /// </remarks>
 [DnsIoModule("filesystem", "fs", "directory")]
-public sealed partial class FileSystemIoModule : IDnsIoModule
+public sealed partial class FileSystemIoModule : IDnsIoModule, IDnsMaintenanceStore
 {
     private const string ConfigFile = "config.json";
     private const string ScriptsDirectory = "scripts";
@@ -259,6 +259,61 @@ public sealed partial class FileSystemIoModule : IDnsIoModule
         if (!DnsStoreNames.IsValid(name))
             throw new ArgumentException($"'{token}' is not a valid synchronization token name. Use a name of 1 to {DnsStoreNames.MaxNameLength} characters from A-Z, a-z, 0-9, '.', '_', '-' that does not start with '.', or 'kv:<store>' or 'list:<store>'.");
         return name;
+    }
+
+    // ----- Maintenance -----
+
+    /// <inheritdoc />
+    public string MaintenanceDescription =>
+        "Compacts key-value journals to remove dead entries, removes empty query log directories, and deletes stale temporary files.";
+
+    /// <inheritdoc />
+    public async ValueTask RunMaintenanceAsync(CancellationToken cancellationToken = default)
+    {
+        string root = Root;
+
+        // 1. Compact key-value journals that contain dead or damaged lines.
+        string kvDir = Path.Combine(root, KvDirectory);
+        foreach (string store in EnumerateNames(kvDir, KvExtension))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string path = StorePath(KvDirectory, store, KvExtension);
+            using FileLock fileLock = await LockAsync("kv", store, cancellationToken).ConfigureAwait(false);
+            KvState state = await GetKvStateAsync(path, cancellationToken).ConfigureAwait(false);
+            bool needsCompact;
+            lock (state) needsCompact = state.Damaged || state.Lines > state.Live.Count;
+            if (needsCompact)
+                await ReplaceKvAsync(path, Snapshot(state, []), cancellationToken).ConfigureAwait(false);
+        }
+
+        // 2. Remove empty query log hour directories from past hours.
+        long currentHourStart = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / MillisecondsPerHour * MillisecondsPerHour;
+        string queryLogDir = Path.Combine(root, QueryLogDirectory);
+        foreach ((string hour, long start) in EnumerateHours(queryLogDir))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (start < currentHourStart)
+                RemoveHourIfEmpty(Path.Combine(queryLogDir, hour), expired: true);
+        }
+
+        // 3. Delete stale temporary files left behind by interrupted writes.
+        DateTime cutoff = DateTime.UtcNow.AddHours(-1);
+        foreach (string dir in (ReadOnlySpan<string>)[root, kvDir, Path.Combine(root, ListsDirectory), Path.Combine(root, ScriptsDirectory)])
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(dir, "*" + TemporaryExtension))
+                {
+                    if (File.GetLastWriteTimeUtc(file) < cutoff)
+                        File.Delete(file);
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Ignore files currently in use or directories that do not exist.
+            }
+        }
     }
 
     // ----- Shared helpers -----

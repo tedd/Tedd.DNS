@@ -105,6 +105,8 @@ public sealed class McpAdminWriteTools(McpData data, ScriptService scripts, IDns
             case DnsConfigKeys.LogBufferBytes: return Range(65823, 67108864);
             case DnsConfigKeys.LogResponseBytes: return Range(0, 65535);
             case DnsConfigKeys.LogRetentionDays: return Range(0, 36500);
+            case DnsConfigKeys.StorageMaintenanceInterval:
+                return StorageMaintenanceSchedule.TryParse(value, out _) ? null : "storage.maintenanceInterval must be never, daily, weekly, monthly, or yearly.";
             case UiConfigKeys.BlockingTtl: return Range(0, 86400);
             case UiConfigKeys.BlockingDisabledUntil: return Range(0, long.MaxValue);
             case UiConfigKeys.RateLimitCount: return Range(0, int.MaxValue);

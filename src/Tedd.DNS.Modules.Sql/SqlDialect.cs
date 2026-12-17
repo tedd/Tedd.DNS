@@ -79,6 +79,15 @@ public abstract partial class SqlDialect
     /// <summary>The statements that create the table and its indexes if they do not exist.</summary>
     public abstract IReadOnlyList<string> CreateTable(SqlTable table);
 
+    /// <summary>The statements that enable table/index compression on existing tables where supported. Empty if none.</summary>
+    public virtual IReadOnlyList<string> EnsureCompression(IReadOnlyList<SqlTable> tables) => [];
+
+    /// <summary>Short description of what <see cref="Maintenance"/> performs for this database.</summary>
+    public virtual string MaintenanceDescription => "Performs database maintenance.";
+
+    /// <summary>The statements that perform periodic database maintenance (vacuum, index rebuild, statistics update, etc.) outside a transaction.</summary>
+    public virtual IReadOnlyList<string> Maintenance(IReadOnlyList<SqlTable> tables) => [];
+
     /// <summary>The column type with its collation. For <see cref="SqlColumnType.Identity"/>: with the auto-increment and primary key clauses.</summary>
     protected abstract string ColumnType(SqlColumn column);
 
@@ -209,7 +218,13 @@ public abstract partial class SqlDialect
             sql.Append(", CONSTRAINT ").Append(QuoteIdentifier("pk_" + table.Name)).Append(" PRIMARY KEY (");
             AppendColumns(sql, table.PrimaryKey);
             sql.Append(')');
+            AppendPrimaryKeyOptions(sql);
         }
+    }
+
+    /// <summary>Appends optional clauses after a table-level <c>PRIMARY KEY (...)</c> constraint (for example compression options).</summary>
+    protected virtual void AppendPrimaryKeyOptions(StringBuilder sql)
+    {
     }
 
     /// <summary>The name of the parameter of a row column: the column name and the row number.</summary>

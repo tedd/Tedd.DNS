@@ -760,7 +760,12 @@ public static class DnsConfigKeys
     /// <summary>The age in days at which the server deletes query log data. Default 30. 0 keeps the data.</summary>
     public const string LogRetentionDays = "log.retentionDays";
     /// <summary>
+    /// How often the server runs storage maintenance (vacuum, index rebuild, statistics update, or journal compaction):
+    /// "never", "daily", "weekly", "monthly" (default), or "yearly".
     /// </summary>
+    public const string StorageMaintenanceInterval = "storage.maintenanceInterval";
+    /// <summary>The default value of <see cref="StorageMaintenanceInterval"/>.</summary>
+    public const string DefaultStorageMaintenanceInterval = "monthly";
     /// <summary>"true" or "false" (default): listen for mDNS (RFC 6762, UDP 5353) announcements and queries on the local network.</summary>
     public const string MdnsEnabled = "discovery.mdns.enabled";
     /// <summary>"true" or "false" (default): listen for LLMNR (RFC 4795, UDP 5355) responses and queries on the local network.</summary>

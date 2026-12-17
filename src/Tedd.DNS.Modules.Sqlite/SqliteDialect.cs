@@ -4,10 +4,21 @@ using Tedd.DNS.Modules.Sql;
 
 namespace Tedd.DNS.Modules.Sqlite;
 
-/// <summary>The SQL of SQLite. Text columns have the BINARY collation of SQLite, so all comparisons are case-sensitive.</summary>
+/// <summary>
+/// The SQL of SQLite. Text columns have the BINARY collation of SQLite, so all comparisons are case-sensitive.
+/// Standard SQLite does not support built-in SQL table compression.
+/// </summary>
 internal sealed class SqliteDialect : SqlDialect
 {
     public static readonly SqliteDialect Instance = new();
+
+    private static readonly string[] MaintenanceCommands =
+    [
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+        "VACUUM",
+        "PRAGMA optimize",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+    ];
 
     // The limit of SQLite before version 3.32. A newer library permits 32766.
     public override int MaxParameters => 999;
@@ -15,6 +26,11 @@ internal sealed class SqliteDialect : SqlDialect
     // BeginTransaction with this level sends BEGIN IMMEDIATE: the transaction takes the write lock at its start and waits
     // for it with the busy timeout. A deferred transaction fails without a wait when another writer comes first.
     public override IsolationLevel WriteIsolationLevel => IsolationLevel.Serializable;
+
+    public override string MaintenanceDescription =>
+        "Checkpoints the write-ahead log, rebuilds the database file to reclaim free space (VACUUM), and updates query statistics (PRAGMA optimize).";
+
+    public override IReadOnlyList<string> Maintenance(IReadOnlyList<SqlTable> tables) => MaintenanceCommands;
 
     public override string QuoteIdentifier(string identifier) => $"\"{identifier}\"";
 

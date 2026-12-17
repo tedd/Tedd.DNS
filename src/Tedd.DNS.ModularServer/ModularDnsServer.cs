@@ -118,6 +118,8 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     private int _started;
     private long _requests, _polls, _reloads;
     private long _lastPurge;
+    private long _lastMaintenanceCheck;
+    private readonly StorageMaintenanceRunner _maintenance;
 
     public ModularDnsServer(IDnsIoModule io, ModularDnsServerOptions? options = null)
     {
@@ -127,6 +129,7 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         _logger = _options.LoggerFactory?.CreateLogger("Tedd.DNS.ModularServer") ?? NullLogger.Instance;
         _config = new ServerConfig(io);
         _log = new QueryLogWriter(io, _logger);
+        _maintenance = new StorageMaintenanceRunner(io, _options.NodeName, _logger);
         _generation = ScriptGeneration.Empty(this);
         _client = _forward = new DnsClient(DnsConfigKeys.DefaultUpstreams.Split(ListSeparators, StringSplitOptions.RemoveEmptyEntries));
     }
@@ -810,6 +813,7 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
                 await _pollSignal.WaitAsync(interval, stop).ConfigureAwait(false);
                 await PollAsync(stop).ConfigureAwait(false);
                 await PurgeLogAsync(stop).ConfigureAwait(false);
+                await RunMaintenanceIfDueAsync(stop).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
             {
@@ -840,6 +844,17 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         if (days <= 0) return;
         long deleted = await Io.PurgeQueryLogAsync(DateTimeOffset.UtcNow.AddDays(-days).ToUnixTimeMilliseconds(), cancellationToken).ConfigureAwait(false);
         if (deleted > 0) _logger.LogInformation("Deleted {Count} query log batches older than {Days} days.", deleted, days);
+    }
+
+    /// <summary>Checks whether periodic storage maintenance is due, at most one time each hour.</summary>
+    private async Task RunMaintenanceIfDueAsync(CancellationToken cancellationToken)
+    {
+        if (!_maintenance.IsSupported) return;
+        long now = Environment.TickCount64;
+        if (_lastMaintenanceCheck != 0 && now - _lastMaintenanceCheck < 3_600_000) return;
+        _lastMaintenanceCheck = now;
+        StorageMaintenanceInterval interval = StorageMaintenanceSchedule.Parse(_config.Get(DnsConfigKeys.StorageMaintenanceInterval, DnsConfigKeys.DefaultStorageMaintenanceInterval));
+        await _maintenance.RunIfDueAsync(interval, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

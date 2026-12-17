@@ -65,14 +65,14 @@ public sealed class SqlDialectTests
 
     [TestMethod]
     public void SqlServer_Statements() => AssertStatements("""
-        IF OBJECT_ID(N'[dns_config]', N'U') IS NULL CREATE TABLE [dns_config] ([k] NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, [v] NVARCHAR(MAX) NOT NULL, CONSTRAINT [pk_dns_config] PRIMARY KEY ([k]))
-        IF OBJECT_ID(N'[dns_script]', N'U') IS NULL CREATE TABLE [dns_script] ([name] NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL, [code] NVARCHAR(MAX) NOT NULL, [enabled] BIT NOT NULL, [sort_order] INT NOT NULL, [read_only] BIT NOT NULL, [modified] BIGINT NOT NULL, CONSTRAINT [pk_dns_script] PRIMARY KEY ([name]))
-        IF OBJECT_ID(N'[dns_store]', N'U') IS NULL CREATE TABLE [dns_store] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, [name] NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL, CONSTRAINT [ux_dns_store_name] UNIQUE NONCLUSTERED ([name]))
-        IF OBJECT_ID(N'[dns_kv]', N'U') IS NULL CREATE TABLE [dns_kv] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, [store_id] BIGINT NOT NULL, [k] NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, [v] NVARCHAR(MAX) NOT NULL, CONSTRAINT [ux_dns_kv] UNIQUE NONCLUSTERED ([store_id], [k]))
-        IF OBJECT_ID(N'[dns_list]', N'U') IS NULL CREATE TABLE [dns_list] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, [store_id] BIGINT NOT NULL, [v] NVARCHAR(MAX) COLLATE Latin1_General_100_BIN2 NOT NULL, INDEX [ix_dns_list] NONCLUSTERED ([store_id], [id]))
-        IF OBJECT_ID(N'[dns_sync]', N'U') IS NULL CREATE TABLE [dns_sync] ([name] NVARCHAR(140) COLLATE Latin1_General_100_BIN2 NOT NULL, [version] BIGINT NOT NULL, CONSTRAINT [pk_dns_sync] PRIMARY KEY ([name]))
-        IF OBJECT_ID(N'[dns_cache]', N'U') IS NULL CREATE TABLE [dns_cache] ([store_id] BIGINT NOT NULL, [k] VARBINARY(400) NOT NULL, [stored_at] BIGINT NOT NULL, [expires_at] BIGINT NOT NULL, [v] VARBINARY(MAX) NOT NULL, [version] BIGINT NOT NULL, CONSTRAINT [pk_dns_cache] PRIMARY KEY ([store_id], [k]), INDEX [ix_dns_cache_version] NONCLUSTERED ([version]), INDEX [ix_dns_cache_expires] NONCLUSTERED ([expires_at]))
-        IF OBJECT_ID(N'[dns_querylog]', N'U') IS NULL CREATE TABLE [dns_querylog] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY, [written_at] BIGINT NOT NULL, [records] INT NOT NULL, [data] VARBINARY(MAX) NOT NULL, INDEX [ix_dns_querylog] NONCLUSTERED ([written_at]))
+        IF OBJECT_ID(N'[dns_config]', N'U') IS NULL CREATE TABLE [dns_config] ([k] NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, [v] NVARCHAR(MAX) NOT NULL, CONSTRAINT [pk_dns_config] PRIMARY KEY ([k]) WITH (DATA_COMPRESSION = PAGE))
+        IF OBJECT_ID(N'[dns_script]', N'U') IS NULL CREATE TABLE [dns_script] ([name] NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL, [code] NVARCHAR(MAX) NOT NULL, [enabled] BIT NOT NULL, [sort_order] INT NOT NULL, [read_only] BIT NOT NULL, [modified] BIGINT NOT NULL, CONSTRAINT [pk_dns_script] PRIMARY KEY ([name]) WITH (DATA_COMPRESSION = PAGE))
+        IF OBJECT_ID(N'[dns_store]', N'U') IS NULL CREATE TABLE [dns_store] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY WITH (DATA_COMPRESSION = PAGE), [name] NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL, CONSTRAINT [ux_dns_store_name] UNIQUE NONCLUSTERED ([name]) WITH (DATA_COMPRESSION = PAGE))
+        IF OBJECT_ID(N'[dns_kv]', N'U') IS NULL CREATE TABLE [dns_kv] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY WITH (DATA_COMPRESSION = PAGE), [store_id] BIGINT NOT NULL, [k] NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, [v] NVARCHAR(MAX) NOT NULL, CONSTRAINT [ux_dns_kv] UNIQUE NONCLUSTERED ([store_id], [k]) WITH (DATA_COMPRESSION = PAGE))
+        IF OBJECT_ID(N'[dns_list]', N'U') IS NULL CREATE TABLE [dns_list] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY WITH (DATA_COMPRESSION = PAGE), [store_id] BIGINT NOT NULL, [v] NVARCHAR(MAX) COLLATE Latin1_General_100_BIN2 NOT NULL, INDEX [ix_dns_list] NONCLUSTERED ([store_id], [id]) WITH (DATA_COMPRESSION = PAGE))
+        IF OBJECT_ID(N'[dns_sync]', N'U') IS NULL CREATE TABLE [dns_sync] ([name] NVARCHAR(140) COLLATE Latin1_General_100_BIN2 NOT NULL, [version] BIGINT NOT NULL, CONSTRAINT [pk_dns_sync] PRIMARY KEY ([name]) WITH (DATA_COMPRESSION = PAGE))
+        IF OBJECT_ID(N'[dns_cache]', N'U') IS NULL CREATE TABLE [dns_cache] ([store_id] BIGINT NOT NULL, [k] VARBINARY(400) NOT NULL, [stored_at] BIGINT NOT NULL, [expires_at] BIGINT NOT NULL, [v] VARBINARY(MAX) NOT NULL, [version] BIGINT NOT NULL, CONSTRAINT [pk_dns_cache] PRIMARY KEY ([store_id], [k]) WITH (DATA_COMPRESSION = PAGE), INDEX [ix_dns_cache_version] NONCLUSTERED ([version]) WITH (DATA_COMPRESSION = PAGE), INDEX [ix_dns_cache_expires] NONCLUSTERED ([expires_at]) WITH (DATA_COMPRESSION = PAGE))
+        IF OBJECT_ID(N'[dns_querylog]', N'U') IS NULL CREATE TABLE [dns_querylog] ([id] BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY WITH (DATA_COMPRESSION = PAGE), [written_at] BIGINT NOT NULL, [records] INT NOT NULL, [data] VARBINARY(MAX) NOT NULL, INDEX [ix_dns_querylog] NONCLUSTERED ([written_at]) WITH (DATA_COMPRESSION = PAGE))
         MERGE [dns_config] WITH (HOLDLOCK) AS t USING (VALUES (@k0, @v0)) AS s ([k], [v]) ON t.[k] = s.[k] COLLATE Latin1_General_100_BIN2 WHEN MATCHED THEN UPDATE SET t.[v] = s.[v] WHEN NOT MATCHED THEN INSERT ([k], [v]) VALUES (s.[k], s.[v]);
         MERGE [dns_script] WITH (HOLDLOCK) AS t USING (VALUES (@name0, @code0, @enabled0, @sort_order0, @read_only0, @modified0)) AS s ([name], [code], [enabled], [sort_order], [read_only], [modified]) ON t.[name] = s.[name] COLLATE Latin1_General_100_BIN2 WHEN MATCHED THEN UPDATE SET t.[code] = s.[code], t.[enabled] = s.[enabled], t.[sort_order] = s.[sort_order], t.[read_only] = s.[read_only], t.[modified] = s.[modified] WHEN NOT MATCHED THEN INSERT ([name], [code], [enabled], [sort_order], [read_only], [modified]) VALUES (s.[name], s.[code], s.[enabled], s.[sort_order], s.[read_only], s.[modified]);
         MERGE [dns_kv] WITH (HOLDLOCK) AS t USING (VALUES (@store_id, @k0, @v0), (@store_id, @k1, @v1)) AS s ([store_id], [k], [v]) ON t.[store_id] = s.[store_id] AND t.[k] = s.[k] COLLATE Latin1_General_100_BIN2 WHEN MATCHED THEN UPDATE SET t.[v] = s.[v] WHEN NOT MATCHED THEN INSERT ([store_id], [k], [v]) VALUES (s.[store_id], s.[k], s.[v]);
@@ -84,14 +84,14 @@ public sealed class SqlDialectTests
 
     [TestMethod]
     public void MySql_Statements() => AssertStatements("""
-        CREATE TABLE IF NOT EXISTS `dns_config` (`k` VARCHAR(400) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `v` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, CONSTRAINT `pk_dns_config` PRIMARY KEY (`k`)) ENGINE=InnoDB
-        CREATE TABLE IF NOT EXISTS `dns_script` (`name` VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `code` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `enabled` TINYINT(1) NOT NULL, `sort_order` INT NOT NULL, `read_only` TINYINT(1) NOT NULL, `modified` BIGINT NOT NULL, CONSTRAINT `pk_dns_script` PRIMARY KEY (`name`)) ENGINE=InnoDB
-        CREATE TABLE IF NOT EXISTS `dns_store` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `name` VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, UNIQUE KEY `ux_dns_store_name` (`name`)) ENGINE=InnoDB
-        CREATE TABLE IF NOT EXISTS `dns_kv` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `store_id` BIGINT NOT NULL, `k` VARCHAR(400) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `v` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, UNIQUE KEY `ux_dns_kv` (`store_id`, `k`)) ENGINE=InnoDB
-        CREATE TABLE IF NOT EXISTS `dns_list` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `store_id` BIGINT NOT NULL, `v` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, KEY `ix_dns_list` (`store_id`, `id`)) ENGINE=InnoDB
-        CREATE TABLE IF NOT EXISTS `dns_sync` (`name` VARCHAR(140) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `version` BIGINT NOT NULL, CONSTRAINT `pk_dns_sync` PRIMARY KEY (`name`)) ENGINE=InnoDB
-        CREATE TABLE IF NOT EXISTS `dns_cache` (`store_id` BIGINT NOT NULL, `k` VARBINARY(400) NOT NULL, `stored_at` BIGINT NOT NULL, `expires_at` BIGINT NOT NULL, `v` LONGBLOB NOT NULL, `version` BIGINT NOT NULL, CONSTRAINT `pk_dns_cache` PRIMARY KEY (`store_id`, `k`), KEY `ix_dns_cache_version` (`version`), KEY `ix_dns_cache_expires` (`expires_at`)) ENGINE=InnoDB
-        CREATE TABLE IF NOT EXISTS `dns_querylog` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `written_at` BIGINT NOT NULL, `records` INT NOT NULL, `data` LONGBLOB NOT NULL, KEY `ix_dns_querylog` (`written_at`)) ENGINE=InnoDB
+        CREATE TABLE IF NOT EXISTS `dns_config` (`k` VARCHAR(400) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `v` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, CONSTRAINT `pk_dns_config` PRIMARY KEY (`k`)) ENGINE=InnoDB ROW_FORMAT=COMPRESSED
+        CREATE TABLE IF NOT EXISTS `dns_script` (`name` VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `code` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `enabled` TINYINT(1) NOT NULL, `sort_order` INT NOT NULL, `read_only` TINYINT(1) NOT NULL, `modified` BIGINT NOT NULL, CONSTRAINT `pk_dns_script` PRIMARY KEY (`name`)) ENGINE=InnoDB ROW_FORMAT=COMPRESSED
+        CREATE TABLE IF NOT EXISTS `dns_store` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `name` VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, UNIQUE KEY `ux_dns_store_name` (`name`)) ENGINE=InnoDB ROW_FORMAT=COMPRESSED
+        CREATE TABLE IF NOT EXISTS `dns_kv` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `store_id` BIGINT NOT NULL, `k` VARCHAR(400) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `v` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, UNIQUE KEY `ux_dns_kv` (`store_id`, `k`)) ENGINE=InnoDB ROW_FORMAT=COMPRESSED
+        CREATE TABLE IF NOT EXISTS `dns_list` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `store_id` BIGINT NOT NULL, `v` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, KEY `ix_dns_list` (`store_id`, `id`)) ENGINE=InnoDB ROW_FORMAT=COMPRESSED
+        CREATE TABLE IF NOT EXISTS `dns_sync` (`name` VARCHAR(140) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, `version` BIGINT NOT NULL, CONSTRAINT `pk_dns_sync` PRIMARY KEY (`name`)) ENGINE=InnoDB ROW_FORMAT=COMPRESSED
+        CREATE TABLE IF NOT EXISTS `dns_cache` (`store_id` BIGINT NOT NULL, `k` VARBINARY(400) NOT NULL, `stored_at` BIGINT NOT NULL, `expires_at` BIGINT NOT NULL, `v` LONGBLOB NOT NULL, `version` BIGINT NOT NULL, CONSTRAINT `pk_dns_cache` PRIMARY KEY (`store_id`, `k`), KEY `ix_dns_cache_version` (`version`), KEY `ix_dns_cache_expires` (`expires_at`)) ENGINE=InnoDB ROW_FORMAT=COMPRESSED
+        CREATE TABLE IF NOT EXISTS `dns_querylog` (`id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, `written_at` BIGINT NOT NULL, `records` INT NOT NULL, `data` LONGBLOB NOT NULL, KEY `ix_dns_querylog` (`written_at`)) ENGINE=InnoDB ROW_FORMAT=COMPRESSED
         INSERT INTO `dns_config` (`k`, `v`) VALUES (@k0, @v0) ON DUPLICATE KEY UPDATE `v` = VALUES(`v`)
         INSERT INTO `dns_script` (`name`, `code`, `enabled`, `sort_order`, `read_only`, `modified`) VALUES (@name0, @code0, @enabled0, @sort_order0, @read_only0, @modified0) ON DUPLICATE KEY UPDATE `code` = VALUES(`code`), `enabled` = VALUES(`enabled`), `sort_order` = VALUES(`sort_order`), `read_only` = VALUES(`read_only`), `modified` = VALUES(`modified`)
         INSERT INTO `dns_kv` (`store_id`, `k`, `v`) VALUES (@store_id, @k0, @v0), (@store_id, @k1, @v1) ON DUPLICATE KEY UPDATE `v` = VALUES(`v`)
@@ -147,5 +147,38 @@ public sealed class SqlDialectTests
         Assert.IsFalse(PostgreSqlDialect.Instance.IgnoresTrailingSpaces);
         Assert.IsFalse(SqliteDialect.Instance.IgnoresTrailingSpaces);
         Assert.IsFalse(PostgreSqlDialect.Instance.AcceptsNulCharacter);
+    }
+
+    [TestMethod]
+    public void Maintenance_And_Compression_Statements_PerDialect()
+    {
+        IReadOnlyList<SqlTable> tables = SqlIoModule.Schema;
+
+        // SQLite: WAL checkpoint, VACUUM, optimize, WAL checkpoint. No table compression.
+        CollectionAssert.AreEqual(
+            new[] { "PRAGMA wal_checkpoint(TRUNCATE)", "VACUUM", "PRAGMA optimize", "PRAGMA wal_checkpoint(TRUNCATE)" },
+            SqliteDialect.Instance.Maintenance(tables).ToArray());
+        Assert.IsEmpty(SqliteDialect.Instance.EnsureCompression(tables));
+
+        // SQL Server: REBUILD WITH (DATA_COMPRESSION = PAGE) + UPDATE STATISTICS per table, and conditional compression upgrade.
+        IReadOnlyList<string> sqlServerMaint = SqlServerDialect.Instance.Maintenance(tables);
+        Assert.HasCount(tables.Count * 2, sqlServerMaint);
+        Assert.AreEqual("ALTER INDEX ALL ON [dns_config] REBUILD WITH (DATA_COMPRESSION = PAGE)", sqlServerMaint[0]);
+        Assert.AreEqual("UPDATE STATISTICS [dns_config]", sqlServerMaint[1]);
+        IReadOnlyList<string> sqlServerComp = SqlServerDialect.Instance.EnsureCompression(tables);
+        Assert.HasCount(tables.Count, sqlServerComp);
+        Assert.AreEqual("IF EXISTS (SELECT 1 FROM sys.partitions WHERE object_id = OBJECT_ID(N'[dns_config]', N'U') AND data_compression = 0) ALTER INDEX ALL ON [dns_config] REBUILD WITH (DATA_COMPRESSION = PAGE)", sqlServerComp[0]);
+
+        // MySQL: OPTIMIZE TABLE per table.
+        IReadOnlyList<string> mysqlMaint = MySqlDialect.Instance.Maintenance(tables);
+        Assert.HasCount(tables.Count, mysqlMaint);
+        Assert.AreEqual("OPTIMIZE TABLE `dns_config`", mysqlMaint[0]);
+        Assert.AreEqual("OPTIMIZE TABLE `dns_querylog`", mysqlMaint[^1]);
+
+        // PostgreSQL: VACUUM (ANALYZE) + REINDEX TABLE per table.
+        IReadOnlyList<string> pgMaint = PostgreSqlDialect.Instance.Maintenance(tables);
+        Assert.HasCount(tables.Count * 2, pgMaint);
+        Assert.AreEqual("VACUUM (ANALYZE) \"dns_config\"", pgMaint[0]);
+        Assert.AreEqual("REINDEX TABLE \"dns_config\"", pgMaint[1]);
     }
 }
