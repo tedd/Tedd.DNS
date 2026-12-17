@@ -20,14 +20,15 @@
   </PropertyGroup>
 
   <!-- NuGet package metadata. Only the library projects set IsPackable to true: Tedd.DNS.Core, Tedd.DNS.ZoneFiles,
-       Tedd.DNS.Client, Tedd.DNS.Client.Doh, Tedd.DNS.Server, and Tedd.DNS.Server.Doh. The server product is not a package. -->
+       Tedd.DNS.Llmnr, Tedd.DNS.NetBios, Tedd.DNS.Client, Tedd.DNS.Client.Doh, Tedd.DNS.Client.Mdns, Tedd.DNS.Server,
+       Tedd.DNS.Server.Doh, and Tedd.DNS.Server.Mdns. The server product is not a package. -->
   <PropertyGroup>
     <IsPackable>false</IsPackable>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <PackageProjectUrl>https://tedd.no/Tedd.DNS/</PackageProjectUrl>
     <RepositoryUrl>https://github.com/tedd/Tedd.DNS</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageTags>dns;dns-client;dns-server;dnssec;doh;dot;dns-over-https;dns-over-tls;resolver;zone-file;bind;networking</PackageTags>
+    <PackageTags>dns;dns-client;dns-server;dnssec;doh;dot;mdns;multicast-dns;dns-sd;bonjour;zeroconf;dns-over-https;dns-over-tls;resolver;zone-file;bind;networking</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
     <EmbedUntrackedSources>true</EmbedUntrackedSources>

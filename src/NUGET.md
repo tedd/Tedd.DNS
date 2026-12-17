@@ -10,9 +10,13 @@ product in the same repository. See the [project site](https://tedd.no/Tedd.DNS/
 |---|---|
 | `Tedd.DNS.Client` | Client for UDP, TCP, and DNS over TLS. Many servers with failover, a response cache, and DNSSEC validation. |
 | `Tedd.DNS.Client.Doh` | DNS over HTTPS (RFC 8484) transport for the client. |
+| `Tedd.DNS.Client.Mdns` | Multicast DNS (RFC 6762) and DNS-SD (RFC 6763) client and passive listener. |
 | `Tedd.DNS.Server` | Server for UDP, TCP, and DNS over TLS. Binds to one or many addresses or interfaces. |
 | `Tedd.DNS.Server.Doh` | DNS over HTTPS endpoint for ASP.NET Core, and a standalone host. |
+| `Tedd.DNS.Server.Mdns` | Multicast DNS (RFC 6762) and DNS-SD (RFC 6763) responder/server with announcements and goodbyes. |
 | `Tedd.DNS.ZoneFiles` | Reader for zone files in BIND format, from text or from disk, with change detection for lists of files and directories. |
+| `Tedd.DNS.Llmnr` | Low-level, high-performance LLMNR (RFC 4795) client and server for link-local multicast name resolution over IPv4/IPv6 UDP and TCP. |
+| `Tedd.DNS.NetBios` | High-performance asynchronous NetBIOS Name Service (NBNS / NBSTAT, RFC 1001/1002) client and server library. |
 | `Tedd.DNS.Core` | The wire format: message reader and writer, all record types, EDNS(0), and DNSSEC primitives. The other packages bring it in. |
 
 The packages use only .NET and ASP.NET Core. They have no other dependencies.
@@ -159,6 +163,45 @@ await doh.StartAsync();
 
 `app.MapDnsOverHttps("/dns-query", handler)` adds the endpoint to an ASP.NET Core application instead.
 
+## Multicast DNS (mDNS / DNS-SD)
+
+```
+dotnet add package Tedd.DNS.Client.Mdns
+dotnet add package Tedd.DNS.Server.Mdns
+```
+
+`MdnsClient` implements `IDnsClient` and supports both zero-allocation buffer queries, multi-responder browsing, and
+allocation-free passive packet observation. `MdnsServer` and `MdnsRecordResponder` advertise hosts and DNS-SD services
+with RFC 6762 cache-flush bits, Known-Answer Suppression, unicast/multicast reply routing, announcements, and TTL=0
+goodbye packets.
+
+```csharp
+using System.Net;
+using Tedd.DNS.Client;
+using Tedd.DNS.Client.Mdns;
+using Tedd.DNS.Server.Mdns;
+
+var responder = new MdnsRecordResponder();
+responder.AddHost("nas.local", IPAddress.Parse("192.168.1.10"));
+responder.AddService(new MdnsServiceDefinition
+{
+    InstanceName = "NAS Web",
+    ServiceType = "_http._tcp.local",
+    HostName = "nas.local",
+    Port = 8080,
+    Addresses = [IPAddress.Parse("192.168.1.10")],
+    TxtRecords = ["path=/"],
+});
+
+await using var server = new MdnsServer(responder);
+server.Start();
+await server.AnnounceAsync(responder);
+
+await using var client = new MdnsClient();
+IPAddress[] addresses = await client.ResolveAsync("nas.local");
+IReadOnlyList<MdnsServiceInstance> services = await client.BrowseServicesAsync("_http._tcp.local");
+```
+
 ## Zone files
 
 ```
@@ -187,6 +230,50 @@ if (set.ReadSignature() != set.Signature) set = DnsZoneFileSet.Load("/srv/zones\
 
 `DnsZoneFile.Parse` reads a text without the rules of a zone; `DnsZoneFile.ParseZone` also requires one SOA record at
 the zone name.
+
+## LLMNR (RFC 4795)
+
+```
+dotnet add package Tedd.DNS.Llmnr
+```
+
+```csharp
+using System.Net;
+using Tedd.DNS.Llmnr;
+
+// Respond to LLMNR queries on 224.0.0.252:5355 and [ff02::1:3]:5355 (including automatic PTR reverse lookups).
+var hosts = new LlmnrHostHandler()
+    .AddHost("nas", [IPAddress.Parse("192.168.1.10"), IPAddress.Parse("fd00::10")]);
+await using var server = new LlmnrServer(hosts);
+server.Start();
+
+// Resolve hosts on the local link.
+await using var client = new LlmnrClient();
+IPAddress[] addresses = await client.ResolveAsync("nas");
+string[] names = await client.ResolveReverseAsync(IPAddress.Parse("192.168.1.10"));
+```
+
+## NetBIOS Name Service (NBNS / NBSTAT, RFC 1001/1002)
+
+```
+dotnet add package Tedd.DNS.NetBios
+```
+
+```csharp
+using System.Net;
+using Tedd.DNS.NetBios;
+
+// Respond to NBNS queries, NBSTAT node status requests, and dynamic registrations.
+var table = new InMemoryNetBiosNameTable { UnitId = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55] };
+table.Register("NAS", IPAddress.Parse("192.168.1.10"), NetBiosSuffix.FileServer);
+await using var server = new NetBiosServer(table, new IPEndPoint(IPAddress.Loopback, 1137));
+server.Start();
+
+// Resolve NetBIOS names or query node status (nbtstat -A).
+await using var client = new NetBiosClient(server.LocalEndPoint!);
+NetBiosQueryResult res = await client.QueryNameAsync("NAS", NetBiosSuffix.FileServer);
+NetBiosNodeStatus? status = await client.QueryNodeStatusAsync(IPAddress.Loopback, server.LocalEndPoint!.Port);
+```
 
 ## Limits
 

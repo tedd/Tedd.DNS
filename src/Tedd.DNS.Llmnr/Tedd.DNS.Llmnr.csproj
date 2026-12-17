@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Tedd.DNS.Llmnr</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+    <PackageId>Tedd.DNS.Llmnr</PackageId>
+    <Description>High-performance asynchronous LLMNR (RFC 4795) client and server library: allocation-free wire processing, IPv4/IPv6 multicast, TCP fallback, and host responder.</Description>
+    <PackageTags>$(PackageTags);llmnr;rfc4795;multicast;lan;local-network</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.DNS.Core\Tedd.DNS.Core.csproj" />
+  </ItemGroup>
+</Project>
