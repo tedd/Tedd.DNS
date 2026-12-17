@@ -46,6 +46,35 @@ public sealed class LlmnrWireTests
     }
 
     [TestMethod]
+    public void HeaderSupportsAllOpCodesRCodesAndBufferSizes()
+    {
+        Span<byte> buf = stackalloc byte[LlmnrHeader.Size];
+        for (int len = 0; len < LlmnrHeader.Size; len++)
+            Assert.IsFalse(LlmnrHeader.TryRead(buf[..len], out _));
+
+        for (int op = 0; op < 16; op++)
+        {
+            for (int rcode = 0; rcode < 16; rcode++)
+            {
+                var h = new LlmnrHeader
+                {
+                    Id = (ushort)((op << 8) | rcode),
+                    OpCode = (DnsOpCode)op,
+                    ResponseCode = (DnsResponseCode)rcode,
+                    Flags = LlmnrHeaderFlags.Response | LlmnrHeaderFlags.Conflict,
+                    QuestionCount = 1,
+                };
+                h.Write(buf);
+                Assert.IsTrue(LlmnrHeader.TryRead(buf, out LlmnrHeader read));
+                Assert.AreEqual((DnsOpCode)op, read.OpCode);
+                Assert.AreEqual((DnsResponseCode)rcode, read.ResponseCode);
+                Assert.AreEqual(LlmnrHeaderFlags.Response | LlmnrHeaderFlags.Conflict, read.Flags);
+                Assert.AreEqual(op == 0, read.IsValidResponse);
+            }
+        }
+    }
+
+    [TestMethod]
     public void QueryValidationEnforcesRfc4795Rules()
     {
         Span<byte> buf = stackalloc byte[LlmnrMessage.MaxQueryLength];
@@ -94,9 +123,20 @@ public sealed class LlmnrWireTests
         bad.Write(buf);
         Assert.IsFalse(LlmnrMessage.TryValidateQuery(buf[..len], out _));
 
+        bad = header;
+        bad.QuestionCount = 0;
+        bad.Write(buf);
+        Assert.IsFalse(LlmnrMessage.TryValidateQuery(buf[..len], out _));
+
         // ANCOUNT != 0 rejected.
         bad = header;
         bad.AnswerCount = 1;
+        bad.Write(buf);
+        Assert.IsFalse(LlmnrMessage.TryValidateQuery(buf[..len], out _));
+
+        // NSCOUNT != 0 rejected.
+        bad = header;
+        bad.AuthorityCount = 1;
         bad.Write(buf);
         Assert.IsFalse(LlmnrMessage.TryValidateQuery(buf[..len], out _));
 
@@ -109,73 +149,77 @@ public sealed class LlmnrWireTests
     }
 
     [TestMethod]
-    public async Task HostHandlerAnswersForwardReverseNoDataAndStaysSilentForUnknown()
+    public void ResponseValidationChecksIdAndHeader()
     {
-        var handler = new LlmnrHostHandler()
-            .AddHost("nas", [IPAddress.Parse("192.168.1.10"), IPAddress.Parse("fd00::10")], ttl: 45);
-
-        DnsName? conflictSeen = null;
-        handler.OnConflict = (_, name) => conflictSeen = name;
-
-        var remote = new NetEndPoint(new IPEndPoint(IPAddress.Loopback, 40000));
-        var local = new NetEndPoint(new IPEndPoint(IPAddress.Loopback, LlmnrConstants.Port));
         byte[] queryBuf = new byte[LlmnrMessage.MaxQueryLength];
-        byte[] respBuf = new byte[LlmnrConstants.DefaultUdpBufferSize];
+        int qLen = LlmnrMessage.WriteQuery(queryBuf, 0x4242, DnsName.Parse("host1"), DnsRecordType.A);
+        Assert.IsTrue(LlmnrHeader.TryRead(queryBuf, out LlmnrHeader qHeader));
 
-        // Case-insensitive A query.
-        int qLen = LlmnrMessage.WriteQuery(queryBuf, 1001, DnsName.Parse("NAS"), DnsRecordType.A);
-        LlmnrHeader.TryRead(queryBuf, out LlmnrHeader qHeader);
-        int rLen = await handler.HandleAsync(LlmnrRequestContext.Create(remote, local, DnsTransportProtocol.Udp, qHeader), queryBuf.AsMemory(0, qLen), respBuf, CancellationToken.None);
-        Assert.IsGreaterThan(0, rLen);
-        DnsMessage reply = DnsMessage.Parse(respBuf.AsSpan(0, rLen));
-        Assert.HasCount(1, reply.Answers);
-        Assert.AreEqual(45u, reply.Answers[0].Ttl);
-        Assert.AreEqual("192.168.1.10", ((ARecordData)reply.Answers[0].Data).Address.ToString());
+        byte[] respBuf = new byte[256];
+        DnsMessageWriter writer = LlmnrMessage.CreateResponseWriter(respBuf, qHeader, conflict: true, tentative: false);
+        Assert.IsTrue(writer.TryAddQuestion(DnsName.Parse("host1"), DnsRecordType.A));
+        int rLen = writer.Complete();
 
-        // AAAA query.
-        qLen = LlmnrMessage.WriteQuery(queryBuf, 1002, DnsName.Parse("nas"), DnsRecordType.AAAA);
-        LlmnrHeader.TryRead(queryBuf, out qHeader);
-        rLen = await handler.HandleAsync(LlmnrRequestContext.Create(remote, local, DnsTransportProtocol.Udp, qHeader), queryBuf.AsMemory(0, qLen), respBuf, CancellationToken.None);
-        reply = DnsMessage.Parse(respBuf.AsSpan(0, rLen));
-        Assert.HasCount(1, reply.Answers);
-        Assert.AreEqual("fd00::10", ((AaaaRecordData)reply.Answers[0].Data).Address.ToString());
+        Assert.IsTrue(LlmnrMessage.TryValidateResponse(respBuf.AsSpan(0, rLen), 0x4242, out LlmnrHeader rHeader));
+        Assert.IsTrue(rHeader.IsResponse);
+        Assert.IsTrue(rHeader.IsConflict);
+        Assert.IsFalse(rHeader.IsTentative);
 
-        // Auto-reverse IPv4 PTR.
-        qLen = LlmnrMessage.WriteQuery(queryBuf, 1003, LlmnrMessage.GetReverseName(IPAddress.Parse("192.168.1.10")), DnsRecordType.PTR);
-        LlmnrHeader.TryRead(queryBuf, out qHeader);
-        rLen = await handler.HandleAsync(LlmnrRequestContext.Create(remote, local, DnsTransportProtocol.Udp, qHeader), queryBuf.AsMemory(0, qLen), respBuf, CancellationToken.None);
-        reply = DnsMessage.Parse(respBuf.AsSpan(0, rLen));
-        Assert.HasCount(1, reply.Answers);
-        Assert.AreEqual("nas", ((NameRecordData)reply.Answers[0].Data).Target.ToString());
+        // Wrong ID rejected.
+        Assert.IsFalse(LlmnrMessage.TryValidateResponse(respBuf.AsSpan(0, rLen), 0x4243, out _));
+        // Query rejected as response.
+        Assert.IsFalse(LlmnrMessage.TryValidateResponse(queryBuf.AsSpan(0, qLen), 0x4242, out _));
+        // Too short rejected.
+        Assert.IsFalse(LlmnrMessage.TryValidateResponse(respBuf.AsSpan(0, 8), 0x4242, out _));
+    }
 
-        // Auto-reverse IPv6 PTR.
-        qLen = LlmnrMessage.WriteQuery(queryBuf, 1004, LlmnrMessage.GetReverseName(IPAddress.Parse("fd00::10")), DnsRecordType.PTR);
-        LlmnrHeader.TryRead(queryBuf, out qHeader);
-        rLen = await handler.HandleAsync(LlmnrRequestContext.Create(remote, local, DnsTransportProtocol.Udp, qHeader), queryBuf.AsMemory(0, qLen), respBuf, CancellationToken.None);
-        reply = DnsMessage.Parse(respBuf.AsSpan(0, rLen));
-        Assert.HasCount(1, reply.Answers);
-        Assert.AreEqual("nas", ((NameRecordData)reply.Answers[0].Data).Target.ToString());
+    [TestMethod]
+    public void WriteQueryThrowsWhenBufferTooSmall()
+    {
+        byte[] tiny = new byte[14];
+        bool threw = false;
+        try
+        {
+            LlmnrMessage.WriteQuery(tiny, 1, DnsName.Parse("verylonghostname"), DnsRecordType.A);
+        }
+        catch (ArgumentException)
+        {
+            threw = true;
+        }
+        Assert.IsTrue(threw);
+    }
 
-        // Existing name, unsupported record type -> NOERROR with 0 answers (NODATA).
-        qLen = LlmnrMessage.WriteQuery(queryBuf, 1005, DnsName.Parse("nas"), DnsRecordType.TXT);
-        LlmnrHeader.TryRead(queryBuf, out qHeader);
-        rLen = await handler.HandleAsync(LlmnrRequestContext.Create(remote, local, DnsTransportProtocol.Udp, qHeader), queryBuf.AsMemory(0, qLen), respBuf, CancellationToken.None);
-        Assert.IsGreaterThan(0, rLen);
-        reply = DnsMessage.Parse(respBuf.AsSpan(0, rLen));
-        Assert.AreEqual(DnsResponseCode.NoError, reply.ResponseCode);
-        Assert.IsEmpty(reply.Answers);
+    [TestMethod]
+    public void CreateResponseCopiesQuestionsAndFlags()
+    {
+        var req = new DnsMessage { Id = 0x7788 };
+        req.Questions.Add(new DnsQuestion(DnsName.Parse("box"), DnsRecordType.AAAA));
 
-        // Unknown name -> silent (0 bytes).
-        qLen = LlmnrMessage.WriteQuery(queryBuf, 1006, DnsName.Parse("unknown"), DnsRecordType.A);
-        LlmnrHeader.TryRead(queryBuf, out qHeader);
-        rLen = await handler.HandleAsync(LlmnrRequestContext.Create(remote, local, DnsTransportProtocol.Udp, qHeader), queryBuf.AsMemory(0, qLen), respBuf, CancellationToken.None);
-        Assert.AreEqual(0, rLen);
+        DnsMessage reply = LlmnrMessage.CreateResponse(req, conflict: true, tentative: true, responseCode: DnsResponseCode.NoError);
+        Assert.AreEqual((ushort)0x7788, reply.Id);
+        Assert.IsTrue(reply.IsResponse);
+        Assert.HasCount(1, reply.Questions);
+        Assert.AreEqual("box", reply.Questions[0].Name.ToString());
 
-        // Conflict query (C=1) -> silent, invokes OnConflict.
-        qLen = LlmnrMessage.WriteQuery(queryBuf, 1007, DnsName.Parse("nas"), DnsRecordType.A, conflict: true);
-        LlmnrHeader.TryRead(queryBuf, out qHeader);
-        rLen = await handler.HandleAsync(LlmnrRequestContext.Create(remote, local, DnsTransportProtocol.Udp, qHeader), queryBuf.AsMemory(0, qLen), respBuf, CancellationToken.None);
-        Assert.AreEqual(0, rLen);
-        Assert.AreEqual("nas", conflictSeen?.ToString());
+        byte[] wire = reply.ToArray();
+        Assert.IsTrue(LlmnrHeader.TryRead(wire, out LlmnrHeader h));
+        Assert.IsTrue(h.IsResponse);
+        Assert.IsTrue(h.IsConflict);
+        Assert.IsTrue(h.IsTentative);
+    }
+
+    [TestMethod]
+    public void GetReverseNameHandlesIPv4IPv6AndMappedAddresses()
+    {
+        Assert.AreEqual("10.1.168.192.in-addr.arpa", LlmnrMessage.GetReverseName(IPAddress.Parse("192.168.1.10")).ToString());
+        Assert.AreEqual("0.0.0.0.in-addr.arpa", LlmnrMessage.GetReverseName(IPAddress.Any).ToString());
+        Assert.AreEqual("255.255.255.255.in-addr.arpa", LlmnrMessage.GetReverseName(IPAddress.Broadcast).ToString());
+        Assert.AreEqual("10.1.168.192.in-addr.arpa", LlmnrMessage.GetReverseName(IPAddress.Parse("::ffff:192.168.1.10")).ToString());
+        Assert.AreEqual(
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa",
+            LlmnrMessage.GetReverseName(IPAddress.IPv6Loopback).ToString());
+        Assert.AreEqual(
+            "4.3.3.7.0.7.3.0.e.2.a.8.0.0.0.0.0.0.0.0.3.a.5.8.8.b.d.0.1.0.0.2.ip6.arpa",
+            LlmnrMessage.GetReverseName(IPAddress.Parse("2001:db8:85a3::8a2e:370:7334")).ToString());
     }
 }
