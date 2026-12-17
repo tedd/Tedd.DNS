@@ -381,6 +381,7 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
                 await StopDohAsync().ConfigureAwait(false);
                 await StartDohAsync(cancellationToken).ConfigureAwait(false);
             }
+            await ApplyDiscoveryListenersAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -617,10 +618,12 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     {
         await StartDnsListenersAsync(cancellationToken).ConfigureAwait(false);
         await StartDohAsync(cancellationToken).ConfigureAwait(false);
+        await ApplyDiscoveryListenersAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async Task StopListenersAsync()
     {
+        await StopDiscoveryListenersAsync().ConfigureAwait(false);
         await StopDnsListenersAsync().ConfigureAwait(false);
         await StopDohAsync().ConfigureAwait(false);
     }

@@ -21,7 +21,7 @@ public sealed class McpTests
     [TestMethod]
     public void TheBuiltInScriptsHaveGapsOf1000()
     {
-        CollectionAssert.AreEqual(new[] { 5000, 10000, 12000, 20000, 90000, 99000 }, BuiltInScripts.All.Select(s => s.Order).ToArray());
+        CollectionAssert.AreEqual(new[] { 5000, 10000, 11000, 12000, 20000, 90000, 99000 }, BuiltInScripts.All.Select(s => s.Order).ToArray());
     }
 
     [TestMethod]

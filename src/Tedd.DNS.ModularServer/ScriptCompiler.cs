@@ -7,6 +7,10 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Emit;
 using Microsoft.CodeAnalysis.Text;
 using Tedd.DNS.Client;
+using Tedd.DNS.Client.Mdns;
+using Tedd.DNS.Llmnr;
+using Tedd.DNS.NetBios;
+using Tedd.DNS.Server.Mdns;
 using Tedd.DNS.ZoneFiles;
 
 namespace Tedd.DNS.Modular;
@@ -55,7 +59,8 @@ public static class ScriptCompiler
     public static IReadOnlyList<string> ImplicitUsings { get; } =
     [
         "System", "System.Collections.Concurrent", "System.Collections.Generic", "System.Linq", "System.Net", "System.Text",
-        "System.Text.RegularExpressions", "System.Threading", "System.Threading.Tasks", "Tedd.DNS", "Tedd.DNS.Client", "Tedd.DNS.Modular", "Tedd.DNS.ZoneFiles",
+        "System.Text.RegularExpressions", "System.Threading", "System.Threading.Tasks", "Tedd.DNS", "Tedd.DNS.Client",
+        "Tedd.DNS.Client.Mdns", "Tedd.DNS.Llmnr", "Tedd.DNS.Modular", "Tedd.DNS.NetBios", "Tedd.DNS.Server.Mdns", "Tedd.DNS.ZoneFiles",
     ];
 
     private static readonly CSharpParseOptions ParseOptions = new(LanguageVersion.Latest);
@@ -76,7 +81,7 @@ public static class ScriptCompiler
         if (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") is string trusted)
             foreach (string path in trusted.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)) paths.Add(path);
         // The contract assemblies must be present even if a host loads them from outside the trusted list.
-        foreach (Assembly assembly in new[] { typeof(IDnsScript).Assembly, typeof(DnsName).Assembly, typeof(IDnsClient).Assembly, typeof(DnsZoneFile).Assembly, typeof(object).Assembly })
+        foreach (Assembly assembly in new[] { typeof(IDnsScript).Assembly, typeof(DnsName).Assembly, typeof(IDnsClient).Assembly, typeof(MdnsClient).Assembly, typeof(MdnsServer).Assembly, typeof(LlmnrServer).Assembly, typeof(NetBiosServer).Assembly, typeof(DnsZoneFile).Assembly, typeof(object).Assembly })
             if (!string.IsNullOrEmpty(assembly.Location)) paths.Add(assembly.Location);
         foreach (Assembly assembly in AssemblyLoadContext.Default.Assemblies)
             if (!assembly.IsDynamic && !string.IsNullOrEmpty(assembly.Location)) paths.Add(assembly.Location);

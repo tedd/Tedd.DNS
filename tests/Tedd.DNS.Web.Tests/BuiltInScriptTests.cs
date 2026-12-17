@@ -11,7 +11,7 @@ public sealed class BuiltInScriptTests
     [TestMethod]
     public void EachBuiltInScriptCompilesWithoutMessages()
     {
-        Assert.HasCount(6, BuiltInScripts.All);
+        Assert.HasCount(7, BuiltInScripts.All);
         foreach (DnsScriptSource script in BuiltInScripts.All)
         {
             ScriptCompilation result = ScriptCompiler.Compile(script.Name, script.Code);
@@ -20,7 +20,7 @@ public sealed class BuiltInScriptTests
             Assert.IsTrue(script.ReadOnly);
             Assert.IsTrue(BuiltInScripts.IsBuiltIn(script.Name));
         }
-        CollectionAssert.AreEqual(new[] { "builtin.ratelimit", "builtin.local", "builtin.zones", "builtin.blocking", "builtin.forward", "builtin.log" }, BuiltInScripts.All.Select(s => s.Name).ToArray());
+        CollectionAssert.AreEqual(new[] { "builtin.ratelimit", "builtin.local", "builtin.discovery", "builtin.zones", "builtin.blocking", "builtin.forward", "builtin.log" }, BuiltInScripts.All.Select(s => s.Name).ToArray());
     }
 
     [TestMethod]
@@ -397,7 +397,7 @@ public sealed class BuiltInScriptTests
         await using WebTestHost host = await WebTestHost.StartAsync();
         await host.AddRuleAsync("ads.example");
         List<ScriptInfo> scripts = await host.Scripts.GetAllAsync();
-        Assert.HasCount(6, scripts);
+        Assert.HasCount(7, scripts);
         Assert.IsTrue(scripts.All(s => s.IsBuiltIn && s.Status is { Loaded: true }));
 
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => host.Scripts.SaveAsync("builtin.blocking", "// changed", true, 20));
@@ -596,5 +596,64 @@ public sealed class BuiltInScriptTests
         Assert.IsNotNull(offAgain);
         Assert.IsEmpty(offAgain.Answers);
         Assert.AreEqual(before + 1, host.UpstreamRequests);
+    }
+
+    [TestMethod]
+    public async Task NetworkDiscoveryUpdatesForwardAndReverseDnsAutomatically()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        var src = new NetEndPoint(System.Net.IPAddress.Parse("192.168.1.50"), 5353);
+
+        await host.Server.DispatchDiscoveryAsync(new DnsDiscoveryEvent(DnsDiscoveryProtocol.Mdns, "nas.local", System.Net.IPAddress.Parse("192.168.1.50"), 120, src));
+        await host.Server.DispatchDiscoveryAsync(new DnsDiscoveryEvent(DnsDiscoveryProtocol.Mdns, "nas.local", System.Net.IPAddress.Parse("fd00::50"), 120, src));
+        await host.Server.DispatchDiscoveryAsync(new DnsDiscoveryEvent(DnsDiscoveryProtocol.Llmnr, "Laptop", System.Net.IPAddress.Parse("192.168.1.51"), 30, src));
+        await host.Server.DispatchDiscoveryAsync(new DnsDiscoveryEvent(DnsDiscoveryProtocol.NetBios, "WORKSTATION", System.Net.IPAddress.Parse("192.168.1.52"), 300, src));
+
+        // Forward DNS (A and AAAA) under default domain "home.lan".
+        Assert.AreEqual("192.168.1.50", await host.AddressAsync("nas.home.lan"));
+        Assert.AreEqual("fd00::50", await host.AddressAsync("nas.home.lan", DnsRecordType.AAAA));
+        Assert.AreEqual("192.168.1.51", await host.AddressAsync("laptop.home.lan"));
+        Assert.AreEqual("192.168.1.52", await host.AddressAsync("workstation.home.lan"));
+
+        // Reverse DNS (PTR) for IPv4 and IPv6.
+        string nasV4Rev = DnsData.ReverseName(System.Net.IPAddress.Parse("192.168.1.50"));
+        string nasV6Rev = DnsData.ReverseName(System.Net.IPAddress.Parse("fd00::50"));
+        string nbRev = DnsData.ReverseName(System.Net.IPAddress.Parse("192.168.1.52"));
+        Assert.AreEqual("nas.home.lan", ((NameRecordData)(await host.AskAsync(nasV4Rev, DnsRecordType.PTR))!.Answers[0].Data).Target.ToString());
+        Assert.AreEqual("nas.home.lan", ((NameRecordData)(await host.AskAsync(nasV6Rev, DnsRecordType.PTR))!.Answers[0].Data).Target.ToString());
+        Assert.AreEqual("workstation.home.lan", ((NameRecordData)(await host.AskAsync(nbRev, DnsRecordType.PTR))!.Answers[0].Data).Target.ToString());
+
+        // Persisted in rt.discovered for the Web UI and cluster nodes.
+        List<DnsData.DiscoveredHostEntry> stored = await host.Data.GetDiscoveredHostsAsync();
+        Assert.HasCount(4, stored);
+
+        // Turning autoForward off stops forward answers while reverse answers stay active.
+        await host.Settings.SetAsync(DnsConfigKeys.DiscoveryAutoForward, false);
+        await host.Host.NotifyChangedAsync();
+        Assert.AreEqual(Upstream, await host.AddressAsync("laptop.home.lan"));
+        Assert.AreEqual("nas.home.lan", ((NameRecordData)(await host.AskAsync(nasV4Rev, DnsRecordType.PTR))!.Answers[0].Data).Target.ToString());
+
+        // Turning autoReverse off stops reverse answers.
+        await host.Settings.SetAsync(DnsConfigKeys.DiscoveryAutoReverse, false);
+        await host.Host.NotifyChangedAsync();
+        Assert.IsEmpty((await host.AskAsync(nasV4Rev, DnsRecordType.PTR))!.Answers);
+
+        // Re-enable both and change domain suffix: hosts move to the new domain immediately.
+        await host.Settings.SetAsync(DnsConfigKeys.DiscoveryAutoForward, true);
+        await host.Settings.SetAsync(DnsConfigKeys.DiscoveryAutoReverse, true);
+        await host.Settings.SetAsync(DnsConfigKeys.DiscoveryDomain, "corp.lan");
+        await host.Host.NotifyChangedAsync();
+        Assert.AreEqual("192.168.1.50", await host.AddressAsync("nas.corp.lan"));
+        Assert.AreEqual("nas.corp.lan", ((NameRecordData)(await host.AskAsync(nasV4Rev, DnsRecordType.PTR))!.Answers[0].Data).Target.ToString());
+
+        // Explicit Local DNS record wins over discovered host.
+        await host.Data.Records.SaveAsync(new LocalRecord { Name = "nas.corp.lan", Type = "A", Value = "10.0.0.99" });
+        await host.Data.RebuildRuntimeAsync();
+        Assert.AreEqual("10.0.0.99", await host.AddressAsync("nas.corp.lan"));
+
+        // Removal event (mDNS goodbye / NetBIOS release) removes the discovered entry.
+        await host.Server.DispatchDiscoveryAsync(new DnsDiscoveryEvent(DnsDiscoveryProtocol.NetBios, "WORKSTATION", System.Net.IPAddress.Parse("192.168.1.52"), 0, src, IsRemoval: true));
+        Assert.AreEqual(Upstream, await host.AddressAsync("workstation.corp.lan"));
+        Assert.IsEmpty((await host.AskAsync(nbRev, DnsRecordType.PTR))!.Answers);
     }
 }

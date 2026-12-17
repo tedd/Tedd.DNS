@@ -36,6 +36,10 @@ spec:
       labels:
         app.kubernetes.io/name: tedd-dns
     spec:
+      # To enable LAN discovery (mDNS 5353/udp, LLMNR 5355/udp, NetBIOS 137/udp), uncomment hostNetwork/dnsPolicy below
+      # and add NET_BIND_SERVICE under securityContext.capabilities.add for NetBIOS port 137.
+      # hostNetwork: true
+      # dnsPolicy: ClusterFirstWithHostNet
       securityContext:
         runAsNonRoot: true
         runAsUser: 1654
@@ -96,6 +100,8 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+              # Uncomment for privileged ports such as NetBIOS Name Service (UDP 137) with hostNetwork: true.
+              # add: ["NET_BIND_SERVICE"]
           volumeMounts:
             - name: data
               mountPath: /data

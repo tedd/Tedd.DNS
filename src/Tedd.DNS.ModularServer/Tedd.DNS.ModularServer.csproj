@@ -15,8 +15,12 @@
     <ProjectReference Include="..\Tedd.DNS.ZoneFiles\Tedd.DNS.ZoneFiles.csproj" />
     <ProjectReference Include="..\Tedd.DNS.Client\Tedd.DNS.Client.csproj" />
     <ProjectReference Include="..\Tedd.DNS.Client.Doh\Tedd.DNS.Client.Doh.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Client.Mdns\Tedd.DNS.Client.Mdns.csproj" />
     <ProjectReference Include="..\Tedd.DNS.Server\Tedd.DNS.Server.csproj" />
     <ProjectReference Include="..\Tedd.DNS.Server.Doh\Tedd.DNS.Server.Doh.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Server.Mdns\Tedd.DNS.Server.Mdns.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.Llmnr\Tedd.DNS.Llmnr.csproj" />
+    <ProjectReference Include="..\Tedd.DNS.NetBios\Tedd.DNS.NetBios.csproj" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Scripts\*.cs" />

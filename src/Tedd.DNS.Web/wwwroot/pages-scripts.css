@@ -89,6 +89,16 @@ button.script-open:focus-visible { outline: 2px solid var(--accent); outline-off
 .record-filter { padding: .7rem 1.1rem; border-bottom: 1px solid var(--border); }
 .zone-view { margin: 0; white-space: pre; word-break: normal; tab-size: 8; }
 .bulk-text { min-height: 11rem; white-space: pre; overflow-x: auto; }
+.discovery-body { display: grid; gap: 1rem; }
+.discovery-grid, .discovery-options { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); }
+.discovery-item { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem; padding: .7rem .85rem; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2, var(--bg)); }
+.discovery-item-info { min-width: 0; }
+.discovery-item-title { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; font-weight: 600; }
+.discovery-item .field-hint { margin: .25rem 0 0; }
+.discovery-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .75rem; }
+.discovery-form .field { margin: 0; flex: 1 1 14rem; }
+.discovery-form .discovery-ttl { flex: 0 1 9rem; }
+.discovery-form .discovery-save { flex: 0 0 auto; }
 
 /* ---------- Zones ---------- */
 .zone-name { min-width: 16rem; word-break: normal; overflow-wrap: anywhere; }

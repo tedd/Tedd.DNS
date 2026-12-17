@@ -91,8 +91,14 @@ public sealed class McpAdminWriteTools(McpData data, ScriptService scripts, IDns
                 return IPAddress.TryParse(value, out IPAddress? v4) && v4.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? null : "Give an IPv4 address.";
             case UiConfigKeys.BlockingIPv6:
                 return IPAddress.TryParse(value, out IPAddress? v6) && v6.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? null : "Give an IPv6 address.";
-            case DnsConfigKeys.CacheEnabled or DnsConfigKeys.LogEnabled or UiConfigKeys.BlockingEnabled or UiConfigKeys.LocalAutoReverse:
+            case DnsConfigKeys.CacheEnabled or DnsConfigKeys.LogEnabled or UiConfigKeys.BlockingEnabled or UiConfigKeys.LocalAutoReverse
+                or DnsConfigKeys.MdnsEnabled or DnsConfigKeys.LlmnrEnabled or DnsConfigKeys.NetBiosEnabled
+                or DnsConfigKeys.DiscoveryAutoForward or DnsConfigKeys.DiscoveryAutoReverse:
                 return IsBool(value) ? null : $"{key} must be true or false.";
+            case DnsConfigKeys.DiscoveryDomain:
+                return DnsData.NormalizeZoneName(value) is not null ? null : "Give a domain name such as home.lan.";
+            case DnsConfigKeys.DiscoveryTtl: return Range(0, 86400);
+            case DnsConfigKeys.DiscoveryBrowseSeconds: return Range(0, 86400);
             case DnsConfigKeys.SyncSeconds: return Range(1, 86400);
             case DnsConfigKeys.CacheMaxEntries: return Range(16, int.MaxValue);
             case DnsConfigKeys.LogFlushSeconds: return Range(1, 3600);

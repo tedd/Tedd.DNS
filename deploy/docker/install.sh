@@ -34,6 +34,7 @@ dns_address=""
 dns_port="53"
 http_port="5380"
 https_port="5381"
+host_network=false
 mysql_image="mysql:8.4"
 mysql_host="localhost"
 mysql_port="3306"
@@ -65,6 +66,8 @@ General
   --dns-port PORT        Published DNS port. Default: 53.
   --http-port PORT       Published port of the web interface (HTTP). Default: 5380.
   --https-port PORT      Published port of the web interface (HTTPS). Default: 5381.
+  --host-network         Run tedd-dns on the host network (network_mode: host, CAP_NET_BIND_SERVICE) so LAN discovery
+                         protocols (mDNS 5353/udp, LLMNR 5355/udp, NetBIOS 137/udp) can see local multicast/broadcast.
 
 For --db mysql
   --mysql-image IMAGE    Default: mysql:8.4.
@@ -99,6 +102,7 @@ while [ $# -gt 0 ]; do
     --dns-port)         need_value "$@"; dns_port="$2"; shift 2 ;;
     --http-port)        need_value "$@"; http_port="$2"; shift 2 ;;
     --https-port)       need_value "$@"; https_port="$2"; shift 2 ;;
+    --host-network)     host_network=true; shift ;;
     --mysql-image)      need_value "$@"; mysql_image="$2"; shift 2 ;;
     --mysql-host)       need_value "$@"; mysql_host="$2"; shift 2 ;;
     --mysql-port)       need_value "$@"; mysql_port="$2"; shift 2 ;;
@@ -293,7 +297,11 @@ fi
 
 if [ "$db" = "mysql" ]; then
   [ -n "$mysql_root_password" ] || mysql_root_password="$(random_hex 24)"
-  store_config="Server=mysql;Port=3306;Database=$mysql_database;User ID=$mysql_user;Password=$mysql_password"
+  if [ "$host_network" = true ]; then
+    store_config="Server=127.0.0.1;Port=3306;Database=$mysql_database;User ID=$mysql_user;Password=$mysql_password"
+  else
+    store_config="Server=mysql;Port=3306;Database=$mysql_database;User ID=$mysql_user;Password=$mysql_password"
+  fi
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -337,6 +345,12 @@ chmod 600 "$env_file"
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
     volumes:
       - mysql-data:/var/lib/mysql
+YAML
+    if [ "$host_network" = true ]; then
+      say "    ports:"
+      say "      - \"127.0.0.1:3306:3306\""
+    fi
+    cat <<'YAML'
     healthcheck:
       # The first start prepares the database without a TCP listener, so this check fails until the server is ready.
       test: ["CMD", "mysqladmin", "ping", "--protocol=tcp", "-h", "127.0.0.1", "--silent"]
@@ -365,11 +379,17 @@ YAML
         condition: service_healthy
 YAML
   fi
-  say "    ports:"
-  say "      - \"$dns_publish:53/udp\""
-  say "      - \"$dns_publish:53/tcp\""
-  say "      - \"$http_port:5380\""
-  say "      - \"$https_port:5381\""
+  if [ "$host_network" = true ]; then
+    say "    network_mode: host"
+    say "    cap_add:"
+    say "      - NET_BIND_SERVICE"
+  else
+    say "    ports:"
+    say "      - \"$dns_publish:53/udp\""
+    say "      - \"$dns_publish:53/tcp\""
+    say "      - \"$http_port:5380\""
+    say "      - \"$https_port:5381\""
+  fi
   say "    volumes:"
   say "      - tedd-dns-data:/data"
   if [ -n "$socket_dir" ]; then

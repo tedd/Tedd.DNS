@@ -28,6 +28,7 @@ internal sealed class LoadedScript(string name, string typeName, int order, IDns
     public readonly bool HandlesRequest = Overrides(instance.GetType(), nameof(IDnsScript.OnRequestAsync));
     public readonly bool HandlesResponse = Overrides(instance.GetType(), nameof(IDnsScript.OnResponseAsync));
     public readonly bool HandlesSync = Overrides(instance.GetType(), nameof(IDnsScript.OnSyncAsync));
+    public readonly bool HandlesDiscovery = Overrides(instance.GetType(), nameof(IDnsScript.OnDiscoveryAsync));
     public long Errors;
     public volatile string? LastError;
     private long _lastReport;
@@ -234,6 +235,7 @@ internal sealed class ScriptGeneration
     public LoadedScript[] RequestChain = [];
     public LoadedScript[] ResponseChain = [];
     public LoadedScript[] SyncChain = [];
+    public LoadedScript[] DiscoveryChain = [];
     public readonly ConcurrentDictionary<string, object> Shared = new(StringComparer.Ordinal);
 
     private ScriptGeneration(ModularDnsServer server) => _server = server;
@@ -300,7 +302,28 @@ internal sealed class ScriptGeneration
         generation.RequestChain = [.. loaded.Where(s => s.HandlesRequest)];
         generation.ResponseChain = [.. loaded.Where(s => s.HandlesResponse)];
         generation.SyncChain = [.. loaded.Where(s => s.HandlesSync)];
+        generation.DiscoveryChain = [.. loaded.Where(s => s.HandlesDiscovery)];
         return generation;
+    }
+
+    /// <summary>Calls <see cref="IDnsScript.OnDiscoveryAsync"/> of each script. An exception of one script does not stop the others.</summary>
+    public async Task DispatchDiscoveryAsync(DnsDiscoveryEvent discoveryEvent, CancellationToken cancellationToken)
+    {
+        foreach (LoadedScript script in DiscoveryChain)
+        {
+            try
+            {
+                await script.Instance.OnDiscoveryAsync(discoveryEvent, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception e)
+            {
+                script.ReportError(_server, $"OnDiscoveryAsync({discoveryEvent.Protocol}, '{discoveryEvent.HostName}')", e);
+            }
+        }
     }
 
     /// <summary>Calls <see cref="IDnsScript.OnSyncAsync"/> of each script. An exception of one script does not stop the others.</summary>

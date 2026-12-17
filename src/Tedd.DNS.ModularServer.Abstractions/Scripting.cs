@@ -43,6 +43,9 @@ public interface IDnsScript
     /// <summary>Runs when a timer of this script elapses. The server does not start a timer again before this call has ended.</summary>
     ValueTask OnTimerAsync(IDnsScriptTimer timer, CancellationToken cancellationToken) => default;
 
+    /// <summary>Runs when the server observes a host announcement or response on mDNS, LLMNR, or NetBIOS Name Service.</summary>
+    ValueTask OnDiscoveryAsync(DnsDiscoveryEvent discoveryEvent, CancellationToken cancellationToken) => default;
+
     /// <summary>Runs before the script is unloaded.</summary>
     ValueTask ShutdownAsync(CancellationToken cancellationToken) => default;
 }
@@ -70,8 +73,33 @@ public abstract class DnsScript : IDnsScript
     /// <inheritdoc/>
     public virtual ValueTask OnTimerAsync(IDnsScriptTimer timer, CancellationToken cancellationToken) => default;
     /// <inheritdoc/>
+    public virtual ValueTask OnDiscoveryAsync(DnsDiscoveryEvent discoveryEvent, CancellationToken cancellationToken) => default;
+    /// <inheritdoc/>
     public virtual ValueTask ShutdownAsync(CancellationToken cancellationToken) => default;
 }
+
+/// <summary>A local network name-discovery protocol handled by the server.</summary>
+public enum DnsDiscoveryProtocol
+{
+    Mdns = 0,
+    Llmnr = 1,
+    NetBios = 2,
+}
+
+/// <summary>A host announcement, registration, or response observed on mDNS, LLMNR, or NetBIOS Name Service.</summary>
+/// <param name="Protocol">The protocol that delivered the announcement.</param>
+/// <param name="HostName">The announced host name (for example "nas.local" or "DESKTOP-01").</param>
+/// <param name="Address">The IPv4 or IPv6 address announced for the host.</param>
+/// <param name="Ttl">The time to live in seconds from the packet, or 0 for a removal/goodbye.</param>
+/// <param name="Source">The network endpoint that sent the packet.</param>
+/// <param name="IsRemoval">True when the host explicitly withdrew the record (for example mDNS goodbye TTL=0 or NetBIOS Release).</param>
+public sealed record DnsDiscoveryEvent(
+    DnsDiscoveryProtocol Protocol,
+    string HostName,
+    IPAddress Address,
+    uint Ttl,
+    NetEndPoint Source,
+    bool IsRemoval = false);
 
 /// <summary>A change of a synchronization token.</summary>
 /// <param name="Token">The token name: <c>config</c>, <c>scripts</c>, <c>kv:&lt;store&gt;</c>, <c>list:&lt;store&gt;</c>, or a custom name.</param>
@@ -731,10 +759,31 @@ public static class DnsConfigKeys
     public const string LogResponseBytes = "log.responseBytes";
     /// <summary>The age in days at which the server deletes query log data. Default 30. 0 keeps the data.</summary>
     public const string LogRetentionDays = "log.retentionDays";
+    /// <summary>
+    /// </summary>
+    /// <summary>"true" or "false" (default): listen for mDNS (RFC 6762, UDP 5353) announcements and queries on the local network.</summary>
+    public const string MdnsEnabled = "discovery.mdns.enabled";
+    /// <summary>"true" or "false" (default): listen for LLMNR (RFC 4795, UDP 5355) responses and queries on the local network.</summary>
+    public const string LlmnrEnabled = "discovery.llmnr.enabled";
+    /// <summary>"true" or "false" (default): listen for NetBIOS Name Service (RFC 1001/1002, UDP 137) registrations and queries on the local network.</summary>
+    public const string NetBiosEnabled = "discovery.netbios.enabled";
+    /// <summary>"true" (default) or "false": automatically answer forward DNS (A and AAAA) for discovered network hosts.</summary>
+    public const string DiscoveryAutoForward = "discovery.autoForward";
+    /// <summary>"true" (default) or "false": automatically answer reverse DNS (PTR) for discovered network hosts.</summary>
+    public const string DiscoveryAutoReverse = "discovery.autoReverse";
+    /// <summary>The domain suffix appended to discovered host names (default <see cref="DefaultDiscoveryDomain"/>).</summary>
+    public const string DiscoveryDomain = "discovery.domain";
+    /// <summary>The TTL in seconds for DNS answers from discovered hosts (default <see cref="DefaultDiscoveryTtl"/>).</summary>
+    public const string DiscoveryTtl = "discovery.ttl";
+    /// <summary>Interval in seconds between active mDNS DNS-SD browse queries (default <see cref="DefaultDiscoveryBrowseSeconds"/>; 0 is passive only).</summary>
+    public const string DiscoveryBrowseSeconds = "discovery.browseSeconds";
 
     public const string DefaultListen = "*";
     public const string DefaultDohProtocols = "http1, http2";
     public const string DefaultUpstreams = "1.1.1.1, 1.0.0.1, 8.8.8.8";
+    public const string DefaultDiscoveryDomain = "home.lan";
+    public const int DefaultDiscoveryTtl = 300;
+    public const int DefaultDiscoveryBrowseSeconds = 300;
     /// <summary>The value of <see cref="Resolution"/> for the upstream servers (the default).</summary>
     public const string ResolutionForward = "forward";
     /// <summary>The value of <see cref="Resolution"/> for the resolution from the root servers.</summary>

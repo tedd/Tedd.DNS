@@ -76,8 +76,10 @@ FROM runtime AS server
 COPY --from=build /out/server .
 ENV TEDD_DNS_MODULE=sqlite \
     TEDD_DNS_CONFIG=/data/tedd-dns.db
-# DNS (UDP and TCP), DNS over TLS, DNS over HTTPS (TCP, and UDP for HTTP/3). DNS over TLS and HTTPS are off until configured.
-EXPOSE 53/udp 53/tcp 853/tcp 443/tcp 443/udp
+# DNS (UDP and TCP), DNS over TLS, DNS over HTTPS (TCP, and UDP for HTTP/3), and optional LAN discovery
+# (mDNS 5353/udp, LLMNR 5355/udp, NetBIOS Name Service 137/udp). Discovery is off until enabled and requires
+# host networking on the LAN (plus CAP_NET_BIND_SERVICE for port 137/udp on Linux).
+EXPOSE 53/udp 53/tcp 853/tcp 443/tcp 443/udp 5353/udp 5355/udp 137/udp
 ENTRYPOINT ["dotnet", "Tedd.DNS.ModularServer.Host.dll"]
 
 # ---- ui: the web interface without a DNS server ----
@@ -98,7 +100,8 @@ FROM runtime AS web
 COPY --from=build /out/web .
 ENV TEDD_DNS_MODULE=sqlite \
     TEDD_DNS_CONFIG=/data/tedd-dns.db
-# DNS (UDP and TCP), DNS over TLS, DNS over HTTPS (TCP, and UDP for HTTP/3), web interface over HTTP and over HTTPS.
-# DNS over TLS and DNS over HTTPS are off until configured.
-EXPOSE 53/udp 53/tcp 853/tcp 443/tcp 443/udp 5380/tcp 5381/tcp
+# DNS (UDP and TCP), DNS over TLS, DNS over HTTPS (TCP, and UDP for HTTP/3), web interface over HTTP and HTTPS,
+# and optional LAN discovery (mDNS 5353/udp, LLMNR 5355/udp, NetBIOS Name Service 137/udp).
+# DNS over TLS, DNS over HTTPS, and LAN discovery are off until configured; LAN discovery requires host networking.
+EXPOSE 53/udp 53/tcp 853/tcp 443/tcp 443/udp 5380/tcp 5381/tcp 5353/udp 5355/udp 137/udp
 ENTRYPOINT ["dotnet", "Tedd.DNS.Web.dll"]

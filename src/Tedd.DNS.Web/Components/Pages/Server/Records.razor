@@ -10,6 +10,7 @@
 @inject StoreWatcher Watcher
 @inject SettingsService Settings
 @inject DnsServerHost Host
+@inject BrowserClock Clock
 @inject ToastService Toasts
 @inject IJSRuntime JS
 
@@ -146,6 +147,184 @@
             <Pager Page="page" PageSize="PageSize" Total="filtered.Count" PageChanged="value => page = value" />
         </div>
     }
+</section>
+
+<section class="card">
+    <div class="card-head">
+        <div>
+            <h2>Network discovery</h2>
+            <p class="card-sub">
+                Discover devices that announce their names on the local network via mDNS, LLMNR, or NetBIOS Name Service, and automatically answer forward and reverse DNS for them.
+            </p>
+        </div>
+        <span class="spacer"></span>
+        @if (Host.Server?.MdnsActive == true)
+        {
+            <button type="button" class="btn btn-sm" disabled="@busy" title="Send mDNS browse queries now" @onclick="ScanDiscoveryAsync"><Icon Name="refresh" /> Scan now</button>
+        }
+        @if (discovered.Count > 0)
+        {
+            <button type="button" class="btn btn-sm btn-ghost" disabled="@busy" title="Clear all discovered hosts" @onclick="ClearDiscoveredAsync">Clear</button>
+        }
+    </div>
+    <div class="card-body discovery-body">
+        <div class="discovery-grid">
+            <div class="discovery-item">
+                <div class="discovery-item-info">
+                    <div class="discovery-item-title">
+                        <span>mDNS</span>
+                        <span class="muted mono">UDP 5353</span>
+                        @if (Host.Server?.MdnsActive == true)
+                        {
+                            <span class="badge badge-ok">Listening</span>
+                        }
+                        else if (Host.Server?.MdnsError is not null)
+                        {
+                            <span class="badge badge-blocked">Error</span>
+                        }
+                    </div>
+                    <p class="field-hint">Multicast DNS / Bonjour / Avahi (<code>224.0.0.251</code>, <code>ff02::fb</code>). <span class="setting-key">@DnsConfigKeys.MdnsEnabled</span></p>
+                    @if (Host.Server?.MdnsError is { } mdnsErr)
+                    {
+                        <div class="field-error">@mdnsErr</div>
+                    }
+                </div>
+                <Toggle Value="mdnsEnabled" ValueChanged="v => SetDiscoveryBoolAsync(DnsConfigKeys.MdnsEnabled, v, x => mdnsEnabled = x, nameof(mdnsEnabled))" Disabled="busy" Label="Enable mDNS discovery" />
+            </div>
+
+            <div class="discovery-item">
+                <div class="discovery-item-info">
+                    <div class="discovery-item-title">
+                        <span>LLMNR</span>
+                        <span class="muted mono">UDP 5355</span>
+                        @if (Host.Server?.LlmnrActive == true)
+                        {
+                            <span class="badge badge-ok">Listening</span>
+                        }
+                        else if (Host.Server?.LlmnrError is not null)
+                        {
+                            <span class="badge badge-blocked">Error</span>
+                        }
+                    </div>
+                    <p class="field-hint">Link-Local Multicast Name Resolution (<code>224.0.0.252</code>, <code>ff02::1:3</code>). <span class="setting-key">@DnsConfigKeys.LlmnrEnabled</span></p>
+                    @if (Host.Server?.LlmnrError is { } llmnrErr)
+                    {
+                        <div class="field-error">@llmnrErr</div>
+                    }
+                </div>
+                <Toggle Value="llmnrEnabled" ValueChanged="v => SetDiscoveryBoolAsync(DnsConfigKeys.LlmnrEnabled, v, x => llmnrEnabled = x, nameof(llmnrEnabled))" Disabled="busy" Label="Enable LLMNR discovery" />
+            </div>
+
+            <div class="discovery-item">
+                <div class="discovery-item-info">
+                    <div class="discovery-item-title">
+                        <span>NetBIOS Name Service</span>
+                        <span class="muted mono">UDP 137</span>
+                        @if (Host.Server?.NetBiosActive == true)
+                        {
+                            <span class="badge badge-ok">Listening</span>
+                        }
+                        else if (Host.Server?.NetBiosError is not null)
+                        {
+                            <span class="badge badge-blocked">Error</span>
+                        }
+                    </div>
+                    <p class="field-hint">Windows / Samba / NAS NetBIOS announcements. <span class="setting-key">@DnsConfigKeys.NetBiosEnabled</span></p>
+                    @if (Host.Server?.NetBiosError is { } nbErr)
+                    {
+                        <div class="field-error">@nbErr</div>
+                    }
+                </div>
+                <Toggle Value="netbiosEnabled" ValueChanged="v => SetDiscoveryBoolAsync(DnsConfigKeys.NetBiosEnabled, v, x => netbiosEnabled = x, nameof(netbiosEnabled))" Disabled="busy" Label="Enable NetBIOS Name Service discovery" />
+            </div>
+        </div>
+
+        <div class="discovery-options">
+            <div class="discovery-item">
+                <div class="discovery-item-info">
+                    <div class="discovery-item-title"><span>Automatic forward DNS</span> <span class="muted mono">A / AAAA</span></div>
+                    <p class="field-hint">Answer forward queries for discovered hosts under the domain suffix below. <span class="setting-key">@DnsConfigKeys.DiscoveryAutoForward</span></p>
+                </div>
+                <Toggle Value="discoveryAutoForward" ValueChanged="v => SetDiscoveryBoolAsync(DnsConfigKeys.DiscoveryAutoForward, v, x => discoveryAutoForward = x, nameof(discoveryAutoForward))" Disabled="busy" Label="Automatically update forward DNS from discovered hosts" />
+            </div>
+            <div class="discovery-item">
+                <div class="discovery-item-info">
+                    <div class="discovery-item-title"><span>Automatic reverse DNS</span> <span class="muted mono">PTR</span></div>
+                    <p class="field-hint">Answer reverse PTR lookups for discovered host addresses. <span class="setting-key">@DnsConfigKeys.DiscoveryAutoReverse</span></p>
+                </div>
+                <Toggle Value="discoveryAutoReverse" ValueChanged="v => SetDiscoveryBoolAsync(DnsConfigKeys.DiscoveryAutoReverse, v, x => discoveryAutoReverse = x, nameof(discoveryAutoReverse))" Disabled="busy" Label="Automatically update reverse DNS from discovered hosts" />
+            </div>
+        </div>
+
+        <form class="discovery-form" @onsubmit="SaveDiscoveryOptionsAsync">
+            <div class="field">
+                <label for="discovery-domain">Domain suffix <span class="setting-key">@DnsConfigKeys.DiscoveryDomain</span></label>
+                <input id="discovery-domain" class="input mono" autocomplete="off" spellcheck="false" placeholder="home.lan" @bind="discoveryDomain" />
+            </div>
+            <div class="field discovery-ttl">
+                <label for="discovery-ttl">TTL <span class="optional">seconds</span></label>
+                <input id="discovery-ttl" class="input" type="number" min="0" max="86400" step="1" @bind="discoveryTtl" />
+            </div>
+            <div class="field discovery-save">
+                <button type="submit" class="btn" disabled="@busy">Save options</button>
+            </div>
+        </form>
+        @if (discoveryError is not null)
+        {
+            <div class="alert alert-danger" role="alert"><Icon Name="alert" /><span>@discoveryError</span></div>
+        }
+    </div>
+
+    @if (discovered.Count > 0)
+    {
+        <div class="table-wrap">
+            <table class="table table-md">
+                <thead>
+                    <tr>
+                        <th>Name</th>
+                        <th>Address</th>
+                        <th>Protocol</th>
+                        <th>Last seen</th>
+                        <th><span class="sr-only">Actions</span></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (DnsData.DiscoveredHostEntry host in discovered)
+                    {
+                        string fqdn = FormatDiscoveredName(host.Label);
+                        <tr @key="host.Key">
+                            <td class="cell-domain">
+                                @fqdn
+                                @if (!host.RawName.Equals(fqdn, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    <div class="cell-note mono">@host.RawName</div>
+                                }
+                            </td>
+                            <td class="cell-domain mono">@host.Address</td>
+                            <td><span class="badge badge-muted">@ProtocolLabel(host.Protocol)</span></td>
+                            <td class="nowrap">
+                                @if (host.LastSeen > DateTimeOffset.MinValue)
+                                {
+                                    <span title="@Clock.Format(host.LastSeen)">@BrowserClock.Relative(host.LastSeen)</span>
+                                }
+                                else
+                                {
+                                    <span class="muted">–</span>
+                                }
+                            </td>
+                            <td class="actions">
+                                <button type="button" class="btn btn-ghost btn-sm" disabled="@busy" title="Save as an explicit Local DNS record" @onclick="() => PinDiscoveredAsync(host)"><Icon Name="plus" /> Save</button>
+                                <button type="button" class="btn btn-ghost btn-sm btn-icon" disabled="@busy" title="Remove" aria-label="@($"Remove discovered host {fqdn}")" @onclick="() => RemoveDiscoveredAsync(host)"><Icon Name="trash" /></button>
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+    <div class="card-foot">
+        <span>In Docker or Kubernetes, LAN multicast/broadcast discovery requires host networking (and <code>CAP_NET_BIND_SERVICE</code> for NetBIOS UDP 137). Explicit Local DNS records always win over discovered hosts.</span>
+    </div>
 </section>
 
 @if (editing is not null)
@@ -364,10 +543,13 @@
     ];
 
     private List<LocalRecord>? records;
-    private string? loadError, scriptNotice, typeFilter, editError, bulkError;
+    private List<DnsData.DiscoveredHostEntry> discovered = [];
+    private string? loadError, scriptNotice, typeFilter, editError, bulkError, discoveryError;
     private string search = "", editName = "", editType = "A", editValue = "", editTtl = "";
+    private string discoveryDomain = DnsConfigKeys.DefaultDiscoveryDomain, discoveryTtl = DnsConfigKeys.DefaultDiscoveryTtl.ToString();
     private int page;
     private bool zoneView, busy, submitted, editReverse, bulkOpen, bulkReverse, autoReverse;
+    private bool mdnsEnabled, llmnrEnabled, netbiosEnabled, discoveryAutoForward = true, discoveryAutoReverse = true;
     private LocalRecord? editing, deleting;
     private List<string> editPreview = [];
     private List<BulkLine>? bulkLines;
@@ -377,10 +559,197 @@
     {
         Watcher.Changed += OnStoreChanged;
         await Settings.GetAllAsync();
-        autoReverse = Settings.GetBoolean(UiConfigKeys.LocalAutoReverse, false);
+        ReadDiscoverySettings();
         await LoadAsync();
+        await LoadDiscoveredAsync();
         await ReadScriptAsync();
     }
+
+    private void ReadDiscoverySettings()
+    {
+        autoReverse = Settings.GetBoolean(UiConfigKeys.LocalAutoReverse, false);
+        mdnsEnabled = Settings.GetBoolean(DnsConfigKeys.MdnsEnabled, false);
+        llmnrEnabled = Settings.GetBoolean(DnsConfigKeys.LlmnrEnabled, false);
+        netbiosEnabled = Settings.GetBoolean(DnsConfigKeys.NetBiosEnabled, false);
+        discoveryAutoForward = Settings.GetBoolean(DnsConfigKeys.DiscoveryAutoForward, true);
+        discoveryAutoReverse = Settings.GetBoolean(DnsConfigKeys.DiscoveryAutoReverse, true);
+        discoveryDomain = Settings.Get(DnsConfigKeys.DiscoveryDomain, DnsConfigKeys.DefaultDiscoveryDomain);
+        discoveryTtl = Settings.GetInt32(DnsConfigKeys.DiscoveryTtl, DnsConfigKeys.DefaultDiscoveryTtl).ToString();
+    }
+
+    private async Task LoadDiscoveredAsync()
+    {
+        try { discovered = await Data.GetDiscoveredHostsAsync(); }
+        catch (Exception) { }
+    }
+
+    private async Task SetDiscoveryBoolAsync(string key, bool enabled, Action<bool> apply, string label)
+    {
+        if (busy) return;
+        busy = true;
+        try
+        {
+            await Settings.SetAsync(key, enabled);
+            await Host.NotifyChangedAsync();
+            apply(enabled);
+            Toasts.Show(enabled ? "Discovery option turned on." : "Discovery option turned off.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The setting was not saved: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private async Task SaveDiscoveryOptionsAsync()
+    {
+        if (busy) return;
+        discoveryError = null;
+        string domain = discoveryDomain.Trim().Trim('.');
+        if (domain.Length > 0 && DnsData.NormalizeZoneName(domain) is not { } normalized)
+        {
+            discoveryError = "Enter a valid domain suffix such as home.lan, or leave it empty.";
+            return;
+        }
+        else if (domain.Length > 0)
+        {
+            domain = DnsData.NormalizeZoneName(domain)!;
+        }
+        if (!int.TryParse(discoveryTtl.Trim(), out int ttl) || ttl < 0 || ttl > 86_400)
+        {
+            discoveryError = "The TTL must be a number of seconds from 0 to 86400.";
+            return;
+        }
+        busy = true;
+        try
+        {
+            await Settings.SetAsync(DnsConfigKeys.DiscoveryDomain, domain);
+            await Settings.SetAsync(DnsConfigKeys.DiscoveryTtl, ttl);
+            await Host.NotifyChangedAsync();
+            discoveryDomain = domain;
+            discoveryTtl = ttl.ToString();
+            Toasts.Show("Saved network discovery options.");
+        }
+        catch (Exception e)
+        {
+            discoveryError = "The options were not saved: " + e.Message;
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private async Task ScanDiscoveryAsync()
+    {
+        if (busy || Host.Server is null) return;
+        busy = true;
+        try
+        {
+            await Host.Server.ScanDiscoveryAsync();
+            Toasts.Show("Sent mDNS discovery browse queries.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("Discovery scan failed: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private async Task PinDiscoveredAsync(DnsData.DiscoveredHostEntry host)
+    {
+        if (busy || records is null) return;
+        if (!IPAddress.TryParse(host.Address, out IPAddress? ip)) return;
+        string type = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? "A" : "AAAA";
+        string fqdn = FormatDiscoveredName(host.Label);
+        uint ttl = uint.TryParse(discoveryTtl, out uint t) ? t : DefaultTtl;
+        LocalRecord? record = Normalize(fqdn, type, ip.ToString(), ttl, null, out string? error);
+        if (record is null)
+        {
+            Toasts.Error(error ?? "The record is not valid.");
+            return;
+        }
+        if (Conflict(record, records, out _) is { } conflict)
+        {
+            Toasts.Error(conflict);
+            return;
+        }
+        busy = true;
+        try
+        {
+            await Data.Records.SaveAsync(record);
+            await Data.RebuildRuntimeAsync();
+            Toasts.Show($"Saved {record.Name} ({record.Type}) to Local DNS.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("The record was not saved: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+        await LoadAsync();
+    }
+
+    private async Task RemoveDiscoveredAsync(DnsData.DiscoveredHostEntry host)
+    {
+        if (busy) return;
+        busy = true;
+        try
+        {
+            await Data.RemoveDiscoveredHostAsync(host.Key);
+            await LoadDiscoveredAsync();
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("Could not remove host: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private async Task ClearDiscoveredAsync()
+    {
+        if (busy) return;
+        busy = true;
+        try
+        {
+            await Data.ClearDiscoveredHostsAsync();
+            await LoadDiscoveredAsync();
+            Toasts.Show("Cleared discovered hosts.");
+        }
+        catch (Exception e)
+        {
+            Toasts.Error("Could not clear hosts: " + e.Message);
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private string FormatDiscoveredName(string label)
+    {
+        string d = discoveryDomain.Trim().Trim('.');
+        return d.Length > 0 ? $"{label}.{d}" : label;
+    }
+
+    private static string ProtocolLabel(string protocol) => protocol.ToLowerInvariant() switch
+    {
+        "mdns" => "mDNS",
+        "llmnr" => "LLMNR",
+        "netbios" => "NetBIOS",
+        _ => protocol,
+    };
 
     private async Task SetAutoReverseAsync(bool enabled)
     {
@@ -445,7 +814,12 @@
         else if (token == DnsSyncTokens.Config) _ = InvokeAsync(async () =>
         {
             await Settings.GetAllAsync();
-            autoReverse = Settings.GetBoolean(UiConfigKeys.LocalAutoReverse, false);
+            ReadDiscoverySettings();
+            StateHasChanged();
+        });
+        else if (token == DnsSyncTokens.ForKeyValue(DnsData.DiscoveredStore)) _ = InvokeAsync(async () =>
+        {
+            await LoadDiscoveredAsync();
             StateHasChanged();
         });
     }

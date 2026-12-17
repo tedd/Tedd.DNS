@@ -406,6 +406,7 @@ public sealed class DnsData(IDnsIoModule io, DnsServerHost host)
     public const string ClientsStore = "rt.clients";
     public const string GroupsStore = "rt.groups";
     public const string RecordsList = "rt.records";
+    public const string DiscoveredStore = "rt.discovered";
     public const string ZonesStore = "rt.zones";
     /// <summary>The largest zone file, in characters.</summary>
     public const int MaxZoneLength = 4 * 1024 * 1024;
@@ -533,6 +534,44 @@ public sealed class DnsData(IDnsIoModule io, DnsServerHost host)
             else if (!char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_') || ++label > 63) return false;
         }
         return label != 0;
+    }
+
+    /// <summary>One host entry stored by the built-in discovery script in <see cref="DiscoveredStore"/>.</summary>
+    public sealed record DiscoveredHostEntry(string Key, string Label, string Address, string Protocol, string RawName, DateTimeOffset LastSeen);
+
+    /// <summary>Reads all discovered network hosts from <see cref="DiscoveredStore"/>.</summary>
+    public async Task<List<DiscoveredHostEntry>> GetDiscoveredHostsAsync(CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<KeyValueEntry> entries = await io.GetKeyValuesAsync(DiscoveredStore, cancellationToken);
+        var result = new List<DiscoveredHostEntry>(entries.Count);
+        foreach (KeyValueEntry entry in entries)
+        {
+            int bar = entry.Key.IndexOf('|');
+            if (bar <= 0 || bar + 1 >= entry.Key.Length) continue;
+            string label = entry.Key[..bar];
+            string address = entry.Key[(bar + 1)..];
+            string[] parts = entry.Value.Split('|');
+            string protocol = parts.Length > 0 ? parts[0] : "";
+            string rawName = parts.Length > 1 ? parts[1] : label;
+            DateTimeOffset lastSeen = parts.Length > 2 && long.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out long unix)
+                ? DateTimeOffset.FromUnixTimeSeconds(unix) : DateTimeOffset.MinValue;
+            result.Add(new DiscoveredHostEntry(entry.Key, label, address, protocol, rawName, lastSeen));
+        }
+        return [.. result.OrderBy(h => h.Label, StringComparer.OrdinalIgnoreCase).ThenBy(h => h.Address, StringComparer.Ordinal)];
+    }
+
+    /// <summary>Removes one discovered host from <see cref="DiscoveredStore"/> and notifies the server.</summary>
+    public async Task RemoveDiscoveredHostAsync(string key, CancellationToken cancellationToken = default)
+    {
+        await io.DeleteValueAsync(DiscoveredStore, key, cancellationToken);
+        await host.NotifyChangedAsync(cancellationToken);
+    }
+
+    /// <summary>Clears all discovered hosts from <see cref="DiscoveredStore"/> and notifies the server.</summary>
+    public async Task ClearDiscoveredHostsAsync(CancellationToken cancellationToken = default)
+    {
+        await io.DeleteKeyValueStoreAsync(DiscoveredStore, cancellationToken);
+        await host.NotifyChangedAsync(cancellationToken);
     }
 
     /// <summary>The regular expression that matches a domain and all its subdomains.</summary>
