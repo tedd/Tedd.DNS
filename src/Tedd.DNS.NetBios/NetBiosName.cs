@@ -1,4 +1,8 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Text;
 
 namespace Tedd.DNS.NetBios;
@@ -109,35 +113,65 @@ public readonly struct NetBiosName : IEquatable<NetBiosName>
     }
 
     /// <summary>Writes the 16-byte raw NetBIOS name (15-byte space-padded name + 1-byte suffix, or wildcard + 15 NULs).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteRaw16(Span<byte> destination)
     {
         if (destination.Length < NetBiosConstants.RawNameLength)
-            throw new ArgumentException("Destination must be at least 16 bytes.", nameof(destination));
+            ThrowRaw16BufferTooSmall();
 
+        ref byte dst = ref MemoryMarshal.GetReference(destination);
         if (IsWildcard)
         {
-            destination[0] = (byte)'*';
-            destination.Slice(1, 15).Clear();
+            if (Vector128.IsHardwareAccelerated)
+                Vector128<byte>.Zero.StoreUnsafe(ref dst);
+            else
+                destination.Slice(1, 15).Clear();
+            dst = (byte)'*';
             return;
         }
 
+        if (Vector128.IsHardwareAccelerated)
+            Vector128.Create((byte)' ').StoreUnsafe(ref dst);
+        else
+            destination.Slice(0, NetBiosConstants.MaxNameLength).Fill((byte)' ');
+
         string n = Name ?? "";
         int len = Math.Min(n.Length, NetBiosConstants.MaxNameLength);
+        ref char src = ref MemoryMarshal.GetReference(n.AsSpan());
         for (int i = 0; i < len; i++)
-            destination[i] = (byte)n[i];
-        destination.Slice(len, NetBiosConstants.MaxNameLength - len).Fill((byte)' ');
-        destination[15] = Suffix;
+            Unsafe.Add(ref dst, i) = (byte)Unsafe.Add(ref src, i);
+        Unsafe.Add(ref dst, 15) = Suffix;
     }
+
+    [DoesNotReturn]
+    private static void ThrowRaw16BufferTooSmall() =>
+        throw new ArgumentException("Destination must be at least 16 bytes.");
 
     /// <summary>Encodes 16 raw bytes into 32 RFC 1001 first-level encoded ASCII bytes ('A'..'P').</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void EncodeFirstLevel(ReadOnlySpan<byte> raw16, Span<byte> encoded32)
     {
-        if (raw16.Length < NetBiosConstants.RawNameLength)
-            throw new ArgumentException("Source must be at least 16 bytes.", nameof(raw16));
-        if (encoded32.Length < NetBiosConstants.EncodedNameLength)
-            throw new ArgumentException("Destination must be at least 32 bytes.", nameof(encoded32));
+        if (raw16.Length < NetBiosConstants.RawNameLength || encoded32.Length < NetBiosConstants.EncodedNameLength)
+            ThrowFirstLevelBufferTooSmall();
 
+        if (Sse2.IsSupported)
+        {
+            Vector128<byte> raw = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(raw16));
+            Vector128<byte> asciiA = Vector128.Create((byte)'A');
+            Vector128<byte> mask0F = Vector128.Create((byte)0x0F);
+            Vector128<byte> hi = (Vector128.ShiftRightLogical(raw.AsUInt16(), 4).AsByte() & mask0F) + asciiA;
+            Vector128<byte> lo = (raw & mask0F) + asciiA;
+            ref byte dst = ref MemoryMarshal.GetReference(encoded32);
+            Sse2.UnpackLow(hi, lo).StoreUnsafe(ref dst);
+            Sse2.UnpackHigh(hi, lo).StoreUnsafe(ref dst, 16);
+            return;
+        }
+
+        EncodeFirstLevelScalar(raw16, encoded32);
+    }
+
+    private static void EncodeFirstLevelScalar(ReadOnlySpan<byte> raw16, Span<byte> encoded32)
+    {
         for (int i = 0; i < NetBiosConstants.RawNameLength; i++)
         {
             byte b = raw16[i];
@@ -153,6 +187,28 @@ public readonly struct NetBiosName : IEquatable<NetBiosName>
         if (encoded32.Length < NetBiosConstants.EncodedNameLength || raw16.Length < NetBiosConstants.RawNameLength)
             return false;
 
+        if (Ssse3.IsSupported)
+        {
+            ref byte src = ref MemoryMarshal.GetReference(encoded32);
+            Vector128<byte> asciiA = Vector128.Create((byte)'A');
+            Vector128<byte> d0 = Vector128.LoadUnsafe(ref src) - asciiA;
+            Vector128<byte> d1 = Vector128.LoadUnsafe(ref src, 16) - asciiA;
+
+            if (((d0 | d1) & Vector128.Create((byte)0xF0)) != Vector128<byte>.Zero)
+                return false;
+
+            Vector128<sbyte> mul = Vector128.Create((short)0x0110).AsSByte();
+            Vector128<short> p0 = Ssse3.MultiplyAddAdjacent(d0, mul);
+            Vector128<short> p1 = Ssse3.MultiplyAddAdjacent(d1, mul);
+            Sse2.PackUnsignedSaturate(p0, p1).StoreUnsafe(ref MemoryMarshal.GetReference(raw16));
+            return true;
+        }
+
+        return TryDecodeFirstLevelScalar(encoded32, raw16);
+    }
+
+    private static bool TryDecodeFirstLevelScalar(ReadOnlySpan<byte> encoded32, Span<byte> raw16)
+    {
         for (int i = 0; i < NetBiosConstants.RawNameLength; i++)
         {
             int hi = encoded32[i * 2] - 'A';
@@ -163,11 +219,16 @@ public readonly struct NetBiosName : IEquatable<NetBiosName>
         return true;
     }
 
+    [DoesNotReturn]
+    private static void ThrowFirstLevelBufferTooSmall() =>
+        throw new ArgumentException("Source must be at least 16 bytes and destination at least 32 bytes.");
+
     /// <summary>Creates a <see cref="NetBiosName"/> from 16 raw bytes and an optional scope ID.</summary>
+    [SkipLocalsInit]
     public static NetBiosName FromRaw16(ReadOnlySpan<byte> raw16, string scope = "")
     {
         if (raw16.Length < NetBiosConstants.RawNameLength)
-            throw new ArgumentException("Source must be at least 16 bytes.", nameof(raw16));
+            ThrowRaw16BufferTooSmall();
 
         // Wildcard check: '*' followed by 15 NUL bytes.
         if (raw16[0] == (byte)'*' && raw16.Slice(1, 15).IndexOfAnyExcept((byte)0) < 0)
@@ -178,8 +239,16 @@ public readonly struct NetBiosName : IEquatable<NetBiosName>
         while (end > 0 && (raw16[end - 1] == (byte)' ' || raw16[end - 1] == 0))
             end--;
 
-        string name = end == 0 ? "" : Encoding.ASCII.GetString(raw16[..end]).ToUpperInvariant();
-        return new NetBiosName(name, suffix, scope, isWildcard: false);
+        if (end == 0)
+            return new NetBiosName("", suffix, scope, isWildcard: false);
+
+        Span<char> chars = stackalloc char[NetBiosConstants.MaxNameLength];
+        for (int i = 0; i < end; i++)
+        {
+            byte b = raw16[i];
+            chars[i] = (uint)(b - 'a') <= ('z' - 'a') ? (char)(b - 32) : (char)b;
+        }
+        return new NetBiosName(new string(chars[..end]), suffix, scope, isWildcard: false);
     }
 
     /// <summary>Computes the wire-format byte length of this name (including length prefix, 32 encoded bytes, scope labels, and terminating NUL).</summary>
@@ -194,6 +263,7 @@ public readonly struct NetBiosName : IEquatable<NetBiosName>
     }
 
     /// <summary>Writes the second-level wire-encoded NetBIOS name into <paramref name="destination"/>.</summary>
+    [SkipLocalsInit]
     public bool TryWriteWire(Span<byte> destination, out int bytesWritten)
     {
         int needed = WireLength;
@@ -231,17 +301,38 @@ public readonly struct NetBiosName : IEquatable<NetBiosName>
     }
 
     /// <summary>Reads a second-level wire-encoded NetBIOS name from <paramref name="packet"/>, supporting RFC 1002 label pointers.</summary>
+    [SkipLocalsInit]
     public static bool TryReadWire(ReadOnlySpan<byte> packet, ref int offset, out NetBiosName name)
     {
         name = default;
         if ((uint)offset >= (uint)packet.Length) return false;
 
+        // Fast path for the 99% case: direct unscoped 34-byte NetBIOS name (0x20, 32 encoded bytes, 0x00).
+        int pos = offset;
+        if (pos + 34 <= packet.Length && packet[pos] == NetBiosConstants.EncodedNameLength && packet[pos + 33] == 0)
+        {
+            Span<byte> fastRaw16 = stackalloc byte[NetBiosConstants.RawNameLength];
+            if (!TryDecodeFirstLevel(packet.Slice(pos + 1, NetBiosConstants.EncodedNameLength), fastRaw16))
+                return false;
+            offset = pos + 34;
+            name = FromRaw16(fastRaw16, "");
+            return true;
+        }
+
+        return TryReadWireSlow(packet, ref offset, out name);
+    }
+
+    [SkipLocalsInit]
+    private static bool TryReadWireSlow(ReadOnlySpan<byte> packet, ref int offset, out NetBiosName name)
+    {
+        name = default;
         int pos = offset;
         int endOffset = -1;
         int hops = 0;
         bool hasFirstLabel = false;
         Span<byte> raw16 = stackalloc byte[NetBiosConstants.RawNameLength];
-        StringBuilder? scopeBuilder = null;
+        Span<char> scopeChars = stackalloc char[NetBiosConstants.MaxWireNameLength];
+        int scopeLen = 0;
 
         while (true)
         {
@@ -278,9 +369,14 @@ public readonly struct NetBiosName : IEquatable<NetBiosName>
             }
             else
             {
-                scopeBuilder ??= new StringBuilder();
-                if (scopeBuilder.Length > 0) scopeBuilder.Append('.');
-                scopeBuilder.Append(Encoding.ASCII.GetString(packet.Slice(pos, len)));
+                int extra = (scopeLen > 0 ? 1 : 0) + len;
+                if (scopeLen + extra > scopeChars.Length) return false;
+                if (scopeLen > 0) scopeChars[scopeLen++] = '.';
+                for (int i = 0; i < len; i++)
+                {
+                    byte b = packet[pos + i];
+                    scopeChars[scopeLen++] = (uint)(b - 'A') <= ('Z' - 'A') ? (char)(b + 32) : (char)b;
+                }
             }
 
             pos += len;
@@ -288,7 +384,8 @@ public readonly struct NetBiosName : IEquatable<NetBiosName>
 
         if (!hasFirstLabel) return false;
         offset = endOffset;
-        name = FromRaw16(raw16, scopeBuilder?.ToString() ?? "");
+        string scope = scopeLen == 0 ? "" : new string(scopeChars[..scopeLen]);
+        name = FromRaw16(raw16, scope);
         return true;
     }
 

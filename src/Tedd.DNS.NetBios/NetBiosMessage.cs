@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
-using System.Text;
+using System.Runtime.CompilerServices;
 
 namespace Tedd.DNS.NetBios;
 
@@ -194,10 +194,27 @@ public sealed class NetBiosResourceRecord
 public sealed class NetBiosMessage
 {
     public NetBiosHeader Header { get; set; }
-    public List<NetBiosQuestion> Questions { get; } = [];
-    public List<NetBiosResourceRecord> Answers { get; } = [];
-    public List<NetBiosResourceRecord> Authorities { get; } = [];
-    public List<NetBiosResourceRecord> Additional { get; } = [];
+    public List<NetBiosQuestion> Questions { get; }
+    public List<NetBiosResourceRecord> Answers { get; }
+    public List<NetBiosResourceRecord> Authorities { get; }
+    public List<NetBiosResourceRecord> Additional { get; }
+
+    public NetBiosMessage()
+    {
+        Questions = [];
+        Answers = [];
+        Authorities = [];
+        Additional = [];
+    }
+
+    private NetBiosMessage(NetBiosHeader header)
+    {
+        Header = header;
+        Questions = header.QuestionCount == 0 ? [] : new List<NetBiosQuestion>(Math.Min((int)header.QuestionCount, 16));
+        Answers = header.AnswerCount == 0 ? [] : new List<NetBiosResourceRecord>(Math.Min((int)header.AnswerCount, 16));
+        Authorities = header.AuthorityCount == 0 ? [] : new List<NetBiosResourceRecord>(Math.Min((int)header.AuthorityCount, 16));
+        Additional = header.AdditionalCount == 0 ? [] : new List<NetBiosResourceRecord>(Math.Min((int)header.AdditionalCount, 16));
+    }
 
     /// <summary>Parses a NetBIOS Name Service wire packet.</summary>
     public static NetBiosMessage Parse(ReadOnlySpan<byte> packet)
@@ -214,7 +231,7 @@ public sealed class NetBiosMessage
         if (!NetBiosHeader.TryRead(packet, out NetBiosHeader header)) return false;
 
         int offset = NetBiosConstants.HeaderSize;
-        var msg = new NetBiosMessage { Header = header };
+        var msg = new NetBiosMessage(header);
 
         for (int i = 0; i < header.QuestionCount; i++)
         {
@@ -234,8 +251,10 @@ public sealed class NetBiosMessage
         return true;
     }
 
+    [SkipLocalsInit]
     private static bool ReadRecords(ReadOnlySpan<byte> packet, ref int offset, ushort count, List<NetBiosResourceRecord> target)
     {
+        Span<char> nameChars = stackalloc char[NetBiosConstants.MaxNameLength];
         for (int i = 0; i < count; i++)
         {
             if (!NetBiosName.TryReadWire(packet, ref offset, out NetBiosName rname)) return false;
@@ -272,7 +291,16 @@ public sealed class NetBiosMessage
                     ReadOnlySpan<byte> rawName = rdata.Slice(pos, 15);
                     int end = 15;
                     while (end > 0 && (rawName[end - 1] == (byte)' ' || rawName[end - 1] == 0)) end--;
-                    string label = end == 0 ? "" : Encoding.ASCII.GetString(rawName[..end]);
+                    string label;
+                    if (end == 0)
+                    {
+                        label = "";
+                    }
+                    else
+                    {
+                        for (int k = 0; k < end; k++) nameChars[k] = (char)rawName[k];
+                        label = new string(nameChars[..end]);
+                    }
                     byte suffix = rdata[pos + 15];
                     ushort nflags = BinaryPrimitives.ReadUInt16BigEndian(rdata.Slice(pos + 16));
                     names[j] = new NetBiosNodeNameEntry(label, suffix, nflags);
@@ -459,6 +487,76 @@ public static class NetBiosWire
         BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset + 10), 6);
         entry.WriteTo(destination.Slice(offset + 12));
         return offset + 18;
+    }
+
+    /// <summary>Writes a Positive Name Query Response (NB) using an already wire-encoded owner name.</summary>
+    internal static int WritePositiveQueryResponseRawName(
+        Span<byte> destination,
+        ushort transactionId,
+        ReadOnlySpan<byte> wireName,
+        ReadOnlySpan<NetBiosAddressEntry> addresses,
+        uint ttl,
+        bool recursionDesired,
+        bool recursionAvailable = true)
+    {
+        int rdlen = addresses.Length * 6;
+        int total = NetBiosConstants.HeaderSize + wireName.Length + 10 + rdlen;
+        if (destination.Length < total)
+            throw new ArgumentException("Destination buffer is too small.", nameof(destination));
+
+        ushort flags = NetBiosHeader.MakeFlags(
+            isResponse: true,
+            NetBiosOpcode.Query,
+            authoritative: true,
+            recursionDesired: recursionDesired,
+            recursionAvailable: recursionAvailable);
+        new NetBiosHeader(transactionId, flags, QuestionCount: 0, AnswerCount: 1, 0, 0).Write(destination);
+        wireName.CopyTo(destination.Slice(NetBiosConstants.HeaderSize));
+        int offset = NetBiosConstants.HeaderSize + wireName.Length;
+
+        BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset), (ushort)NetBiosRecordType.NB);
+        BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset + 2), (ushort)NetBiosClass.IN);
+        BinaryPrimitives.WriteUInt32BigEndian(destination.Slice(offset + 4), ttl);
+        BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset + 8), (ushort)rdlen);
+        offset += 10;
+
+        for (int i = 0; i < addresses.Length; i++)
+        {
+            addresses[i].WriteTo(destination.Slice(offset));
+            offset += 6;
+        }
+        return offset;
+    }
+
+    /// <summary>Writes a Negative Name Query Response using an already wire-encoded owner name.</summary>
+    internal static int WriteNegativeQueryResponseRawName(
+        Span<byte> destination,
+        ushort transactionId,
+        ReadOnlySpan<byte> wireName,
+        NetBiosResponseCode responseCode,
+        bool recursionDesired,
+        bool recursionAvailable = true)
+    {
+        int total = NetBiosConstants.HeaderSize + wireName.Length + 10;
+        if (destination.Length < total)
+            throw new ArgumentException("Destination buffer is too small.", nameof(destination));
+
+        ushort flags = NetBiosHeader.MakeFlags(
+            isResponse: true,
+            NetBiosOpcode.Query,
+            authoritative: true,
+            recursionDesired: recursionDesired,
+            recursionAvailable: recursionAvailable,
+            responseCode: responseCode);
+        new NetBiosHeader(transactionId, flags, QuestionCount: 0, AnswerCount: 1, 0, 0).Write(destination);
+        wireName.CopyTo(destination.Slice(NetBiosConstants.HeaderSize));
+        int offset = NetBiosConstants.HeaderSize + wireName.Length;
+
+        BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset), (ushort)NetBiosRecordType.NB);
+        BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset + 2), (ushort)NetBiosClass.IN);
+        BinaryPrimitives.WriteUInt32BigEndian(destination.Slice(offset + 4), 0);
+        BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(offset + 8), 0);
+        return offset + 10;
     }
 
     /// <summary>Writes a Positive Name Query Response (NB) with one or more address entries.</summary>

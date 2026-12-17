@@ -1,7 +1,10 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace Tedd.DNS.NetBios;
 
@@ -237,21 +240,89 @@ public sealed record NetBiosNameRegistration(
     NetBiosAddressEntry[] Addresses,
     DateTimeOffset ExpiresAt);
 
+/// <summary>16-byte canonical raw NetBIOS name key (2x ulong) for zero-allocation unscoped table lookups.</summary>
+internal readonly struct NetBiosRaw16Key : IEquatable<NetBiosRaw16Key>
+{
+    public readonly ulong Lo;
+    public readonly ulong Hi;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public NetBiosRaw16Key(ReadOnlySpan<byte> raw16)
+    {
+        ref byte r = ref MemoryMarshal.GetReference(raw16);
+        Lo = Unsafe.ReadUnaligned<ulong>(ref r);
+        Hi = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref r, 8));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static NetBiosRaw16Key FromName(NetBiosName name)
+    {
+        Span<byte> raw16 = stackalloc byte[NetBiosConstants.RawNameLength];
+        name.WriteRaw16(raw16);
+        return new NetBiosRaw16Key(raw16);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static NetBiosRaw16Key FromCanonicalized(Span<byte> raw16)
+    {
+        if (!(raw16[0] == (byte)'*' && raw16.Slice(1, 15).IndexOfAnyExcept((byte)0) < 0))
+        {
+            int end = NetBiosConstants.MaxNameLength;
+            while (end > 0 && (raw16[end - 1] == (byte)' ' || raw16[end - 1] == 0))
+            {
+                raw16[end - 1] = (byte)' ';
+                end--;
+            }
+            for (int i = 0; i < end; i++)
+            {
+                byte b = raw16[i];
+                if ((uint)(b - 'a') <= ('z' - 'a'))
+                    raw16[i] = (byte)(b - 32);
+            }
+        }
+        return new NetBiosRaw16Key(raw16);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Equals(NetBiosRaw16Key other) => Lo == other.Lo && Hi == other.Hi;
+    public override bool Equals(object? obj) => obj is NetBiosRaw16Key other && Equals(other);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public override int GetHashCode() => (int)(((Lo ^ (Hi * 0x9E3779B97F4A7C15UL)) * 0xBF58476D1CE4E5B9UL) >> 32);
+}
+
 /// <summary>
 /// High-performance, thread-safe in-memory NetBIOS Name Service / WINS name table and <see cref="INetBiosRequestHandler"/>.
 /// Handles Name Queries, Node Status (NBSTAT) queries, Name Registrations, Multi-Homed Registrations, Refreshes, and Releases.
 /// </summary>
 public sealed class InMemoryNetBiosNameTable : INetBiosRequestHandler
 {
+    private sealed class RecordSnapshot(NetBiosAddressEntry[] addresses, long expiresAtMs, DateTimeOffset expiresAtUtc, bool isGroup)
+    {
+        public static readonly RecordSnapshot Empty = new([], 0, DateTimeOffset.MinValue, false);
+        public readonly NetBiosAddressEntry[] Addresses = addresses;
+        public readonly long ExpiresAtMs = expiresAtMs;
+        public readonly DateTimeOffset ExpiresAtUtc = expiresAtUtc;
+        public readonly bool IsGroup = isGroup;
+    }
+
     private sealed class RecordState
     {
         public readonly object Sync = new();
         public bool IsGroup;
         public List<NetBiosAddressEntry> Addresses = [];
-        public DateTimeOffset ExpiresAt;
+        public long ExpiresAtMs;
+        public DateTimeOffset ExpiresAtUtc;
+        public volatile RecordSnapshot Current = RecordSnapshot.Empty;
+
+        public void PublishLocked() =>
+            Current = Addresses.Count == 0
+                ? RecordSnapshot.Empty
+                : new RecordSnapshot([.. Addresses], ExpiresAtMs, ExpiresAtUtc, IsGroup);
     }
 
     private readonly ConcurrentDictionary<NetBiosName, RecordState> _table = new();
+    private readonly ConcurrentDictionary<NetBiosRaw16Key, RecordState> _unscopedTable = new();
 
     /// <summary>6-byte MAC address (UNIT_ID) reported in NBSTAT Node Status responses.</summary>
     public byte[] UnitId { get; set; } = new byte[6];
@@ -271,6 +342,30 @@ public sealed class InMemoryNetBiosNameTable : INetBiosRequestHandler
     /// <summary>Raised when a name is dynamically released via the network.</summary>
     public event Action<NetBiosName, NetBiosAddressEntry, IPEndPoint>? NameReleased;
 
+    private RecordState GetOrAddState(NetBiosName name)
+    {
+        RecordState state = _table.GetOrAdd(name, _ => new RecordState());
+        if (string.IsNullOrEmpty(name.Scope))
+            _unscopedTable[NetBiosRaw16Key.FromName(name)] = state;
+        return state;
+    }
+
+    private void RemoveState(NetBiosName name)
+    {
+        _table.TryRemove(name, out _);
+        if (string.IsNullOrEmpty(name.Scope))
+            _unscopedTable.TryRemove(NetBiosRaw16Key.FromName(name), out _);
+    }
+
+    private static (long ExpiresAtMs, DateTimeOffset ExpiresAtUtc) ComputeExpiry(uint ttl)
+    {
+        if (ttl == 0) return (long.MaxValue, DateTimeOffset.MaxValue);
+        long nowMs = Environment.TickCount64;
+        long addMs = (long)ttl * 1000L;
+        long expMs = addMs > long.MaxValue - nowMs ? long.MaxValue : nowMs + addMs;
+        return (expMs, DateTimeOffset.UtcNow.AddSeconds(ttl));
+    }
+
     /// <summary>Registers or updates a name in the table.</summary>
     public void Register(
         string name,
@@ -285,14 +380,16 @@ public sealed class InMemoryNetBiosNameTable : INetBiosRequestHandler
     /// <summary>Registers or updates a <see cref="NetBiosName"/> in the table.</summary>
     public void Register(NetBiosName name, NetBiosAddressEntry entry, uint ttl = NetBiosConstants.DefaultTtl)
     {
-        DateTimeOffset expires = ttl == 0 ? DateTimeOffset.MaxValue : DateTimeOffset.UtcNow.AddSeconds(ttl);
-        RecordState state = _table.GetOrAdd(name, _ => new RecordState());
+        (long expMs, DateTimeOffset expUtc) = ComputeExpiry(ttl);
+        RecordState state = GetOrAddState(name);
         lock (state.Sync)
         {
             state.IsGroup = entry.IsGroup;
             if (!state.Addresses.Exists(e => e.IPv4BigEndian == entry.IPv4BigEndian))
                 state.Addresses.Add(entry);
-            state.ExpiresAt = expires;
+            state.ExpiresAtMs = expMs;
+            state.ExpiresAtUtc = expUtc;
+            state.PublishLocked();
         }
     }
 
@@ -300,67 +397,80 @@ public sealed class InMemoryNetBiosNameTable : INetBiosRequestHandler
     public bool Unregister(NetBiosName name, IPAddress? address = null)
     {
         if (!_table.TryGetValue(name, out RecordState? state)) return false;
-        if (address is null) return _table.TryRemove(name, out _);
+        if (address is null)
+        {
+            RemoveState(name);
+            return true;
+        }
 
         NetBiosAddressEntry target = NetBiosAddressEntry.Create(address);
         lock (state.Sync)
         {
             bool removed = state.Addresses.RemoveAll(e => e.IPv4BigEndian == target.IPv4BigEndian) > 0;
-            if (state.Addresses.Count == 0) _table.TryRemove(name, out _);
+            state.PublishLocked();
+            if (state.Addresses.Count == 0) RemoveState(name);
             return removed;
         }
     }
 
-    /// <summary>Looks up a non-expired name in the table.</summary>
+    /// <summary>Looks up a non-expired name in the table without locking or allocating.</summary>
     public bool TryResolve(NetBiosName name, out NetBiosAddressEntry[] addresses, out uint remainingTtl)
     {
+        if (_table.TryGetValue(name, out RecordState? state))
+        {
+            RecordSnapshot snap = state.Current;
+            long nowMs = Environment.TickCount64;
+            if (snap.ExpiresAtMs > nowMs && snap.Addresses.Length > 0)
+            {
+                addresses = snap.Addresses;
+                remainingTtl = snap.ExpiresAtMs == long.MaxValue
+                    ? NetBiosConstants.DefaultTtl
+                    : (uint)Math.Clamp((snap.ExpiresAtMs - nowMs) / 1000L, 1, uint.MaxValue);
+                return true;
+            }
+            RemoveState(name);
+        }
         addresses = [];
         remainingTtl = 0;
-        if (!_table.TryGetValue(name, out RecordState? state)) return false;
-
-        lock (state.Sync)
-        {
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            if (state.ExpiresAt <= now || state.Addresses.Count == 0)
-            {
-                _table.TryRemove(name, out _);
-                return false;
-            }
-            addresses = [.. state.Addresses];
-            remainingTtl = state.ExpiresAt == DateTimeOffset.MaxValue
-                ? NetBiosConstants.DefaultTtl
-                : (uint)Math.Clamp((state.ExpiresAt - now).TotalSeconds, 1, uint.MaxValue);
-            return true;
-        }
+        return false;
     }
 
     /// <summary>Returns a snapshot of all non-expired registrations.</summary>
     public List<NetBiosNameRegistration> GetAll()
     {
-        DateTimeOffset now = DateTimeOffset.UtcNow;
+        long nowMs = Environment.TickCount64;
         var result = new List<NetBiosNameRegistration>();
         foreach (KeyValuePair<NetBiosName, RecordState> kvp in _table)
         {
-            lock (kvp.Value.Sync)
-            {
-                if (kvp.Value.ExpiresAt <= now || kvp.Value.Addresses.Count == 0) continue;
-                result.Add(new NetBiosNameRegistration(kvp.Key, kvp.Value.IsGroup, [.. kvp.Value.Addresses], kvp.Value.ExpiresAt));
-            }
+            RecordSnapshot snap = kvp.Value.Current;
+            if (snap.ExpiresAtMs <= nowMs || snap.Addresses.Length == 0) continue;
+            result.Add(new NetBiosNameRegistration(kvp.Key, snap.IsGroup, snap.Addresses, snap.ExpiresAtUtc));
         }
         return result;
     }
 
+    [SkipLocalsInit]
     public ValueTask<int> HandleAsync(NetBiosRequestContext context, Memory<byte> request, Memory<byte> response, CancellationToken cancellationToken)
     {
         ReadOnlySpan<byte> req = request.Span;
         if (!NetBiosHeader.TryRead(req, out NetBiosHeader header) || header.IsResponse || header.QuestionCount == 0)
             return ValueTask.FromResult(0);
 
+        // Zero-allocation, lock-free fast path for unscoped NB Name Queries (99%+ of LAN traffic).
+        if (header.Opcode == NetBiosOpcode.Query
+            && req.Length >= 50
+            && req[12] == NetBiosConstants.EncodedNameLength
+            && req[45] == 0
+            && (NetBiosRecordType)BinaryPrimitives.ReadUInt16BigEndian(req.Slice(46)) == NetBiosRecordType.NB)
+        {
+            return ValueTask.FromResult(HandleUnscopedNameQueryFast(header, req, response.Span));
+        }
+
         int offset = NetBiosConstants.HeaderSize;
         if (!NetBiosName.TryReadWire(req, ref offset, out NetBiosName qname) || offset + 4 > req.Length)
             return ValueTask.FromResult(0);
 
-        var qtype = (NetBiosRecordType)System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(req.Slice(offset));
+        var qtype = (NetBiosRecordType)BinaryPrimitives.ReadUInt16BigEndian(req.Slice(offset));
         offset += 4;
 
         switch (header.Opcode)
@@ -387,6 +497,36 @@ public sealed class InMemoryNetBiosNameTable : INetBiosRequestHandler
         }
     }
 
+    [SkipLocalsInit]
+    private int HandleUnscopedNameQueryFast(NetBiosHeader header, ReadOnlySpan<byte> req, Span<byte> response)
+    {
+        Span<byte> raw16 = stackalloc byte[NetBiosConstants.RawNameLength];
+        if (!NetBiosName.TryDecodeFirstLevel(req.Slice(13, NetBiosConstants.EncodedNameLength), raw16))
+            return 0;
+
+        NetBiosRaw16Key key = NetBiosRaw16Key.FromCanonicalized(raw16);
+        ReadOnlySpan<byte> wireName = req.Slice(12, 34);
+
+        if (_unscopedTable.TryGetValue(key, out RecordState? state))
+        {
+            RecordSnapshot snap = state.Current;
+            long nowMs = Environment.TickCount64;
+            if (snap.ExpiresAtMs > nowMs && snap.Addresses.Length > 0)
+            {
+                uint ttl = snap.ExpiresAtMs == long.MaxValue
+                    ? NetBiosConstants.DefaultTtl
+                    : (uint)Math.Clamp((snap.ExpiresAtMs - nowMs) / 1000L, 1, uint.MaxValue);
+                return NetBiosWire.WritePositiveQueryResponseRawName(response, header.TransactionId, wireName, snap.Addresses, ttl, header.RecursionDesired);
+            }
+            _unscopedTable.TryRemove(key, out _);
+        }
+
+        if (header.IsBroadcast && !AnswerNegativeOnBroadcast)
+            return 0;
+
+        return NetBiosWire.WriteNegativeQueryResponseRawName(response, header.TransactionId, wireName, NetBiosResponseCode.NameError, header.RecursionDesired);
+    }
+
     private int HandleNameQuery(NetBiosHeader header, NetBiosName qname, Span<byte> response)
     {
         if (TryResolve(qname, out NetBiosAddressEntry[] addresses, out uint ttl))
@@ -410,7 +550,7 @@ public sealed class InMemoryNetBiosNameTable : INetBiosRequestHandler
             ushort flags = NetBiosNodeNameEntry.MakeFlags(reg.IsGroup, nt, active: true);
             entries.Add(new NetBiosNodeNameEntry(reg.Name.Name, reg.Name.Suffix, flags));
         }
-        return NetBiosWire.WriteNodeStatusResponse(response, header.TransactionId, qname, entries.ToArray(), UnitId);
+        return NetBiosWire.WriteNodeStatusResponse(response, header.TransactionId, qname, CollectionsMarshal.AsSpan(entries), UnitId);
     }
 
     private int HandleRegistration(NetBiosRequestContext context, NetBiosHeader header, NetBiosName qname, ReadOnlySpan<byte> req, int offset, Span<byte> response)
@@ -422,23 +562,25 @@ public sealed class InMemoryNetBiosNameTable : INetBiosRequestHandler
             return header.IsBroadcast ? 0 : NetBiosWire.WriteOperationResponse(response, header.TransactionId, header.Opcode, qname, NetBiosResponseCode.FormatError);
 
         uint effectiveTtl = ttl == 0 ? NetBiosConstants.DefaultTtl : ttl;
-        DateTimeOffset expires = DateTimeOffset.UtcNow.AddSeconds(effectiveTtl);
+        (long expMs, DateTimeOffset expUtc) = ComputeExpiry(effectiveTtl);
         bool allowMultiple = entry.IsGroup || header.Opcode == NetBiosOpcode.MultiHomedRegistration;
 
-        RecordState state = _table.GetOrAdd(qname, _ => new RecordState());
+        RecordState state = GetOrAddState(qname);
         NetBiosResponseCode rcode = NetBiosResponseCode.NoError;
         NetBiosAddressEntry? replyEntry = entry;
 
         lock (state.Sync)
         {
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            if (state.ExpiresAt <= now) state.Addresses.Clear();
+            long nowMs = Environment.TickCount64;
+            if (state.ExpiresAtMs <= nowMs) state.Addresses.Clear();
 
             if (state.Addresses.Count == 0)
             {
                 state.IsGroup = entry.IsGroup;
                 state.Addresses.Add(entry);
-                state.ExpiresAt = expires;
+                state.ExpiresAtMs = expMs;
+                state.ExpiresAtUtc = expUtc;
+                state.PublishLocked();
             }
             else if (state.IsGroup != entry.IsGroup)
             {
@@ -449,15 +591,18 @@ public sealed class InMemoryNetBiosNameTable : INetBiosRequestHandler
             {
                 if (!state.Addresses.Exists(e => e.IPv4BigEndian == entry.IPv4BigEndian))
                     state.Addresses.Add(entry);
-                state.ExpiresAt = expires;
+                state.ExpiresAtMs = expMs;
+                state.ExpiresAtUtc = expUtc;
+                state.PublishLocked();
             }
             else if (state.Addresses.Exists(e => e.IPv4BigEndian == entry.IPv4BigEndian))
             {
-                state.ExpiresAt = expires;
+                state.ExpiresAtMs = expMs;
+                state.ExpiresAtUtc = expUtc;
+                state.PublishLocked();
             }
             else
             {
-                // Unique name already owned by another IPv4 address.
                 rcode = NetBiosResponseCode.ActiveError;
                 replyEntry = state.Addresses[0];
             }
@@ -466,7 +611,6 @@ public sealed class InMemoryNetBiosNameTable : INetBiosRequestHandler
         if (rcode == NetBiosResponseCode.NoError)
             NameRegistered?.Invoke(qname, entry, context.RemoteEndPoint);
 
-        // On broadcast registrations, RFC 1002 nodes only reply if there is a conflict.
         if (header.IsBroadcast && rcode == NetBiosResponseCode.NoError)
             return 0;
 
@@ -489,7 +633,8 @@ public sealed class InMemoryNetBiosNameTable : INetBiosRequestHandler
                 if (state.Addresses.RemoveAll(e => e.IPv4BigEndian == entry.IPv4BigEndian) > 0)
                 {
                     rcode = NetBiosResponseCode.NoError;
-                    if (state.Addresses.Count == 0) _table.TryRemove(qname, out _);
+                    state.PublishLocked();
+                    if (state.Addresses.Count == 0) RemoveState(qname);
                 }
             }
         }

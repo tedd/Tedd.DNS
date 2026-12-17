@@ -129,9 +129,9 @@ public sealed class NetBiosClient : IAsyncDisposable, IDisposable
                 {
                     return await pending.Completion.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !_disposeCts.IsCancellationRequested && attempt + 1 < attempts)
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !_disposeCts.IsCancellationRequested)
                 {
-                    // Retry on per-attempt timeout.
+                    // Retry on per-attempt timeout, or fall through to TimeoutException after the last attempt.
                 }
             }
             throw new TimeoutException($"NetBIOS Name Service request to {dest} timed out after {attempts} attempt(s).");
