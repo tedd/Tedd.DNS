@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Tedd.DNS.NetBios</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+    <PackageId>Tedd.DNS.NetBios</PackageId>
+    <PackageTags>$(PackageTags);netbios;nbns;nbstat;wins;rfc1001;rfc1002;lan-discovery</PackageTags>
+    <Description>High-performance asynchronous NetBIOS Name Service (NBNS / NBSTAT, RFC 1001/1002) client and server library for .NET with span-based wire parsing, name registration, node status queries, and an in-memory name table.</Description>
+  </PropertyGroup>
+</Project>
