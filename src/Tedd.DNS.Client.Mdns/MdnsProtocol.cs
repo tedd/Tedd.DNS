@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Runtime.CompilerServices;
 
@@ -69,11 +70,20 @@ public static class MdnsProtocol
     [SkipLocalsInit]
     public static int WriteQuery(Span<byte> destination, DnsName name, DnsRecordType type, bool unicastResponse = false, DnsClass cls = DnsClass.IN)
     {
-        DnsClass qclass = unicastResponse ? WithUnicastResponse(cls) : StripClassFlags(cls);
-        var writer = new DnsMessageWriter(destination, id: 0, rawFlags: 0);
-        if (!writer.TryAddQuestion(name, type, qclass))
+        ReadOnlySpan<byte> wire = name.Wire;
+        int totalLength = DnsHeader.Size + wire.Length + 4;
+        if (destination.Length < totalLength)
             throw new ArgumentException("The destination buffer is too small for the mDNS query.", nameof(destination));
-        return writer.Complete();
+
+        // RFC 6762 §18: ID = 0, Flags = 0, QDCOUNT = 1, ANCOUNT = NSCOUNT = ARCOUNT = 0.
+        destination[..DnsHeader.Size].Clear();
+        BinaryPrimitives.WriteUInt16BigEndian(destination[4..], 1);
+        wire.CopyTo(destination[DnsHeader.Size..]);
+        int trailer = DnsHeader.Size + wire.Length;
+        BinaryPrimitives.WriteUInt16BigEndian(destination[trailer..], (ushort)type);
+        ushort qclass = unicastResponse ? (ushort)((ushort)cls | UnicastResponseBit) : (ushort)((ushort)cls & ClassMask);
+        BinaryPrimitives.WriteUInt16BigEndian(destination[(trailer + 2)..], qclass);
+        return totalLength;
     }
 
     /// <summary>
