@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Tedd.DNS.Server.Mdns</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+    <PackageId>Tedd.DNS.Server.Mdns</PackageId>
+    <Description>Low-level, high-performance Multicast DNS (mDNS, RFC 6762) and DNS-SD (RFC 6763) responder/server for Tedd.DNS.Server.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Tedd.DNS.Server\Tedd.DNS.Server.csproj" />
+  </ItemGroup>
+</Project>
