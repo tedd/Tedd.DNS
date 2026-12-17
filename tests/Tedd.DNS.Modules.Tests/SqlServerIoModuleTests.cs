@@ -53,7 +53,7 @@ public sealed class SqlServerIoModuleTests : IoModuleContractTests
     protected override async ValueTask<string> CreateStoreAsync()
     {
         if (s_connectionString is null) Assert.Inconclusive(s_unavailable ?? "SQL Server LocalDB is not available.");
-        await ExecuteAsync(s_connectionString, "DROP TABLE IF EXISTS dns_config, dns_script, dns_kv, dns_list, dns_sync, dns_querylog, dns_cache", Cancellation);
+        await ExecuteAsync(s_connectionString, "DROP TABLE IF EXISTS dns_config, dns_script, dns_store, dns_kv, dns_list, dns_sync, dns_querylog, dns_cache", Cancellation);
         return s_connectionString;
     }
 
@@ -77,8 +77,8 @@ public sealed class SqlServerIoModuleTests : IoModuleContractTests
         command.CommandText = """
             SELECT COUNT(*) FROM sys.columns c JOIN sys.tables t ON t.object_id = c.object_id
             WHERE t.name LIKE 'dns[_]%' AND c.collation_name = 'Latin1_General_100_BIN2'
-              AND t.name + '.' + c.name IN ('dns_config.k', 'dns_script.name', 'dns_kv.store', 'dns_kv.k', 'dns_list.store', 'dns_list.v', 'dns_sync.name')
+              AND t.name + '.' + c.name IN ('dns_config.k', 'dns_script.name', 'dns_store.name', 'dns_kv.k', 'dns_list.v', 'dns_sync.name')
             """;
-        Assert.AreEqual(7, (int)(await command.ExecuteScalarAsync(Cancellation))!);
+        Assert.AreEqual(6, (int)(await command.ExecuteScalarAsync(Cancellation))!);
     }
 }

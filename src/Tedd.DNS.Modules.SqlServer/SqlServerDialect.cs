@@ -27,6 +27,7 @@ internal sealed class SqlServerDialect : SqlDialect
         SqlColumnType.Identity => "BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY",
         SqlColumnType.Name => $"NVARCHAR({column.Length}) COLLATE {BinaryCollation}",
         SqlColumnType.BinaryText => $"NVARCHAR(MAX) COLLATE {BinaryCollation}",
+        SqlColumnType.BinaryKey => $"VARBINARY({column.Length})",
         SqlColumnType.Blob => "VARBINARY(MAX)",
         SqlColumnType.Int32 => "INT",
         SqlColumnType.Int64 => "BIGINT",
@@ -73,9 +74,10 @@ internal sealed class SqlServerDialect : SqlDialect
         return sql.ToString();
     }
 
-    public override string Upsert(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, IReadOnlyList<string> keyColumns, int rows)
+    public override string Upsert(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, IReadOnlyList<SqlColumn> keyColumns, int rows)
     {
         string[] columns = [.. sharedColumns, .. rowColumns];
+        string[] keyNames = [.. keyColumns.Select(static k => k.Name)];
         StringBuilder sql = new();
         // HOLDLOCK keeps the key range locked between the search and the insert.
         sql.Append("MERGE ").Append(QuoteIdentifier(table)).Append(" WITH (HOLDLOCK) AS t USING (VALUES ");
@@ -86,12 +88,13 @@ internal sealed class SqlServerDialect : SqlDialect
         for (int i = 0; i < keyColumns.Count; i++)
         {
             if (i > 0) sql.Append(" AND ");
-            // The key columns are name columns. The explicit collation keeps the comparison binary, whatever collation the
-            // database gives to the values of the source.
-            sql.Append("t.").Append(QuoteIdentifier(keyColumns[i])).Append(" = s.").Append(QuoteIdentifier(keyColumns[i])).Append(" COLLATE ").Append(BinaryCollation);
+            sql.Append("t.").Append(QuoteIdentifier(keyColumns[i].Name)).Append(" = s.").Append(QuoteIdentifier(keyColumns[i].Name));
+            // For text key columns, the explicit collation keeps the comparison binary, whatever collation the database gives to the source.
+            if (keyColumns[i].Type is SqlColumnType.Name or SqlColumnType.BinaryText)
+                sql.Append(" COLLATE ").Append(BinaryCollation);
         }
         bool first = true;
-        foreach (string column in columns.Except(keyColumns))
+        foreach (string column in columns.Except(keyNames))
         {
             sql.Append(first ? " WHEN MATCHED THEN UPDATE SET " : ", ");
             first = false;

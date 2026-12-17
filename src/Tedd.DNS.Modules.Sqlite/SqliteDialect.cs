@@ -21,7 +21,7 @@ internal sealed class SqliteDialect : SqlDialect
     protected override string ColumnType(SqlColumn column) => column.Type switch
     {
         SqlColumnType.Identity => "INTEGER PRIMARY KEY AUTOINCREMENT",
-        SqlColumnType.Blob => "BLOB",
+        SqlColumnType.BinaryKey or SqlColumnType.Blob => "BLOB",
         SqlColumnType.Int32 or SqlColumnType.Int64 or SqlColumnType.Boolean => "INTEGER",
         _ => "TEXT",
     };
@@ -43,6 +43,6 @@ internal sealed class SqliteDialect : SqlDialect
         return statements;
     }
 
-    public override string Upsert(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, IReadOnlyList<string> keyColumns, int rows) =>
+    public override string Upsert(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, IReadOnlyList<SqlColumn> keyColumns, int rows) =>
         UpsertOnConflict(table, sharedColumns, rowColumns, keyColumns, rows);
 }

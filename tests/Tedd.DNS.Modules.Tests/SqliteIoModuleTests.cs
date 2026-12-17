@@ -89,4 +89,60 @@ public sealed class SqliteIoModuleTests : IoModuleContractTests
         await Assert.ThrowsAsync<ArgumentException>(() => module.InitializeAsync("Data Source=x;Mode=Memory;Cache=Shared", Cancellation).AsTask());
         await Assert.ThrowsAsync<InvalidOperationException>(() => module.GetConfigAsync(Cancellation).AsTask());
     }
+
+    [TestMethod]
+    public async Task InitializeAsync_UpgradesLegacySchema_PreservingData()
+    {
+        Directory.CreateDirectory(Root);
+        string file = Path.Combine(Root, "legacy-" + Guid.NewGuid().ToString("N") + ".db");
+        try
+        {
+            // Seed a database using the pre-normalized schema (text store columns and text dns_cache.v).
+            await using (SqliteConnection conn = new(new SqliteConnectionStringBuilder { DataSource = file, Pooling = false }.ToString()))
+            {
+                await conn.OpenAsync(Cancellation);
+                await using SqliteCommand cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    CREATE TABLE "dns_kv" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "store" TEXT NOT NULL, "k" TEXT NOT NULL, "v" TEXT NOT NULL);
+                    CREATE UNIQUE INDEX "ux_dns_kv" ON "dns_kv" ("store", "k");
+                    CREATE TABLE "dns_list" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "store" TEXT NOT NULL, "v" TEXT NOT NULL);
+                    CREATE INDEX "ix_dns_list" ON "dns_list" ("store", "id");
+                    CREATE TABLE "dns_cache" ("store" TEXT NOT NULL, "k" TEXT NOT NULL, "stored_at" INTEGER NOT NULL, "expires_at" INTEGER NOT NULL, "v" TEXT NOT NULL, "version" INTEGER NOT NULL, CONSTRAINT "pk_dns_cache" PRIMARY KEY ("store", "k"));
+                    INSERT INTO "dns_kv" ("store", "k", "v") VALUES ('ui.lists', 'a', '1'), ('ui.lists', 'b', '2'), ('ui.groups', 'default', 'g');
+                    INSERT INTO "dns_list" ("store", "v") VALUES ('rt.block', 'first.test'), ('rt.block', 'second.test'), ('rt.allow', 'ok.test');
+                    INSERT INTO "dns_cache" ("store", "k", "stored_at", "expires_at", "v", "version") VALUES ('forward', 'AA==', 1000, 2000, 'AAEC', 1);
+                    """;
+                await cmd.ExecuteNonQueryAsync(Cancellation);
+            }
+
+            await using (SqliteIoModule module = new())
+            {
+                await module.InitializeAsync(file, Cancellation);
+                // Calling InitializeAsync a second time must be a safe no-op.
+                await module.InitializeAsync(file, Cancellation);
+
+                CollectionAssert.AreEqual(new[] { "ui.groups", "ui.lists" }, (await module.GetKeyValueStoresAsync(Cancellation)).ToArray());
+                CollectionAssert.AreEqual(new[] { ("a", "1"), ("b", "2") }, (await module.GetKeyValuesAsync("ui.lists", Cancellation)).Select(e => (e.Key, e.Value)).ToArray());
+                Assert.AreEqual("g", await module.GetValueAsync("ui.groups", "default", Cancellation));
+
+                CollectionAssert.AreEqual(new[] { "rt.allow", "rt.block" }, (await module.GetListStoresAsync(Cancellation)).ToArray());
+                CollectionAssert.AreEqual(new[] { "first.test", "second.test" }, (await module.GetListAsync("rt.block", Cancellation)).Select(e => e.Value).ToArray());
+                CollectionAssert.AreEqual(new[] { "ok.test" }, (await module.GetListAsync("rt.allow", Cancellation)).Select(e => e.Value).ToArray());
+
+                // Legacy cache rows were dropped and the table now stores binary keys and responses.
+                Assert.IsEmpty(await module.ReadCacheAsync(0, Cancellation));
+                byte[] key = [0x03, (byte)'m', (byte)'c', (byte)'r', 0x00, 0x00, 0x01, 0x00, 0x01, 0x04];
+                byte[] wire = [0xDE, 0xAD, 0xBE, 0xEF];
+                await module.WriteCacheAsync([new DnsCacheRow("forward", key, 1000, 2000, wire)], Cancellation);
+                DnsCacheRow row = (await module.ReadCacheAsync(0, Cancellation)).Single();
+                Assert.AreEqual("forward", row.Cache);
+                CollectionAssert.AreEqual(key, row.Key);
+                CollectionAssert.AreEqual(wire, row.Response);
+            }
+        }
+        finally
+        {
+            DeleteDatabase(file);
+        }
+    }
 }

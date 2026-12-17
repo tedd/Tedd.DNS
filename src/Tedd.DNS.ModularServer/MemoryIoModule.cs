@@ -16,7 +16,7 @@ public sealed class MemoryIoModule : IDnsIoModule, IDnsCacheStore
     private readonly Dictionary<string, List<ListEntry>> _lists = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _tokens = new(StringComparer.Ordinal);
     private readonly List<QueryLogBatch> _log = [];
-    private readonly Dictionary<(string Cache, string Key), DnsCacheRow> _cache = [];
+    private readonly Dictionary<(string Cache, byte[] Key), DnsCacheRow> _cache = new(CacheKeyComparer.Instance);
     private long _nextId;
 
     public string Name => "memory";
@@ -311,7 +311,7 @@ public sealed class MemoryIoModule : IDnsIoModule, IDnsCacheStore
         foreach (DnsCacheRow row in rows)
         {
             DnsStoreNames.Validate(row.Cache);
-            DnsStoreNames.ValidateKey(row.Key);
+            DnsStoreNames.ValidateBinaryKey(row.Key);
             ArgumentNullException.ThrowIfNull(row.Response);
         }
         lock (_lock)
@@ -327,14 +327,14 @@ public sealed class MemoryIoModule : IDnsIoModule, IDnsCacheStore
         lock (_lock) return new([.. _cache.Values.Where(r => r.Version > afterVersion).OrderBy(r => r.Version)]);
     }
 
-    public ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<string>? keys, CancellationToken cancellationToken = default)
+    public ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<byte[]>? keys, CancellationToken cancellationToken = default)
     {
         DnsStoreNames.Validate(cache);
         lock (_lock)
         {
-            if (keys is not null) return new(keys.Distinct(StringComparer.Ordinal).Count(k => _cache.Remove((cache, k))));
+            if (keys is not null) return new(keys.Distinct(ByteArrayComparer.Instance).Count(k => _cache.Remove((cache, k))));
             int removed = 0;
-            foreach ((string, string) key in _cache.Keys.Where(k => k.Cache == cache).ToArray())
+            foreach ((string, byte[]) key in _cache.Keys.Where(k => k.Cache == cache).ToArray())
                 if (_cache.Remove(key)) removed++;
             return new(removed);
         }
@@ -345,11 +345,32 @@ public sealed class MemoryIoModule : IDnsIoModule, IDnsCacheStore
         lock (_lock)
         {
             long removed = 0;
-            foreach (KeyValuePair<(string, string), DnsCacheRow> pair in _cache.Where(p => p.Value.ExpiresAt < expiredBefore).ToArray())
+            foreach (KeyValuePair<(string, byte[]), DnsCacheRow> pair in _cache.Where(p => p.Value.ExpiresAt < expiredBefore).ToArray())
                 if (_cache.Remove(pair.Key)) removed++;
             return new(removed);
         }
     }
 
     public ValueTask DisposeAsync() => default;
+
+    private sealed class ByteArrayComparer : IEqualityComparer<byte[]>
+    {
+        public static readonly ByteArrayComparer Instance = new();
+        public bool Equals(byte[]? x, byte[]? y) => ReferenceEquals(x, y) || (x is not null && y is not null && x.AsSpan().SequenceEqual(y));
+        public int GetHashCode(byte[] obj) { HashCode hc = default; hc.AddBytes(obj); return hc.ToHashCode(); }
+    }
+
+    private sealed class CacheKeyComparer : IEqualityComparer<(string Cache, byte[] Key)>
+    {
+        public static readonly CacheKeyComparer Instance = new();
+        public bool Equals((string Cache, byte[] Key) x, (string Cache, byte[] Key) y) =>
+            StringComparer.Ordinal.Equals(x.Cache, y.Cache) && ByteArrayComparer.Instance.Equals(x.Key, y.Key);
+        public int GetHashCode((string Cache, byte[] Key) obj)
+        {
+            HashCode hc = default;
+            hc.Add(obj.Cache, StringComparer.Ordinal);
+            hc.AddBytes(obj.Key);
+            return hc.ToHashCode();
+        }
+    }
 }

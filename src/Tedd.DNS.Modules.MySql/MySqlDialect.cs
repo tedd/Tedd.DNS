@@ -25,6 +25,7 @@ internal sealed class MySqlDialect : SqlDialect
     {
         SqlColumnType.Identity => "BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY",
         SqlColumnType.Name => $"VARCHAR({column.Length}) {BinaryText}",
+        SqlColumnType.BinaryKey => $"VARBINARY({column.Length})",
         SqlColumnType.Blob => "LONGBLOB",
         SqlColumnType.Int32 => "INT",
         SqlColumnType.Int64 => "BIGINT",
@@ -47,15 +48,16 @@ internal sealed class MySqlDialect : SqlDialect
         return [sql.Append(") ENGINE=InnoDB").ToString()];
     }
 
-    public override string Upsert(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, IReadOnlyList<string> keyColumns, int rows)
+    public override string Upsert(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, IReadOnlyList<SqlColumn> keyColumns, int rows)
     {
+        string[] keyNames = [.. keyColumns.Select(static k => k.Name)];
         StringBuilder sql = new();
         AppendInsertHead(sql, table, sharedColumns, rowColumns);
         sql.Append(" VALUES ");
         AppendRows(sql, sharedColumns, rowColumns, rows, null);
         sql.Append(" ON DUPLICATE KEY UPDATE ");
         bool first = true;
-        foreach (string column in sharedColumns.Concat(rowColumns).Except(keyColumns))
+        foreach (string column in sharedColumns.Concat(rowColumns).Except(keyNames))
         {
             if (!first) sql.Append(", ");
             first = false;

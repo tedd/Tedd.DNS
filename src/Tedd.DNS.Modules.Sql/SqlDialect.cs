@@ -14,6 +14,8 @@ public enum SqlColumnType
     Text,
     /// <summary>Text without a length limit with a binary (case-sensitive) comparison.</summary>
     BinaryText,
+    /// <summary>Octets of at most <see cref="SqlColumn.Length"/> bytes, usable in a primary key or index.</summary>
+    BinaryKey,
     /// <summary>Octets without a length limit.</summary>
     Blob,
     /// <summary>A 32-bit integer.</summary>
@@ -27,7 +29,7 @@ public enum SqlColumnType
 }
 
 /// <summary>A column of a storage table. All columns are NOT NULL.</summary>
-/// <param name="Length">The maximum number of characters of a <see cref="SqlColumnType.Name"/> column.</param>
+/// <param name="Length">The maximum length of a <see cref="SqlColumnType.Name"/> (characters) or <see cref="SqlColumnType.BinaryKey"/> (octets) column.</param>
 public sealed record SqlColumn(string Name, SqlColumnType Type, int Length = 0);
 
 /// <summary>An index of a storage table.</summary>
@@ -106,23 +108,24 @@ public abstract partial class SqlDialect
     /// A statement that inserts rows, and replaces the other columns of a row that has the same values in the key columns.
     /// The rows of one statement must have different keys.
     /// </summary>
-    /// <param name="keyColumns">The columns of the primary key or of a unique index. All of them are <see cref="SqlColumnType.Name"/> columns.</param>
-    public abstract string Upsert(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, IReadOnlyList<string> keyColumns, int rows);
+    /// <param name="keyColumns">The columns of the primary key or of a unique index.</param>
+    public abstract string Upsert(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, IReadOnlyList<SqlColumn> keyColumns, int rows);
 
     /// <summary>
     /// An upsert in the syntax of SQLite and PostgreSQL: <c>INSERT ... ON CONFLICT (keys) DO UPDATE SET column = excluded.column</c>.
     /// </summary>
-    protected string UpsertOnConflict(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, IReadOnlyList<string> keyColumns, int rows)
+    protected string UpsertOnConflict(string table, IReadOnlyList<string> sharedColumns, IReadOnlyList<string> rowColumns, IReadOnlyList<SqlColumn> keyColumns, int rows)
     {
+        string[] keyNames = [.. keyColumns.Select(static k => k.Name)];
         StringBuilder sql = new();
         AppendInsertHead(sql, table, sharedColumns, rowColumns);
         sql.Append(" VALUES ");
         AppendRows(sql, sharedColumns, rowColumns, rows, null);
         sql.Append(" ON CONFLICT (");
-        AppendColumns(sql, keyColumns);
+        AppendColumns(sql, keyNames);
         sql.Append(") DO UPDATE SET ");
         bool first = true;
-        foreach (string column in sharedColumns.Concat(rowColumns).Except(keyColumns))
+        foreach (string column in sharedColumns.Concat(rowColumns).Except(keyNames))
         {
             if (!first) sql.Append(", ");
             first = false;

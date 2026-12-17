@@ -37,12 +37,12 @@ internal sealed class CacheSharing : IAsyncDisposable
     private readonly Dictionary<string, CachingDnsClient> _caches = new(StringComparer.Ordinal);
     /// <summary>For each cache: responses stored before this time (Unix milliseconds) are not read, because a flush of all answers removed them.</summary>
     private readonly ConcurrentDictionary<string, long> _floors = new(StringComparer.Ordinal);
-    private readonly ConcurrentQueue<(string Cache, string[]? Keys)> _deletes = new();
+    private readonly ConcurrentQueue<(string Cache, byte[][]? Keys)> _deletes = new();
     private readonly SemaphoreSlim _ioLock = new(1, 1);
     private readonly SemaphoreSlim _signal = new(0, 1);
     private readonly CancellationTokenSource _stop = new();
     /// <summary>The rows of the changed responses that are not written yet, one for each cache and key. Only the writer uses it.</summary>
-    private readonly Dictionary<(string Cache, string Key), DnsCacheRow> _pending = [];
+    private readonly Dictionary<(string Cache, byte[] Key), DnsCacheRow> _pending = new(CacheKeyComparer.Instance);
     private Task? _loop;
     private long _readVersion;
     private long _nextPurge;
@@ -101,7 +101,7 @@ internal sealed class CacheSharing : IAsyncDisposable
         }
         var keys = new List<byte[]>();
         int removed = cache.Remove(pattern, keys);
-        if (keys.Count != 0) _deletes.Enqueue((name, [.. keys.Select(Convert.ToBase64String)]));
+        if (keys.Count != 0) _deletes.Enqueue((name, [.. keys]));
         return removed;
     }
 
@@ -142,17 +142,17 @@ internal sealed class CacheSharing : IAsyncDisposable
         await _ioLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            while (_deletes.TryPeek(out (string Cache, string[]? Keys) delete))
+            while (_deletes.TryPeek(out (string Cache, byte[][]? Keys) delete))
             {
                 await _store.DeleteCacheAsync(delete.Cache, delete.Keys, cancellationToken).ConfigureAwait(false);
                 _deletes.TryDequeue(out _);
                 // A row that waits from a failed write must not bring a removed response back.
                 if (delete.Keys is null)
                 {
-                    foreach ((string, string) key in _pending.Keys.Where(k => k.Cache == delete.Cache).ToArray()) _pending.Remove(key);
+                    foreach ((string, byte[]) key in _pending.Keys.Where(k => k.Cache == delete.Cache).ToArray()) _pending.Remove(key);
                 }
                 else
-                    foreach (string key in delete.Keys) _pending.Remove((delete.Cache, key));
+                    foreach (byte[] key in delete.Keys) _pending.Remove((delete.Cache, key));
             }
 
             KeyValuePair<string, CachingDnsClient>[] caches;
@@ -166,8 +166,7 @@ internal sealed class CacheSharing : IAsyncDisposable
                 cache.TakeChanges(changes);
                 foreach (DnsCachedResponse change in changes)
                 {
-                    string key = Convert.ToBase64String(change.Key);
-                    _pending[(name, key)] = new DnsCacheRow(name, key, change.StoredAt, change.ExpiresAt, Convert.ToBase64String(change.Response));
+                    _pending[(name, change.Key)] = new DnsCacheRow(name, change.Key, change.StoredAt, change.ExpiresAt, change.Response);
                 }
             }
             if (_pending.Count > MaxPending)
@@ -223,17 +222,7 @@ internal sealed class CacheSharing : IAsyncDisposable
                     last = Math.Max(last, row.Version);
                     if (!caches.TryGetValue(row.Cache, out CachingDnsClient? cache)) continue;
                     if (_floors.TryGetValue(row.Cache, out long floor) && row.StoredAt < floor) continue;
-                    byte[] key, response;
-                    try
-                    {
-                        key = Convert.FromBase64String(row.Key);
-                        response = Convert.FromBase64String(row.Response);
-                    }
-                    catch (FormatException)
-                    {
-                        continue;
-                    }
-                    if (cache.Import(new DnsCachedResponse(key, response, row.StoredAt, row.ExpiresAt))) added++;
+                    if (cache.Import(new DnsCachedResponse(row.Key, row.Response, row.StoredAt, row.ExpiresAt))) added++;
                 }
                 Interlocked.Add(ref _read, rows.Count);
                 Volatile.Write(ref _readVersion, last);
@@ -275,4 +264,20 @@ internal sealed class CacheSharing : IAsyncDisposable
     }
 
     public async ValueTask DisposeAsync() => await StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+    private sealed class CacheKeyComparer : IEqualityComparer<(string Cache, byte[] Key)>
+    {
+        public static readonly CacheKeyComparer Instance = new();
+
+        public bool Equals((string Cache, byte[] Key) x, (string Cache, byte[] Key) y) =>
+            StringComparer.Ordinal.Equals(x.Cache, y.Cache) && x.Key.AsSpan().SequenceEqual(y.Key);
+
+        public int GetHashCode((string Cache, byte[] Key) obj)
+        {
+            HashCode hc = default;
+            hc.Add(obj.Cache, StringComparer.Ordinal);
+            hc.AddBytes(obj.Key);
+            return hc.ToHashCode();
+        }
+    }
 }

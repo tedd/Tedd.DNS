@@ -207,7 +207,7 @@ public sealed class CacheSharingTests
             Interlocked.Decrement(ref WriteFailures) >= 0 ? throw new IOException("The cache store failed.") : inner.WriteCacheAsync(rows, cancellationToken);
         public ValueTask<IReadOnlyList<DnsCacheRow>> ReadCacheAsync(long afterVersion, CancellationToken cancellationToken = default) =>
             FailReads ? throw new IOException("The cache store failed.") : inner.ReadCacheAsync(afterVersion, cancellationToken);
-        public ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<string>? keys, CancellationToken cancellationToken = default) => inner.DeleteCacheAsync(cache, keys, cancellationToken);
+        public ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<byte[]>? keys, CancellationToken cancellationToken = default) => inner.DeleteCacheAsync(cache, keys, cancellationToken);
         public ValueTask<long> PurgeCacheAsync(long expiredBefore, CancellationToken cancellationToken = default) => inner.PurgeCacheAsync(expiredBefore, cancellationToken);
     }
 }

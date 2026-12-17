@@ -168,12 +168,12 @@ public interface IDnsIoModule : IAsyncDisposable
 
 /// <summary>One cached DNS response in the shared response cache of <see cref="IDnsCacheStore"/>.</summary>
 /// <param name="Cache">The cache that the response belongs to, for example "forward". A valid store name.</param>
-/// <param name="Key">The cache key as text (Base64): question name, type, class, and flags. Case-sensitive.</param>
+/// <param name="Key">The cache key in binary form: wire-format lower-case question name, type, class, and flags.</param>
 /// <param name="StoredAt">The time the response was received, in Unix milliseconds.</param>
 /// <param name="ExpiresAt">The time the response expires, in Unix milliseconds.</param>
-/// <param name="Response">The response message as text (Base64).</param>
+/// <param name="Response">The response message in DNS wire format.</param>
 /// <param name="Version">The version of the <see cref="DnsSyncTokens.Cache"/> token of the write that stored the row. The module sets it.</param>
-public readonly record struct DnsCacheRow(string Cache, string Key, long StoredAt, long ExpiresAt, string Response, long Version = 0);
+public readonly record struct DnsCacheRow(string Cache, byte[] Key, long StoredAt, long ExpiresAt, byte[] Response, long Version = 0);
 
 /// <summary>
 /// A shared store for the response cache of the servers of a cluster. A storage module that implements this interface in
@@ -205,7 +205,7 @@ public interface IDnsCacheStore
     /// <summary>Deletes rows of one cache. The token keeps its version.</summary>
     /// <param name="keys">The keys to delete, or null for all rows of the cache.</param>
     /// <returns>The number of deleted rows.</returns>
-    ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<string>? keys, CancellationToken cancellationToken = default);
+    ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<byte[]>? keys, CancellationToken cancellationToken = default);
 
     /// <summary>Deletes the rows that expired before <paramref name="expiredBefore"/> (Unix milliseconds). The token keeps its version.</summary>
     /// <returns>The number of deleted rows.</returns>
@@ -245,6 +245,14 @@ public static class DnsStoreNames
         if (key.Length is 0 or > MaxKeyLength) throw new ArgumentException($"A key must have 1 to {MaxKeyLength} characters.");
         foreach (char c in key)
             if (char.IsControl(c)) throw new ArgumentException("A key must not contain control characters.");
+        return key;
+    }
+
+    /// <summary>Throws for a binary key that is empty or too long.</summary>
+    public static byte[] ValidateBinaryKey(byte[] key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        if (key.Length is 0 or > MaxKeyLength) throw new ArgumentException($"A key must have 1 to {MaxKeyLength} octets.");
         return key;
     }
 

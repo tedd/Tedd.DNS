@@ -13,7 +13,8 @@ namespace Tedd.DNS.Modules.Sql;
 /// </summary>
 /// <remarks>
 /// <para>Tables: <c>dns_config(k, v)</c>, <c>dns_script(name, code, enabled, sort_order, read_only, modified)</c>,
-/// <c>dns_kv(id, store, k, v)</c>, <c>dns_list(id, store, v)</c>, <c>dns_sync(name, version)</c>, and
+/// <c>dns_store(id, name)</c>, <c>dns_kv(id, store_id, k, v)</c>, <c>dns_list(id, store_id, v)</c>,
+/// <c>dns_sync(name, version)</c>, <c>dns_cache(store_id, k, stored_at, expires_at, v, version)</c>, and
 /// <c>dns_querylog(id, written_at, records, data)</c>.</para>
 /// <para>Each operation takes one connection from the pool of the driver. Each change runs in one transaction that first
 /// increments the synchronization token of the changed data. The token row is therefore also the lock that puts the writers
@@ -29,23 +30,42 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
     private const int MaxCharactersPerStatement = 1 << 20;
     private const int BulkInsertThreshold = 5000;
 
+    private const string StoreTable = "dns_store";
     private const string KvTable = "dns_kv";
     private const string ListTable = "dns_list";
-    private static readonly string[] StoreColumn = ["store"];
+    private static readonly string[] StoreIdColumn = ["store_id"];
     private static readonly string[] KvRowColumns = ["k", "v"];
-    private static readonly string[] KvKeyColumns = ["store", "k"];
+    private static readonly SqlColumn[] KvKeyColumns = [new("store_id", SqlColumnType.Int64), new("k", SqlColumnType.Name)];
     private static readonly SqlColumnType[] KvRowTypes = [SqlColumnType.Name, SqlColumnType.Text];
     private static readonly string[] ListRowColumns = ["v"];
     private const string CacheTable = "dns_cache";
     /// <summary>The number of rows of one read of the shared cache.</summary>
     private const int CachePageSize = 10_000;
     private static readonly string[] CacheSharedColumns = ["version"];
-    private static readonly string[] CacheRowColumns = ["store", "k", "stored_at", "expires_at", "v"];
-    private static readonly SqlColumnType[] CacheRowTypes = [SqlColumnType.Name, SqlColumnType.Name, SqlColumnType.Int64, SqlColumnType.Int64, SqlColumnType.Text];
+    private static readonly string[] CacheRowColumns = ["store_id", "k", "stored_at", "expires_at", "v"];
+    private static readonly SqlColumn[] CacheKeyColumns = [new("store_id", SqlColumnType.Int64), new("k", SqlColumnType.BinaryKey)];
+    private static readonly SqlColumnType[] CacheRowTypes = [SqlColumnType.Int64, SqlColumnType.BinaryKey, SqlColumnType.Int64, SqlColumnType.Int64, SqlColumnType.Blob];
     private static readonly SqlColumnType[] ListRowTypes = [SqlColumnType.BinaryText];
 
     /// <summary>The tables of the module. <see cref="SqlDialect.CreateTable"/> gives the statements that create a table.</summary>
     public static IReadOnlyList<SqlTable> Schema => Tables;
+
+    private static readonly SqlTable KvTableDef = new(KvTable,
+    [
+        new("id", SqlColumnType.Identity), new("store_id", SqlColumnType.Int64),
+        new("k", SqlColumnType.Name, DnsStoreNames.MaxKeyLength), new("v", SqlColumnType.Text),
+    ], [], [new("ux_dns_kv", true, "store_id", "k")]);
+
+    private static readonly SqlTable ListTableDef = new(ListTable,
+    [
+        new("id", SqlColumnType.Identity), new("store_id", SqlColumnType.Int64), new("v", SqlColumnType.BinaryText),
+    ], [], [new("ix_dns_list", false, "store_id", "id")]);
+
+    private static readonly SqlTable CacheTableDef = new(CacheTable,
+    [
+        new("store_id", SqlColumnType.Int64), new("k", SqlColumnType.BinaryKey, DnsStoreNames.MaxKeyLength),
+        new("stored_at", SqlColumnType.Int64), new("expires_at", SqlColumnType.Int64), new("v", SqlColumnType.Blob), new("version", SqlColumnType.Int64),
+    ], ["store_id", "k"], [new("ix_dns_cache_version", false, "version"), new("ix_dns_cache_expires", false, "expires_at")]);
 
     private static readonly SqlTable[] Tables =
     [
@@ -55,23 +75,16 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
             new("name", SqlColumnType.Name, DnsStoreNames.MaxNameLength), new("code", SqlColumnType.Text), new("enabled", SqlColumnType.Boolean),
             new("sort_order", SqlColumnType.Int32), new("read_only", SqlColumnType.Boolean), new("modified", SqlColumnType.Int64),
         ], ["name"], []),
-        new(KvTable,
+        new(StoreTable,
         [
-            new("id", SqlColumnType.Identity), new("store", SqlColumnType.Name, DnsStoreNames.MaxNameLength),
-            new("k", SqlColumnType.Name, DnsStoreNames.MaxKeyLength), new("v", SqlColumnType.Text),
-        ], [], [new("ux_dns_kv", true, "store", "k")]),
-        new(ListTable,
-        [
-            new("id", SqlColumnType.Identity), new("store", SqlColumnType.Name, DnsStoreNames.MaxNameLength), new("v", SqlColumnType.BinaryText),
-        ], [], [new("ix_dns_list", false, "store", "id")]),
+            new("id", SqlColumnType.Identity), new("name", SqlColumnType.Name, DnsStoreNames.MaxNameLength),
+        ], [], [new("ux_dns_store_name", true, "name")]),
+        KvTableDef,
+        ListTableDef,
         // A token name is a store name with the prefix "kv:" or "list:".
         new("dns_sync", [new("name", SqlColumnType.Name, DnsStoreNames.MaxNameLength + 12), new("version", SqlColumnType.Int64)], ["name"], []),
         // The shared response cache: one row for each cache and key. The version is that of the token "cache" at the write.
-        new(CacheTable,
-        [
-            new("store", SqlColumnType.Name, DnsStoreNames.MaxNameLength), new("k", SqlColumnType.Name, DnsStoreNames.MaxKeyLength),
-            new("stored_at", SqlColumnType.Int64), new("expires_at", SqlColumnType.Int64), new("v", SqlColumnType.Text), new("version", SqlColumnType.Int64),
-        ], ["store", "k"], [new("ix_dns_cache_version", false, "version"), new("ix_dns_cache_expires", false, "expires_at")]),
+        CacheTableDef,
         new("dns_querylog",
         [
             new("id", SqlColumnType.Identity), new("written_at", SqlColumnType.Int64), new("records", SqlColumnType.Int32), new("data", SqlColumnType.Blob),
@@ -114,10 +127,10 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
     /// A fast path of the driver for the insert of many rows into <c>dns_kv</c> or <c>dns_list</c>. The rows must get their
     /// identity values in the given order.
     /// </summary>
-    /// <param name="rowColumns">The columns after <c>store</c>.</param>
+    /// <param name="rowColumns">The columns after <c>store_id</c>.</param>
     /// <param name="rows">One list of values for each column of <paramref name="rowColumns"/>.</param>
     /// <returns>False if the module has no fast path. The caller then uses multi-row INSERT statements.</returns>
-    protected virtual ValueTask<bool> TryBulkInsertAsync(DbConnection connection, DbTransaction transaction, string table, string store,
+    protected virtual ValueTask<bool> TryBulkInsertAsync(DbConnection connection, DbTransaction transaction, string table, long storeId,
         IReadOnlyList<string> rowColumns, IReadOnlyList<IReadOnlyList<string>> rows, CancellationToken cancellationToken) => ValueTask.FromResult(false);
 
     /// <summary>Runs one time when the module is disposed.</summary>
@@ -132,7 +145,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         ArgumentException.ThrowIfNullOrWhiteSpace(configuration);
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         SqlDialect dialect = Dialect;
-        State state = new(GetConnectionString(configuration), dialect, new Statements(dialect));
+        State state = new(GetConnectionString(configuration), dialect, new Statements(dialect), new ConcurrentDictionary<string, long>(StringComparer.Ordinal));
         for (int attempt = 1; ; attempt++)
         {
             try
@@ -145,6 +158,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
                     foreach (SqlTable table in Tables)
                         foreach (string statement in dialect.CreateTable(table))
                             await session.ExecuteAsync(statement, []).ConfigureAwait(false);
+                    await UpgradeSchemaAsync(session, dialect).ConfigureAwait(false);
                 }
                 break;
             }
@@ -243,8 +257,13 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
     public ValueTask<IReadOnlyList<KeyValueEntry>> GetKeyValuesAsync(string store, CancellationToken cancellationToken = default)
     {
         DnsStoreNames.Validate(store);
-        return RunAsync<IReadOnlyList<KeyValueEntry>>(async session => await session.QueryAsync(session.Sql.KvSelect,
-            [new("store", SqlColumnType.Name, store)], r => new KeyValueEntry(r.GetInt64(0), r.GetString(1), r.GetString(2))).ConfigureAwait(false), cancellationToken);
+        return RunAsync<IReadOnlyList<KeyValueEntry>>(async session =>
+        {
+            long? storeId = await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            if (storeId is null) return [];
+            return await session.QueryAsync(session.Sql.KvSelect,
+                [new("store_id", SqlColumnType.Int64, storeId.Value)], r => new KeyValueEntry(r.GetInt64(0), r.GetString(1), r.GetString(2))).ConfigureAwait(false);
+        }, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -254,7 +273,9 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         ValidateKey(key);
         return RunAsync(async session =>
         {
-            List<string> rows = await session.QueryAsync(session.Sql.KvGet, [new("store", SqlColumnType.Name, store), new("k", SqlColumnType.Name, key)], r => r.GetString(0)).ConfigureAwait(false);
+            long? storeId = await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            if (storeId is null) return null;
+            List<string> rows = await session.QueryAsync(session.Sql.KvGet, [new("store_id", SqlColumnType.Int64, storeId.Value), new("k", SqlColumnType.Name, key)], r => r.GetString(0)).ConfigureAwait(false);
             return rows.Count > 0 ? rows[0] : null;
         }, cancellationToken);
     }
@@ -266,10 +287,11 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         ValidateKey(key);
         ArgumentNullException.ThrowIfNull(value);
         ValidateText(value);
+        long storeId = await GetOrCreateStoreIdAsync(store, cancellationToken).ConfigureAwait(false);
         await WriteAsync(DnsSyncTokens.ForKeyValue(store), async session =>
         {
             await session.ExecuteAsync(GetRowStatement(session.State, KvTable, upsert: true, 1),
-                [new("store", SqlColumnType.Name, store), new("k0", SqlColumnType.Name, key), new("v0", SqlColumnType.Text, value)]).ConfigureAwait(false);
+                [new("store_id", SqlColumnType.Int64, storeId), new("k0", SqlColumnType.Name, key), new("v0", SqlColumnType.Text, value)]).ConfigureAwait(false);
             return (true, 0);
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -298,12 +320,15 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         }
         if (keys.Count == 0 && !replaceStore) return;
 
+        long? storeId = keys.Count > 0 ? await GetOrCreateStoreIdAsync(store, cancellationToken).ConfigureAwait(false) : null;
         IReadOnlyList<string>[] rows = [keys, texts];
         await WriteAsync(DnsSyncTokens.ForKeyValue(store), async session =>
         {
-            if (replaceStore)
-                await session.ExecuteAsync(session.Sql.KvDeleteStore, [new("store", SqlColumnType.Name, store)], BulkCommandTimeoutSeconds).ConfigureAwait(false);
-            await InsertRowsAsync(session, KvTable, store, KvRowColumns, KvRowTypes, rows, upsert: !replaceStore).ConfigureAwait(false);
+            long? id = storeId ?? await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            if (replaceStore && id is not null)
+                await session.ExecuteAsync(session.Sql.KvDeleteStore, [new("store_id", SqlColumnType.Int64, id.Value)], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            if (keys.Count > 0)
+                await InsertRowsAsync(session, KvTable, id!.Value, KvRowColumns, KvRowTypes, rows, upsert: !replaceStore).ConfigureAwait(false);
             return (true, 0);
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -315,7 +340,9 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         ValidateKey(key);
         return await WriteAsync(DnsSyncTokens.ForKeyValue(store), async session =>
         {
-            bool deleted = await session.ExecuteAsync(session.Sql.KvDelete, [new("store", SqlColumnType.Name, store), new("k", SqlColumnType.Name, key)]).ConfigureAwait(false) > 0;
+            long? storeId = await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            if (storeId is null) return (false, false);
+            bool deleted = await session.ExecuteAsync(session.Sql.KvDelete, [new("store_id", SqlColumnType.Int64, storeId.Value), new("k", SqlColumnType.Name, key)]).ConfigureAwait(false) > 0;
             return (deleted, deleted);
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -329,18 +356,23 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         DnsStoreNames.Validate(store);
         ValidateKey(key);
         if (value is not null) ValidateText(value);
+        long? storeId = value is not null ? await GetOrCreateStoreIdAsync(store, cancellationToken).ConfigureAwait(false) : null;
         return await WriteAsync(DnsSyncTokens.ForKeyValue(store), async session =>
         {
-            Parameter[] where = [new("store", SqlColumnType.Name, store), new("k", SqlColumnType.Name, key)];
-            List<string> rows = await session.QueryAsync(session.Sql.KvGet, where, r => r.GetString(0)).ConfigureAwait(false);
-            string? current = rows.Count > 0 ? rows[0] : null;
+            long? id = storeId ?? await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            string? current = null;
+            if (id is not null)
+            {
+                List<string> rows = await session.QueryAsync(session.Sql.KvGet, [new("store_id", SqlColumnType.Int64, id.Value), new("k", SqlColumnType.Name, key)], r => r.GetString(0)).ConfigureAwait(false);
+                if (rows.Count > 0) current = rows[0];
+            }
             if (!string.Equals(current, expected, StringComparison.Ordinal)) return (false, false);
             // A change to the value that the key has is not a change: the token keeps its version.
             if (string.Equals(current, value, StringComparison.Ordinal)) return (false, true);
-            if (value is null) await session.ExecuteAsync(session.Sql.KvDelete, where).ConfigureAwait(false);
+            if (value is null) await session.ExecuteAsync(session.Sql.KvDelete, [new("store_id", SqlColumnType.Int64, id!.Value), new("k", SqlColumnType.Name, key)]).ConfigureAwait(false);
             else
                 await session.ExecuteAsync(GetRowStatement(session.State, KvTable, upsert: true, 1),
-                    [new("store", SqlColumnType.Name, store), new("k0", SqlColumnType.Name, key), new("v0", SqlColumnType.Text, value)]).ConfigureAwait(false);
+                    [new("store_id", SqlColumnType.Int64, id!.Value), new("k0", SqlColumnType.Name, key), new("v0", SqlColumnType.Text, value)]).ConfigureAwait(false);
             return (true, true);
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -351,7 +383,9 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         DnsStoreNames.Validate(store);
         await WriteAsync(DnsSyncTokens.ForKeyValue(store), async session =>
         {
-            await session.ExecuteAsync(session.Sql.KvDeleteStore, [new("store", SqlColumnType.Name, store)], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            long? storeId = await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            if (storeId is not null)
+                await session.ExecuteAsync(session.Sql.KvDeleteStore, [new("store_id", SqlColumnType.Int64, storeId.Value)], BulkCommandTimeoutSeconds).ConfigureAwait(false);
             return (true, 0);
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -366,16 +400,26 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
     public ValueTask<IReadOnlyList<ListEntry>> GetListAsync(string store, CancellationToken cancellationToken = default)
     {
         DnsStoreNames.Validate(store);
-        return RunAsync<IReadOnlyList<ListEntry>>(async session => await session.QueryAsync(session.Sql.ListSelect,
-            [new("store", SqlColumnType.Name, store)], r => new ListEntry(r.GetInt64(0), r.GetString(1))).ConfigureAwait(false), cancellationToken);
+        return RunAsync<IReadOnlyList<ListEntry>>(async session =>
+        {
+            long? storeId = await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            if (storeId is null) return [];
+            return await session.QueryAsync(session.Sql.ListSelect,
+                [new("store_id", SqlColumnType.Int64, storeId.Value)], r => new ListEntry(r.GetInt64(0), r.GetString(1))).ConfigureAwait(false);
+        }, cancellationToken);
     }
 
     /// <inheritdoc />
     public ValueTask<long> GetListCountAsync(string store, CancellationToken cancellationToken = default)
     {
         DnsStoreNames.Validate(store);
-        return RunAsync(async session => Convert.ToInt64(
-            await session.ScalarAsync(session.Sql.ListCount, [new("store", SqlColumnType.Name, store)]).ConfigureAwait(false), CultureInfo.InvariantCulture), cancellationToken);
+        return RunAsync(async session =>
+        {
+            long? storeId = await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            if (storeId is null) return 0L;
+            return Convert.ToInt64(
+                await session.ScalarAsync(session.Sql.ListCount, [new("store_id", SqlColumnType.Int64, storeId.Value)]).ConfigureAwait(false), CultureInfo.InvariantCulture);
+        }, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -384,9 +428,10 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         DnsStoreNames.Validate(store);
         List<string> list = ValidateListValues(values);
         if (list.Count == 0) return;
+        long storeId = await GetOrCreateStoreIdAsync(store, cancellationToken).ConfigureAwait(false);
         await WriteAsync(DnsSyncTokens.ForList(store), async session =>
         {
-            await InsertRowsAsync(session, ListTable, store, ListRowColumns, ListRowTypes, [list], upsert: false).ConfigureAwait(false);
+            await InsertRowsAsync(session, ListTable, storeId, ListRowColumns, ListRowTypes, [list], upsert: false).ConfigureAwait(false);
             return (true, 0);
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -401,7 +446,9 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         List<string> list = [.. wanted];
         return await WriteAsync(DnsSyncTokens.ForList(store), async session =>
         {
-            int removed = await RemoveListRowsAsync(session, store, wanted, list).ConfigureAwait(false);
+            long? storeId = await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            if (storeId is null) return (false, 0);
+            int removed = await RemoveListRowsAsync(session, storeId.Value, wanted, list).ConfigureAwait(false);
             return (removed > 0, removed);
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -413,18 +460,21 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         HashSet<string> unwanted = new(ValidateListValues(remove), StringComparer.Ordinal);
         List<string> added = ValidateListValues(add);
         if (unwanted.Count == 0 && added.Count == 0) return default;
+        long? storeId = added.Count > 0 ? await GetOrCreateStoreIdAsync(store, cancellationToken).ConfigureAwait(false) : null;
         List<string> removeList = [.. unwanted];
         return await WriteAsync(DnsSyncTokens.ForList(store), async session =>
         {
-            int removed = removeList.Count == 0 ? 0 : await RemoveListRowsAsync(session, store, unwanted, removeList).ConfigureAwait(false);
-            await InsertRowsAsync(session, ListTable, store, ListRowColumns, ListRowTypes, [added], upsert: false).ConfigureAwait(false);
+            long? id = storeId ?? await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            int removed = removeList.Count == 0 || id is null ? 0 : await RemoveListRowsAsync(session, id.Value, unwanted, removeList).ConfigureAwait(false);
+            if (added.Count > 0)
+                await InsertRowsAsync(session, ListTable, id!.Value, ListRowColumns, ListRowTypes, [added], upsert: false).ConfigureAwait(false);
             return (removed > 0 || added.Count > 0, new ListChange(removed, added.Count));
         }, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Deletes the rows of the list that are equal (ordinal) to one of the values. Runs in the transaction of the caller.</summary>
     /// <param name="list">The values of <paramref name="wanted"/> as a list.</param>
-    private async ValueTask<int> RemoveListRowsAsync(Session session, string store, HashSet<string> wanted, List<string> list)
+    private async ValueTask<int> RemoveListRowsAsync(Session session, long storeId, HashSet<string> wanted, List<string> list)
     {
         // The database selects the candidates and this code compares them ordinal, because the equality of a database
         // can be wider than ordinal equality (SQL Server and MySQL ignore spaces at the end).
@@ -433,9 +483,9 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         foreach ((int start, int count) in Chunks(maxValues, [list]))
         {
             Parameter[] parameters = new Parameter[count + 1];
-            parameters[0] = new("store", SqlColumnType.Name, store);
+            parameters[0] = new("store_id", SqlColumnType.Int64, storeId);
             for (int i = 0; i < count; i++) parameters[i + 1] = new(SqlDialect.RowParameter("v", i), SqlColumnType.BinaryText, list[start + i]);
-            string sql = GetInStatement(session.State, "SELECT [id], [v] FROM [dns_list] WHERE [store] = @store AND [v] IN ", "v", count);
+            string sql = GetInStatement(session.State, "SELECT [id], [v] FROM [dns_list] WHERE [store_id] = @store_id AND [v] IN ", "v", count);
             foreach ((long id, string value) in await session.QueryAsync(sql, parameters, r => (r.GetInt64(0), r.GetString(1))).ConfigureAwait(false))
                 if (wanted.Contains(value)) ids.Add(id);
         }
@@ -458,10 +508,14 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
     {
         DnsStoreNames.Validate(store);
         List<string> list = ValidateListValues(values);
+        long? storeId = list.Count > 0 ? await GetOrCreateStoreIdAsync(store, cancellationToken).ConfigureAwait(false) : null;
         await WriteAsync(DnsSyncTokens.ForList(store), async session =>
         {
-            await session.ExecuteAsync(session.Sql.ListDeleteStore, [new("store", SqlColumnType.Name, store)], BulkCommandTimeoutSeconds).ConfigureAwait(false);
-            await InsertRowsAsync(session, ListTable, store, ListRowColumns, ListRowTypes, [list], upsert: false).ConfigureAwait(false);
+            long? id = storeId ?? await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            if (id is not null)
+                await session.ExecuteAsync(session.Sql.ListDeleteStore, [new("store_id", SqlColumnType.Int64, id.Value)], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            if (list.Count > 0)
+                await InsertRowsAsync(session, ListTable, id!.Value, ListRowColumns, ListRowTypes, [list], upsert: false).ConfigureAwait(false);
             return (true, 0);
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -472,7 +526,9 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         DnsStoreNames.Validate(store);
         await WriteAsync(DnsSyncTokens.ForList(store), async session =>
         {
-            await session.ExecuteAsync(session.Sql.ListDeleteStore, [new("store", SqlColumnType.Name, store)], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            long? storeId = await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            if (storeId is not null)
+                await session.ExecuteAsync(session.Sql.ListDeleteStore, [new("store_id", SqlColumnType.Int64, storeId.Value)], BulkCommandTimeoutSeconds).ConfigureAwait(false);
             return (true, 0);
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -549,13 +605,13 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
     {
         ArgumentNullException.ThrowIfNull(rows);
         // One statement must not have two rows with the same key: the last row of a key wins.
-        Dictionary<(string, string), int> positions = [];
+        Dictionary<(string, byte[]), int> positions = new(CacheKeyComparer.Instance);
         List<DnsCacheRow> unique = new(rows.Count);
         foreach (DnsCacheRow row in rows)
         {
             DnsStoreNames.Validate(row.Cache);
-            ValidateKey(row.Key);
-            ValidateText(row.Response ?? throw new ArgumentException($"The response of the key '{row.Key}' is null.", nameof(rows)));
+            DnsStoreNames.ValidateBinaryKey(row.Key);
+            if (row.Response is null) throw new ArgumentException("A cached response is null.", nameof(rows));
             if (positions.TryGetValue((row.Cache, row.Key), out int position)) unique[position] = row;
             else
             {
@@ -564,6 +620,11 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
             }
         }
         if (unique.Count == 0) return 0;
+
+        Dictionary<string, long> storeIds = new(StringComparer.Ordinal);
+        foreach (DnsCacheRow row in unique)
+            if (!storeIds.ContainsKey(row.Cache))
+                storeIds[row.Cache] = await GetOrCreateStoreIdAsync(row.Cache, cancellationToken).ConfigureAwait(false);
 
         return await WriteAsync(DnsSyncTokens.Cache, async session =>
         {
@@ -589,7 +650,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
                     count++;
                 }
                 string sql = _rowStatements.GetOrAdd((CacheTable, true, count), static (key, d) =>
-                    d.Upsert(CacheTable, CacheSharedColumns, CacheRowColumns, ["store", "k"], key.Rows), dialect);
+                    d.Upsert(CacheTable, CacheSharedColumns, CacheRowColumns, CacheKeyColumns, key.Rows), dialect);
                 DbCommand command = session.CreateCommand(sql, BulkCommandTimeoutSeconds);
                 await using (command.ConfigureAwait(false))
                 {
@@ -597,7 +658,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
                     for (int row = 0; row < count; row++)
                     {
                         DnsCacheRow value = unique[start + row];
-                        object[] values = [value.Cache, value.Key, value.StoredAt, value.ExpiresAt, value.Response];
+                        object[] values = [storeIds[value.Cache], value.Key, value.StoredAt, value.ExpiresAt, value.Response];
                         for (int column = 0; column < values.Length; column++)
                             session.AddParameter(command, new(names[column][row], CacheRowTypes[column], values[column]));
                     }
@@ -613,7 +674,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
     public ValueTask<IReadOnlyList<DnsCacheRow>> ReadCacheAsync(long afterVersion, CancellationToken cancellationToken = default) =>
         RunAsync<IReadOnlyList<DnsCacheRow>>(async session =>
         {
-            static DnsCacheRow Map(DbDataReader r) => new(r.GetString(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetString(4), r.GetInt64(5));
+            static DnsCacheRow Map(DbDataReader r) => new(r.GetString(0), (byte[])r.GetValue(1), r.GetInt64(2), r.GetInt64(3), (byte[])r.GetValue(4), r.GetInt64(5));
             List<DnsCacheRow> rows = await session.QueryAsync(session.Sql.CachePage, [new("after", SqlColumnType.Int64, afterVersion)], Map).ConfigureAwait(false);
             if (rows.Count < CachePageSize) return rows;
             long last = rows[^1].Version;
@@ -625,24 +686,37 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         }, cancellationToken);
 
     /// <inheritdoc />
-    public async ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<string>? keys, CancellationToken cancellationToken = default)
+    public async ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<byte[]>? keys, CancellationToken cancellationToken = default)
     {
         DnsStoreNames.Validate(cache);
         if (keys is null)
-            return await RunAsync(async session => await session.ExecuteAsync(session.Sql.CacheDeleteStore, [new("store", SqlColumnType.Name, cache)], BulkCommandTimeoutSeconds).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
-        List<string> list = [.. keys.Distinct(StringComparer.Ordinal)];
+            return await RunAsync(async session =>
+            {
+                long? storeId = await TryGetStoreIdAsync(session, cache).ConfigureAwait(false);
+                if (storeId is null) return 0;
+                return await session.ExecuteAsync(session.Sql.CacheDeleteStore, [new("store_id", SqlColumnType.Int64, storeId.Value)], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            }, cancellationToken).ConfigureAwait(false);
+        List<byte[]> list = [];
+        HashSet<byte[]> seen = new(ByteArrayComparer.Instance);
+        foreach (byte[] key in keys)
+        {
+            DnsStoreNames.ValidateBinaryKey(key);
+            if (seen.Add(key)) list.Add(key);
+        }
         if (list.Count == 0) return 0;
-        foreach (string key in list) ValidateKey(key);
         return await RunAsync(async session =>
         {
+            long? storeId = await TryGetStoreIdAsync(session, cache).ConfigureAwait(false);
+            if (storeId is null) return 0;
             int deleted = 0;
             int maxKeys = Math.Min(500, session.State.Dialect.MaxParameters - 1);
-            foreach ((int start, int count) in Chunks(maxKeys, [list]))
+            for (int start = 0; start < list.Count; start += maxKeys)
             {
+                int count = Math.Min(maxKeys, list.Count - start);
                 Parameter[] parameters = new Parameter[count + 1];
-                parameters[0] = new("store", SqlColumnType.Name, cache);
-                for (int i = 0; i < count; i++) parameters[i + 1] = new(SqlDialect.RowParameter("k", i), SqlColumnType.Name, list[start + i]);
-                string sql = GetInStatement(session.State, "DELETE FROM [dns_cache] WHERE [store] = @store AND [k] IN ", "k", count);
+                parameters[0] = new("store_id", SqlColumnType.Int64, storeId.Value);
+                for (int i = 0; i < count; i++) parameters[i + 1] = new(SqlDialect.RowParameter("k", i), SqlColumnType.BinaryKey, list[start + i]);
+                string sql = GetInStatement(session.State, "DELETE FROM [dns_cache] WHERE [store_id] = @store_id AND [k] IN ", "k", count);
                 deleted += await session.ExecuteAsync(sql, parameters, BulkCommandTimeoutSeconds).ConfigureAwait(false);
             }
             return deleted;
@@ -767,12 +841,130 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
         }
     }
 
-    private async ValueTask InsertRowsAsync(Session session, string table, string store, string[] rowColumns, SqlColumnType[] rowTypes, IReadOnlyList<string>[] rows, bool upsert)
+    private async ValueTask<long?> TryGetStoreIdAsync(Session session, string store)
+    {
+        if (session.State.StoreIds.TryGetValue(store, out long id)) return id;
+        object? found = await session.ScalarAsync(session.Sql.StoreGet, [new("name", SqlColumnType.Name, store)]).ConfigureAwait(false);
+        if (found is null or DBNull) return null;
+        id = Convert.ToInt64(found, CultureInfo.InvariantCulture);
+        session.State.StoreIds[store] = id;
+        return id;
+    }
+
+    private async ValueTask<long> GetOrCreateStoreIdAsync(string store, CancellationToken cancellationToken)
+    {
+        State state = GetState();
+        if (state.StoreIds.TryGetValue(store, out long cached)) return cached;
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                DbConnection connection = await OpenAsync(state, cancellationToken).ConfigureAwait(false);
+                await using (connection.ConfigureAwait(false))
+                {
+                    Session session = new(state, connection, null, cancellationToken);
+                    long? existing = await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+                    if (existing is not null) return existing.Value;
+                    await session.ExecuteAsync(state.Sql.StoreInsert, [new("name", SqlColumnType.Name, store)]).ConfigureAwait(false);
+                    long id = Convert.ToInt64(await session.ScalarAsync(state.Sql.StoreGet, [new("name", SqlColumnType.Name, store)]).ConfigureAwait(false), CultureInfo.InvariantCulture);
+                    state.StoreIds[store] = id;
+                    return id;
+                }
+            }
+            catch (DbException e) when (attempt < MaxAttempts && (IsUniqueViolation(e) || IsTransient(e)))
+            {
+                await Task.Delay(Random.Shared.Next(5, 25 * attempt), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>Upgrades tables from the pre-normalized schema (text <c>store</c> column / text <c>dns_cache.v</c>) in place.</summary>
+    private static async ValueTask UpgradeSchemaAsync(Session session, SqlDialect dialect)
+    {
+        if (await HasColumnAsync(session, dialect, KvTable, "store").ConfigureAwait(false))
+        {
+            const string staging = "dns_kv_migrate";
+            await session.ExecuteAsync(dialect.Format($"DROP TABLE IF EXISTS [{staging}]"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            SqlTable stagingDef = new(staging,
+            [
+                new("id", SqlColumnType.Identity), new("store_id", SqlColumnType.Int64),
+                new("k", SqlColumnType.Name, DnsStoreNames.MaxKeyLength), new("v", SqlColumnType.Text),
+            ], [], []);
+            foreach (string stmt in dialect.CreateTable(stagingDef))
+                await session.ExecuteAsync(stmt, [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            await session.ExecuteAsync(dialect.Format("INSERT INTO [dns_store] ([name]) SELECT DISTINCT [store] FROM [dns_kv] WHERE [store] NOT IN (SELECT [name] FROM [dns_store])"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            await session.ExecuteAsync(dialect.Format($"INSERT INTO [{staging}] ([store_id], [k], [v]) SELECT s.[id], o.[k], o.[v] FROM [dns_kv] o JOIN [dns_store] s ON s.[name] = o.[store] ORDER BY o.[id]"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            await session.ExecuteAsync(dialect.Format("DROP TABLE [dns_kv]"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            foreach (string stmt in dialect.CreateTable(KvTableDef))
+                await session.ExecuteAsync(stmt, [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            await session.ExecuteAsync(dialect.Format($"INSERT INTO [dns_kv] ([store_id], [k], [v]) SELECT [store_id], [k], [v] FROM [{staging}] ORDER BY [id]"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            await session.ExecuteAsync(dialect.Format($"DROP TABLE [{staging}]"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+        }
+
+        if (await HasColumnAsync(session, dialect, ListTable, "store").ConfigureAwait(false))
+        {
+            const string staging = "dns_list_migrate";
+            await session.ExecuteAsync(dialect.Format($"DROP TABLE IF EXISTS [{staging}]"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            SqlTable stagingDef = new(staging,
+            [
+                new("id", SqlColumnType.Identity), new("store_id", SqlColumnType.Int64), new("v", SqlColumnType.BinaryText),
+            ], [], []);
+            foreach (string stmt in dialect.CreateTable(stagingDef))
+                await session.ExecuteAsync(stmt, [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            await session.ExecuteAsync(dialect.Format("INSERT INTO [dns_store] ([name]) SELECT DISTINCT [store] FROM [dns_list] WHERE [store] NOT IN (SELECT [name] FROM [dns_store])"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            await session.ExecuteAsync(dialect.Format($"INSERT INTO [{staging}] ([store_id], [v]) SELECT s.[id], o.[v] FROM [dns_list] o JOIN [dns_store] s ON s.[name] = o.[store] ORDER BY o.[id]"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            await session.ExecuteAsync(dialect.Format("DROP TABLE [dns_list]"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            foreach (string stmt in dialect.CreateTable(ListTableDef))
+                await session.ExecuteAsync(stmt, [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            await session.ExecuteAsync(dialect.Format($"INSERT INTO [dns_list] ([store_id], [v]) SELECT [store_id], [v] FROM [{staging}] ORDER BY [id]"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            await session.ExecuteAsync(dialect.Format($"DROP TABLE [{staging}]"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+        }
+
+        if (await HasColumnAsync(session, dialect, CacheTable, "store").ConfigureAwait(false)
+            || await IsTextColumnAsync(session, dialect, CacheTable, "k").ConfigureAwait(false))
+        {
+            // Transient response cache: recreate with store_id and binary key/response columns.
+            await session.ExecuteAsync(dialect.Format("DROP TABLE [dns_cache]"), [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+            foreach (string stmt in dialect.CreateTable(CacheTableDef))
+                await session.ExecuteAsync(stmt, [], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+        }
+    }
+
+    private static async ValueTask<bool> IsTextColumnAsync(Session session, SqlDialect dialect, string table, string column)
+    {
+        DbCommand command = session.CreateCommand(dialect.Format($"SELECT [{column}] FROM [{table}] WHERE 1 = 0"));
+        await using (command.ConfigureAwait(false))
+        {
+            DbDataReader reader = await command.ExecuteReaderAsync(System.Data.CommandBehavior.SchemaOnly, session.CancellationToken).ConfigureAwait(false);
+            await using (reader.ConfigureAwait(false))
+            {
+                if (reader.GetFieldType(0) == typeof(string)) return true;
+                string typeName = reader.GetDataTypeName(0);
+                return typeName.Contains("CHAR", StringComparison.OrdinalIgnoreCase)
+                    || typeName.Contains("TEXT", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+    }
+
+    private static async ValueTask<bool> HasColumnAsync(Session session, SqlDialect dialect, string table, string column)
+    {
+        try
+        {
+            await session.ScalarAsync(dialect.Format($"SELECT [{column}] FROM [{table}] WHERE 1 = 0"), []).ConfigureAwait(false);
+            return true;
+        }
+        catch (DbException)
+        {
+            return false;
+        }
+    }
+
+    private async ValueTask InsertRowsAsync(Session session, string table, long storeId, string[] rowColumns, SqlColumnType[] rowTypes, IReadOnlyList<string>[] rows, bool upsert)
     {
         int total = rows[0].Count;
         if (total == 0) return;
         if (!upsert && total >= BulkInsertThreshold
-            && await TryBulkInsertAsync(session.Connection, session.Transaction!, table, store, rowColumns, rows, session.CancellationToken).ConfigureAwait(false))
+            && await TryBulkInsertAsync(session.Connection, session.Transaction!, table, storeId, rowColumns, rows, session.CancellationToken).ConfigureAwait(false))
             return;
 
         SqlDialect dialect = session.State.Dialect;
@@ -789,7 +981,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
             DbCommand command = session.CreateCommand(GetRowStatement(session.State, table, upsert, count), BulkCommandTimeoutSeconds);
             await using (command.ConfigureAwait(false))
             {
-                session.AddParameter(command, new("store", SqlColumnType.Name, store));
+                session.AddParameter(command, new("store_id", SqlColumnType.Int64, storeId));
                 for (int row = 0; row < count; row++)
                     for (int column = 0; column < rowColumns.Length; column++)
                         session.AddParameter(command, new(names[column][row], rowTypes[column], rows[column][start + row]));
@@ -824,8 +1016,8 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
     {
         string[] rowColumns = key.Table == KvTable ? KvRowColumns : ListRowColumns;
         return key.Upsert
-            ? dialect.Upsert(key.Table, StoreColumn, rowColumns, KvKeyColumns, key.Rows)
-            : dialect.InsertRows(key.Table, StoreColumn, rowColumns, key.Rows);
+            ? dialect.Upsert(key.Table, StoreIdColumn, rowColumns, KvKeyColumns, key.Rows)
+            : dialect.InsertRows(key.Table, StoreIdColumn, rowColumns, key.Rows);
     }, state.Dialect);
 
     /// <summary>A statement template that ends with <c>IN </c>, completed with the list of parameter markers.</summary>
@@ -843,30 +1035,33 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
 
     private readonly record struct Parameter(string Name, SqlColumnType Type, object Value);
 
-    /// <summary>The connection string and the statements. A new call of <see cref="InitializeAsync"/> replaces the object.</summary>
-    private sealed record State(string ConnectionString, SqlDialect Dialect, Statements Sql);
+    /// <summary>The connection string, the statements, and the store-name cache. A new call of <see cref="InitializeAsync"/> replaces the object.</summary>
+    private sealed record State(string ConnectionString, SqlDialect Dialect, Statements Sql, ConcurrentDictionary<string, long> StoreIds);
 
     /// <summary>The statements that do not depend on the number of rows.</summary>
     private sealed class Statements(SqlDialect dialect)
     {
         public readonly string ConfigSelect = dialect.Format("SELECT [k], [v] FROM [dns_config]");
         public readonly string ConfigDelete = dialect.Format("DELETE FROM [dns_config] WHERE [k] = @k");
-        public readonly string ConfigUpsert = dialect.Upsert("dns_config", [], ["k", "v"], ["k"], 1);
+        public readonly string ConfigUpsert = dialect.Upsert("dns_config", [], ["k", "v"], [new("k", SqlColumnType.Name)], 1);
 
         public readonly string ScriptSelect = dialect.Format("SELECT [name], [code], [enabled], [sort_order], [read_only], [modified] FROM [dns_script]");
-        public readonly string ScriptUpsert = dialect.Upsert("dns_script", [], ["name", "code", "enabled", "sort_order", "read_only", "modified"], ["name"], 1);
+        public readonly string ScriptUpsert = dialect.Upsert("dns_script", [], ["name", "code", "enabled", "sort_order", "read_only", "modified"], [new("name", SqlColumnType.Name)], 1);
         public readonly string ScriptDelete = dialect.Format("DELETE FROM [dns_script] WHERE [name] = @name");
 
-        public readonly string KvStores = dialect.Format("SELECT DISTINCT [store] FROM [dns_kv] ORDER BY [store]");
-        public readonly string KvSelect = dialect.Format("SELECT [id], [k], [v] FROM [dns_kv] WHERE [store] = @store ORDER BY [id]");
-        public readonly string KvGet = dialect.Format("SELECT [v] FROM [dns_kv] WHERE [store] = @store AND [k] = @k");
-        public readonly string KvDelete = dialect.Format("DELETE FROM [dns_kv] WHERE [store] = @store AND [k] = @k");
-        public readonly string KvDeleteStore = dialect.Format("DELETE FROM [dns_kv] WHERE [store] = @store");
+        public readonly string StoreGet = dialect.Format("SELECT [id] FROM [dns_store] WHERE [name] = @name");
+        public readonly string StoreInsert = dialect.Format("INSERT INTO [dns_store] ([name]) VALUES (@name)");
 
-        public readonly string ListStores = dialect.Format("SELECT DISTINCT [store] FROM [dns_list] ORDER BY [store]");
-        public readonly string ListSelect = dialect.Format("SELECT [id], [v] FROM [dns_list] WHERE [store] = @store ORDER BY [id]");
-        public readonly string ListCount = dialect.Format("SELECT COUNT(*) FROM [dns_list] WHERE [store] = @store");
-        public readonly string ListDeleteStore = dialect.Format("DELETE FROM [dns_list] WHERE [store] = @store");
+        public readonly string KvStores = dialect.Format("SELECT DISTINCT s.[name] FROM [dns_kv] t JOIN [dns_store] s ON s.[id] = t.[store_id] ORDER BY s.[name]");
+        public readonly string KvSelect = dialect.Format("SELECT [id], [k], [v] FROM [dns_kv] WHERE [store_id] = @store_id ORDER BY [id]");
+        public readonly string KvGet = dialect.Format("SELECT [v] FROM [dns_kv] WHERE [store_id] = @store_id AND [k] = @k");
+        public readonly string KvDelete = dialect.Format("DELETE FROM [dns_kv] WHERE [store_id] = @store_id AND [k] = @k");
+        public readonly string KvDeleteStore = dialect.Format("DELETE FROM [dns_kv] WHERE [store_id] = @store_id");
+
+        public readonly string ListStores = dialect.Format("SELECT DISTINCT s.[name] FROM [dns_list] t JOIN [dns_store] s ON s.[id] = t.[store_id] ORDER BY s.[name]");
+        public readonly string ListSelect = dialect.Format("SELECT [id], [v] FROM [dns_list] WHERE [store_id] = @store_id ORDER BY [id]");
+        public readonly string ListCount = dialect.Format("SELECT COUNT(*) FROM [dns_list] WHERE [store_id] = @store_id");
+        public readonly string ListDeleteStore = dialect.Format("DELETE FROM [dns_list] WHERE [store_id] = @store_id");
 
         public readonly string SyncSelect = dialect.Format("SELECT [name], [version] FROM [dns_sync] ORDER BY [name]");
         public readonly string SyncGet = dialect.Format("SELECT [version] FROM [dns_sync] WHERE [name] = @name");
@@ -879,9 +1074,9 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
             "SELECT [id], [written_at], [records], [data] FROM [dns_querylog] WHERE [written_at] >= @after AND ([written_at] > @after OR [id] > @id) ORDER BY [written_at], [id]"), QueryLogPageSize);
         public readonly string QueryLogPurge = dialect.Format("DELETE FROM [dns_querylog] WHERE [written_at] < @before");
 
-        public readonly string CachePage = dialect.Limit(dialect.Format("SELECT [store], [k], [stored_at], [expires_at], [v], [version] FROM [dns_cache] WHERE [version] > @after ORDER BY [version]"), CachePageSize);
-        public readonly string CacheVersion = dialect.Format("SELECT [store], [k], [stored_at], [expires_at], [v], [version] FROM [dns_cache] WHERE [version] = @version");
-        public readonly string CacheDeleteStore = dialect.Format("DELETE FROM [dns_cache] WHERE [store] = @store");
+        public readonly string CachePage = dialect.Limit(dialect.Format("SELECT s.[name], c.[k], c.[stored_at], c.[expires_at], c.[v], c.[version] FROM [dns_cache] c JOIN [dns_store] s ON s.[id] = c.[store_id] WHERE c.[version] > @after ORDER BY c.[version]"), CachePageSize);
+        public readonly string CacheVersion = dialect.Format("SELECT s.[name], c.[k], c.[stored_at], c.[expires_at], c.[v], c.[version] FROM [dns_cache] c JOIN [dns_store] s ON s.[id] = c.[store_id] WHERE c.[version] = @version");
+        public readonly string CacheDeleteStore = dialect.Format("DELETE FROM [dns_cache] WHERE [store_id] = @store_id");
         public readonly string CachePurge = dialect.Format("DELETE FROM [dns_cache] WHERE [expires_at] < @before");
     }
 
@@ -909,7 +1104,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
             p.ParameterName = state.Dialect.ParameterName(parameter.Name);
             p.DbType = parameter.Type switch
             {
-                SqlColumnType.Blob => System.Data.DbType.Binary,
+                SqlColumnType.BinaryKey or SqlColumnType.Blob => System.Data.DbType.Binary,
                 SqlColumnType.Int32 => System.Data.DbType.Int32,
                 SqlColumnType.Int64 or SqlColumnType.Identity => System.Data.DbType.Int64,
                 SqlColumnType.Boolean => System.Data.DbType.Boolean,
@@ -952,6 +1147,27 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore
                     while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) result.Add(map(reader));
             }
             return result;
+        }
+    }
+
+    private sealed class ByteArrayComparer : IEqualityComparer<byte[]>
+    {
+        public static readonly ByteArrayComparer Instance = new();
+        public bool Equals(byte[]? x, byte[]? y) => ReferenceEquals(x, y) || (x is not null && y is not null && x.AsSpan().SequenceEqual(y));
+        public int GetHashCode(byte[] obj) { HashCode hc = default; hc.AddBytes(obj); return hc.ToHashCode(); }
+    }
+
+    private sealed class CacheKeyComparer : IEqualityComparer<(string Cache, byte[] Key)>
+    {
+        public static readonly CacheKeyComparer Instance = new();
+        public bool Equals((string Cache, byte[] Key) x, (string Cache, byte[] Key) y) =>
+            StringComparer.Ordinal.Equals(x.Cache, y.Cache) && ByteArrayComparer.Instance.Equals(x.Key, y.Key);
+        public int GetHashCode((string Cache, byte[] Key) obj)
+        {
+            HashCode hc = default;
+            hc.Add(obj.Cache, StringComparer.Ordinal);
+            hc.AddBytes(obj.Key);
+            return hc.ToHashCode();
         }
     }
 }
