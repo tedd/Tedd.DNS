@@ -369,25 +369,30 @@
         </SettingsRow>
         @if (emergencyEnabled.IsOn)
         {
-            <SettingsRow Name="Levels to keep" Key="@DnsConfigKeys.EmergencyLevel"
-                         Help="Each level keeps the data of the level above it too. Levels 1 and 2 keep name servers, which the resolution from the root servers uses; in the resolution mode &quot;upstream servers&quot; only the level All has an effect, because the upstream resolvers do the resolution.">
+            <SettingsRow Name="Levels to keep" Key="@DnsConfigKeys.EmergencyLevel" Error="@emergencyLevel.Error"
+                         Help="Each level keeps the data of the level above it too. Levels 1 and 2 keep name servers, which only the resolution from the root servers uses. With forwarding to upstream servers, the upstream resolvers find the name servers, so only the level All is available.">
                 <div class="settings-options" role="radiogroup" aria-label="Levels to keep">
                     @foreach ((string value, string title, string text) in EmergencyLevels)
                     {
-                        <label class="settings-option @(emergencyLevel.Value == value ? "on" : "")">
-                            <input type="radio" name="dns-emergency-level" checked="@(emergencyLevel.Value == value)" @onchange="() => emergencyLevel.Value = value" />
+                        bool unavailable = Forwarding && value != DnsConfigKeys.EmergencyLevelAll;
+                        <label class="settings-option @(emergencyLevel.Value == value ? "on" : "") @(unavailable ? "disabled" : "")">
+                            <input type="radio" name="dns-emergency-level" checked="@(emergencyLevel.Value == value)" disabled="@unavailable" @onchange="() => emergencyLevel.Value = value" />
                             <span>
                                 <span class="settings-option-title">@title</span> <code>@value</code>
                                 <span class="settings-option-text" style="display:block">@text</span>
+                                @if (unavailable)
+                                {
+                                    <span class="settings-option-text" style="display:block"><strong>Not available with forwarding.</strong> Turn off forwarding to use this level: select &quot;From the root servers&quot; in the card Resolution.</span>
+                                }
                             </span>
                         </label>
                     }
                 </div>
-                @if (resolution.Stored != DnsConfigKeys.ResolutionRecursive && emergencyLevel.Value != DnsConfigKeys.EmergencyLevelAll)
+                @if (Forwarding && emergencyLevel.Value != DnsConfigKeys.EmergencyLevelAll)
                 {
                     <div class="alert alert-warn" style="margin:.5rem 0 0"><Icon Name="alert" /><span>
-                        The resolution mode is &quot;upstream servers&quot;: the upstream resolvers find the name servers, not this server, so the levels 1 and 2 keep nothing and emergency mode has no effect.
-                        Select All to keep the answers of the upstream servers, or use the resolution from the root servers (card Resolution).
+                        Emergency mode has no effect now. The resolution mode is &quot;upstream servers&quot; (forwarding), and levels 1 and 2 need the resolution from the root servers.
+                        Turn off forwarding (card Resolution: &quot;From the root servers&quot;) to use levels 1 and 2, or select All.
                     </span></div>
                 }
                 @if (emergencyLevel.Value != "1")
@@ -558,7 +563,7 @@
 @code {
     private static readonly (string Value, string Title, string Text)[] ResolutionOptions =
     [
-        (DnsConfigKeys.ResolutionForward, "Upstream servers (default)", "Send each question to the upstream servers below. They resolve the name and see all questions."),
+        (DnsConfigKeys.ResolutionForward, "Upstream servers (default)", "Send each question to the upstream servers below. They resolve the name and see all questions. Emergency mode then has only the level All."),
         (DnsConfigKeys.ResolutionRecursive, "From the root servers", "Resolve each name itself: ask a root server, then the servers of the top-level domain, then those of the domain. No upstream resolver sees the questions; the first question for a domain is slower."),
     ];
 
@@ -962,9 +967,17 @@
             ? "The emergency cache of this DNS server is empty: emergency mode is off."
             : $"The emergency cache of this DNS server keeps the name servers of {cache.DelegationCount} zones and {cache.AnswerCount} answers. Since the start it replaced failed servers in {cache.DelegationsUsed} steps and sent {cache.AnswersSent} kept answers.";
 
+    /// <summary>True in the resolution mode "upstream servers": then only the emergency level All has an effect.</summary>
+    private bool Forwarding => resolution.Stored != DnsConfigKeys.ResolutionRecursive;
+
     private async Task SaveEmergencyAsync()
     {
         emergencyDraft.ClearErrors();
+        if (emergencyEnabled.IsOn && Forwarding && emergencyLevel.Value != DnsConfigKeys.EmergencyLevelAll)
+        {
+            emergencyLevel.Error = "Levels 1 and 2 need the resolution from the root servers. Turn off forwarding in the card Resolution first, or select All.";
+            return;
+        }
         await SaveAsync(emergencyDraft, !emergencyEnabled.IsOn ? "Emergency mode is off. The emergency cache is empty."
             : emergencyForce.IsOn ? "Emergency mode is saved and forced: the emergency cache answers at once."
             : "Emergency mode is saved. The emergency cache fills from new answers and is used when the servers do not answer.");

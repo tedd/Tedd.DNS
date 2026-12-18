@@ -44,6 +44,9 @@
 .settings-option { display: flex; gap: .7rem; align-items: flex-start; padding: .65rem .8rem; border: 1px solid var(--border-strong); border-radius: var(--radius-s); background: var(--bg); cursor: pointer; transition: border-color .15s, background .15s; }
 .settings-option:hover { border-color: var(--accent); }
 .settings-option.on { border-color: var(--accent); background: var(--accent-soft); }
+.settings-option.disabled { opacity: .6; cursor: not-allowed; }
+.settings-option.disabled:hover { border-color: var(--border-strong); }
+.settings-option.disabled.on { border-color: var(--border-strong); background: var(--bg); }
 .settings-option input { accent-color: var(--accent); margin: .25rem 0 0; flex: none; }
 .settings-option-title { font-weight: 600; }
 .settings-option-text { color: var(--muted); font-size: .86rem; }
