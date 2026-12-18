@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 using Tedd.DNS.Client;
 
@@ -42,7 +44,7 @@ internal sealed class CacheSharing : IAsyncDisposable
     private readonly SemaphoreSlim _signal = new(0, 1);
     private readonly CancellationTokenSource _stop = new();
     /// <summary>The rows of the changed responses that are not written yet, one for each cache and key. Only the writer uses it.</summary>
-    private readonly Dictionary<(string Cache, byte[] Key), DnsCacheRow> _pending = new(CacheKeyComparer.Instance);
+    private readonly PendingStore _pending = new();
     private Task? _loop;
     private long _readVersion;
     private long _nextPurge;
@@ -148,26 +150,19 @@ internal sealed class CacheSharing : IAsyncDisposable
                 _deletes.TryDequeue(out _);
                 // A row that waits from a failed write must not bring a removed response back.
                 if (delete.Keys is null)
-                {
-                    foreach ((string, byte[]) key in _pending.Keys.Where(k => k.Cache == delete.Cache).ToArray()) _pending.Remove(key);
-                }
+                    _pending.RemoveCache(delete.Cache);
                 else
-                    foreach (byte[] key in delete.Keys) _pending.Remove((delete.Cache, key));
+                    foreach (byte[] key in delete.Keys) _pending.Remove(delete.Cache, key);
             }
 
             KeyValuePair<string, CachingDnsClient>[] caches;
             lock (_lock) caches = [.. _caches];
-            var changes = new List<DnsCachedResponse>();
             long retention = 0;
             foreach ((string name, CachingDnsClient cache) in caches)
             {
                 retention = Math.Max(retention, cache.RetentionMilliseconds);
-                changes.Clear();
-                cache.TakeChanges(changes);
-                foreach (DnsCachedResponse change in changes)
-                {
-                    _pending[(name, change.Key)] = new DnsCacheRow(name, change.Key, change.StoredAt, change.ExpiresAt, change.Response);
-                }
+                cache.TakeChanges((Pending: _pending, Name: name), static (state, key, response, storedAt, expiresAt) =>
+                    state.Pending.Upsert(state.Name, key, response, storedAt, expiresAt));
             }
             if (_pending.Count > MaxPending)
             {
@@ -176,7 +171,7 @@ internal sealed class CacheSharing : IAsyncDisposable
             }
             if (_pending.Count != 0)
             {
-                DnsCacheRow[] rows = [.. _pending.Values];
+                DnsCacheRow[] rows = _pending.ToRows();
                 // A failure keeps the rows for the next write.
                 long version = await _store.WriteCacheAsync(rows, cancellationToken).ConfigureAwait(false);
                 _pending.Clear();
@@ -263,21 +258,258 @@ internal sealed class CacheSharing : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync() => await StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-
-    private sealed class CacheKeyComparer : IEqualityComparer<(string Cache, byte[] Key)>
+    public async ValueTask DisposeAsync()
     {
-        public static readonly CacheKeyComparer Instance = new();
+        await StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        _pending.Dispose();
+    }
 
-        public bool Equals((string Cache, byte[] Key) x, (string Cache, byte[] Key) y) =>
-            StringComparer.Ordinal.Equals(x.Cache, y.Cache) && x.Key.AsSpan().SequenceEqual(y.Key);
+    /// <summary>
+    /// Open-addressed map of pending cache writes backed by <see cref="ChunkedByteStore"/>.
+    /// Keeps up to <see cref="MaxPending"/> unwritten rows in pooled byte chunks with zero per-entry managed objects
+    /// or GC references while waiting for a retry. Accessed only under <see cref="_ioLock"/>.
+    /// </summary>
+    private sealed class PendingStore : IDisposable
+    {
+        // Blob layout: [0..2) ushort cacheId, [2..4) ushort keyLen, [4..12) long storedAt, [12..20) long expiresAt,
+        //              [20..20+keyLen) key bytes, [20+keyLen..end) response bytes.
+        private const int HeaderSize = 20;
 
-        public int GetHashCode((string Cache, byte[] Key) obj)
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Bucket
+        {
+            public uint Hash; // 0 means empty.
+            public ChunkHandle Handle;
+        }
+
+        private readonly ref struct BlobParts(ushort cacheId, long storedAt, long expiresAt, ReadOnlySpan<byte> key, ReadOnlySpan<byte> response)
+        {
+            public readonly ushort CacheId = cacheId;
+            public readonly long StoredAt = storedAt;
+            public readonly long ExpiresAt = expiresAt;
+            public readonly ReadOnlySpan<byte> Key = key;
+            public readonly ReadOnlySpan<byte> Response = response;
+        }
+
+        private readonly ChunkedByteStore _blobs = new(chunkSize: 1024 * 1024, maxPooledChunks: 4, synchronized: false);
+        private readonly List<string> _cacheNames = [];
+        private Bucket[] _buckets = [];
+        private int _count;
+
+        public int Count => _count;
+
+        public void Upsert(string cache, ReadOnlySpan<byte> key, ReadOnlySpan<byte> response, long storedAt, long expiresAt)
+        {
+            ushort cacheId = GetOrAddCacheId(cache);
+            uint hash = HashKey(cacheId, key);
+            int blobSize = HeaderSize + key.Length + response.Length;
+            var parts = new BlobParts(cacheId, storedAt, expiresAt, key, response);
+
+            int idx = FindBucket(hash, cacheId, key);
+            if (idx >= 0)
+            {
+                _blobs.Set(_buckets[idx].Handle, blobSize, parts, WriteBlob);
+                CompactIfNeeded();
+            }
+            else
+            {
+                ChunkHandle handle = _blobs.Add(blobSize, parts, WriteBlob);
+                InsertBucket(hash, handle);
+            }
+        }
+
+        public void Remove(string cache, ReadOnlySpan<byte> key)
+        {
+            if (_count == 0 || !TryGetCacheId(cache, out ushort cacheId)) return;
+            uint hash = HashKey(cacheId, key);
+            int idx = FindBucket(hash, cacheId, key);
+            if (idx < 0) return;
+            ChunkHandle handle = _buckets[idx].Handle;
+            RemoveBucketAt(idx);
+            _blobs.Remove(handle);
+            CompactIfNeeded();
+        }
+
+        public void RemoveCache(string cache)
+        {
+            if (_count == 0 || !TryGetCacheId(cache, out ushort cacheId)) return;
+            int removed = 0;
+            int i = 0;
+            while (i < _buckets.Length)
+            {
+                if (_buckets[i].Hash == 0) { i++; continue; }
+                ChunkHandle handle = _buckets[i].Handle;
+                ReadOnlySpan<byte> blob = _blobs.GetSpan(handle);
+                ushort storedCacheId = Unsafe.ReadUnaligned<ushort>(ref MemoryMarshal.GetReference(blob));
+                if (storedCacheId == cacheId)
+                {
+                    RemoveBucketAt(i);
+                    _blobs.Remove(handle);
+                    removed++;
+                    continue;
+                }
+                i++;
+            }
+            if (removed > 0) CompactIfNeeded();
+        }
+
+        public DnsCacheRow[] ToRows()
+        {
+            if (_count == 0) return [];
+            var rows = new DnsCacheRow[_count];
+            int n = 0;
+            for (int i = 0; i < _buckets.Length; i++)
+            {
+                if (_buckets[i].Hash == 0) continue;
+                ReadOnlySpan<byte> blob = _blobs.GetSpan(_buckets[i].Handle);
+                ref byte r = ref MemoryMarshal.GetReference(blob);
+                ushort cacheId = Unsafe.ReadUnaligned<ushort>(ref r);
+                int keyLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, 2));
+                long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref r, 4));
+                long expiresAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref r, 12));
+                byte[] key = blob.Slice(HeaderSize, keyLen).ToArray();
+                byte[] response = blob[(HeaderSize + keyLen)..].ToArray();
+                rows[n++] = new DnsCacheRow(_cacheNames[cacheId], key, storedAt, expiresAt, response);
+            }
+            return rows;
+        }
+
+        public void Clear()
+        {
+            _buckets = [];
+            _count = 0;
+            _blobs.Clear();
+            _blobs.TrimExcess();
+        }
+
+        public void Dispose()
+        {
+            Clear();
+            _blobs.Dispose();
+        }
+
+        private static void WriteBlob(Span<byte> dst, BlobParts state)
+        {
+            ref byte r = ref MemoryMarshal.GetReference(dst);
+            Unsafe.WriteUnaligned(ref r, state.CacheId);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, 2), (ushort)state.Key.Length);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, 4), state.StoredAt);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, 12), state.ExpiresAt);
+            state.Key.CopyTo(dst[HeaderSize..]);
+            state.Response.CopyTo(dst[(HeaderSize + state.Key.Length)..]);
+        }
+
+        private ushort GetOrAddCacheId(string cache)
+        {
+            for (int i = 0; i < _cacheNames.Count; i++)
+                if (StringComparer.Ordinal.Equals(_cacheNames[i], cache)) return (ushort)i;
+            int id = _cacheNames.Count;
+            _cacheNames.Add(cache);
+            return (ushort)id;
+        }
+
+        private bool TryGetCacheId(string cache, out ushort cacheId)
+        {
+            for (int i = 0; i < _cacheNames.Count; i++)
+            {
+                if (StringComparer.Ordinal.Equals(_cacheNames[i], cache))
+                {
+                    cacheId = (ushort)i;
+                    return true;
+                }
+            }
+            cacheId = 0;
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int FindBucket(uint hash, ushort cacheId, ReadOnlySpan<byte> key)
+        {
+            Bucket[] buckets = _buckets;
+            int len = buckets.Length;
+            if (len == 0) return -1;
+            int mask = len - 1;
+            int idx = (int)hash & mask;
+            while (true)
+            {
+                uint bh = buckets[idx].Hash;
+                if (bh == 0) return -1;
+                if (bh == hash)
+                {
+                    ReadOnlySpan<byte> blob = _blobs.GetSpan(buckets[idx].Handle);
+                    ref byte r = ref MemoryMarshal.GetReference(blob);
+                    ushort storedCacheId = Unsafe.ReadUnaligned<ushort>(ref r);
+                    int keyLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, 2));
+                    if (storedCacheId == cacheId && keyLen == key.Length && blob.Slice(HeaderSize, keyLen).SequenceEqual(key))
+                        return idx;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        private void InsertBucket(uint hash, ChunkHandle handle)
+        {
+            if (_buckets.Length == 0 || (_count + 1) * 10 >= _buckets.Length * 7)
+                GrowBuckets();
+            int mask = _buckets.Length - 1;
+            int idx = (int)hash & mask;
+            while (_buckets[idx].Hash != 0) idx = (idx + 1) & mask;
+            _buckets[idx] = new Bucket { Hash = hash, Handle = handle };
+            _count++;
+        }
+
+        /// <summary>Removes the bucket at <paramref name="index"/> using Knuth Algorithm R backward-shift (no tombstones).</summary>
+        private void RemoveBucketAt(int index)
+        {
+            Bucket[] buckets = _buckets;
+            int mask = buckets.Length - 1;
+            int hole = index;
+            int scan = (hole + 1) & mask;
+            while (buckets[scan].Hash != 0)
+            {
+                int home = (int)buckets[scan].Hash & mask;
+                if (((hole - home) & mask) < ((scan - home) & mask))
+                {
+                    buckets[hole] = buckets[scan];
+                    hole = scan;
+                }
+                scan = (scan + 1) & mask;
+            }
+            buckets[hole] = default;
+            _count--;
+        }
+
+        private void GrowBuckets()
+        {
+            int newCap = _buckets.Length == 0 ? 64 : _buckets.Length * 2;
+            var next = new Bucket[newCap];
+            int mask = newCap - 1;
+            for (int i = 0; i < _buckets.Length; i++)
+            {
+                uint h = _buckets[i].Hash;
+                if (h == 0) continue;
+                int idx = (int)h & mask;
+                while (next[idx].Hash != 0) idx = (idx + 1) & mask;
+                next[idx] = _buckets[i];
+            }
+            _buckets = next;
+        }
+
+        private void CompactIfNeeded()
+        {
+            long alloc = _blobs.AllocatedBytes;
+            if (alloc > 0 && _blobs.DeadBytes * 4 >= alloc)
+                _blobs.Compact(0.25);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint HashKey(ushort cacheId, ReadOnlySpan<byte> key)
         {
             HashCode hc = default;
-            hc.Add(obj.Cache, StringComparer.Ordinal);
-            hc.AddBytes(obj.Key);
-            return hc.ToHashCode();
+            hc.Add(cacheId);
+            hc.AddBytes(key);
+            uint h = (uint)hc.ToHashCode();
+            return h == 0 ? 1u : h;
         }
     }
 }

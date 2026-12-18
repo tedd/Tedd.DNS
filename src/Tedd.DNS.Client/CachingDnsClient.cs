@@ -61,6 +61,9 @@ public sealed class DnsCacheOptions
     public long CleanupSeconds { get; set; } = 60;
 }
 
+/// <summary>A delegate that receives one changed cache entry as zero-copy spans from <see cref="CachingDnsClient.TakeChanges{TState}"/>.</summary>
+public delegate void DnsCachedChangeAction<in TState>(TState state, ReadOnlySpan<byte> key, ReadOnlySpan<byte> response, long storedAt, long expiresAt);
+
 /// <summary>A cached response with wall clock times, for the transfer of a cache to a store or to another server.</summary>
 /// <param name="Key">The cache key: lower-case question name in wire format, type, class, and one octet of flags.</param>
 /// <param name="Response">The response as received.</param>
@@ -465,6 +468,18 @@ public sealed class CachingDnsClient : IDnsClient
     public int TakeChanges(ICollection<DnsCachedResponse> output)
     {
         ArgumentNullException.ThrowIfNull(output);
+        return TakeChanges(output, static (target, key, resp, storedAt, expiresAt) =>
+            target.Add(new DnsCachedResponse(key.ToArray(), resp.ToArray(), storedAt, expiresAt)));
+    }
+
+    /// <summary>
+    /// Delivers the responses stored since the last call as zero-copy spans to <paramref name="consumer"/> and forgets them.
+    /// A response that was removed or replaced since it was stored is left out.
+    /// </summary>
+    /// <returns>The number of delivered responses.</returns>
+    public int TakeChanges<TState>(TState state, DnsCachedChangeAction<TState> consumer)
+    {
+        ArgumentNullException.ThrowIfNull(consumer);
         if (!_trackChanges) return 0;
         long now = Now, unixNow = _time.GetUtcNow().ToUnixTimeMilliseconds();
         int added = 0;
@@ -480,7 +495,7 @@ public sealed class CachingDnsClient : IDnsClient
                     if (!found) continue; // Removed or replaced since it was recorded.
                     ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(meta.Blob);
                     ReadBlobParts(blob, out ReadOnlySpan<byte> key, out ReadOnlySpan<byte> resp);
-                    output.Add(new DnsCachedResponse(key.ToArray(), resp.ToArray(), unixNow - (now - meta.StoredAt), unixNow - (now - meta.ExpiresAt)));
+                    consumer(state, key, resp, unixNow - (now - meta.StoredAt), unixNow - (now - meta.ExpiresAt));
                     added++;
                 }
                 changes.Clear();

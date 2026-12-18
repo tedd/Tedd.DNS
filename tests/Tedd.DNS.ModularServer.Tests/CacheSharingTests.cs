@@ -167,6 +167,160 @@ public sealed class CacheSharingTests
         Assert.AreEqual(1, await RowCountAsync(memory));
     }
 
+    private static (byte[] Query, byte[] Response) BuildAnswer(string name, string ip, uint ttl = 300)
+    {
+        DnsMessage query = DnsMessage.CreateQuery(name, DnsRecordType.A);
+        DnsMessage response = DnsMessage.CreateResponse(query);
+        response.AddAnswer(IPAddress.Parse(ip), ttl);
+        return (query.ToArray(), response.ToArray());
+    }
+
+    private static string FirstAddress(byte[] wireResponse)
+    {
+        Assert.IsTrue(DnsMessage.TryParse(wireResponse, out DnsMessage? msg));
+        return msg.Answers.Select(r => r.Data).OfType<ARecordData>().Single().Address.ToString();
+    }
+
+    private sealed class StubClient : IDnsClient
+    {
+        public ValueTask<int> QueryAsync(ReadOnlyMemory<byte> query, Memory<byte> responseBuffer, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [TestMethod]
+    public async Task Pending_DeduplicatesUpdatedKeyAcrossFailedWrites()
+    {
+        var memory = new MemoryIoModule();
+        var io = new FailingCacheIo(memory) { WriteFailures = 1 };
+        await using var cache = new CachingDnsClient(new StubClient());
+        await using var sharing = new CacheSharing(io, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, () => TimeSpan.FromHours(1));
+        sharing.Attach(CacheSharing.Forward, cache);
+
+        (byte[] q1, byte[] r1) = BuildAnswer("dup.example.org", "10.1.1.1");
+        cache.Store(q1, r1);
+        await Assert.ThrowsAsync<IOException>(() => sharing.WriteAsync(CancellationToken.None));
+        Assert.AreEqual(0, await RowCountAsync(memory));
+
+        (byte[] q2, byte[] r2) = BuildAnswer("dup.example.org", "10.2.2.2");
+        cache.Store(q2, r2);
+        await sharing.WriteAsync(CancellationToken.None);
+
+        IReadOnlyList<DnsCacheRow> rows = await memory.ReadCacheAsync(0);
+        Assert.HasCount(1, rows);
+        Assert.AreEqual(CacheSharing.Forward, rows[0].Cache);
+        Assert.AreEqual("10.2.2.2", FirstAddress(rows[0].Response));
+    }
+
+    [TestMethod]
+    public async Task Pending_RemovesSpecificKeysOnPatternFlushAfterFailedWrite()
+    {
+        var memory = new MemoryIoModule();
+        var io = new FailingCacheIo(memory) { WriteFailures = 1 };
+        await using var cache = new CachingDnsClient(new StubClient());
+        await using var sharing = new CacheSharing(io, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, () => TimeSpan.FromHours(1));
+        sharing.Attach(CacheSharing.Forward, cache);
+
+        foreach (string name in new[] { "a.example.org", "b.example.org", "keep.test" })
+        {
+            (byte[] q, byte[] r) = BuildAnswer(name, "10.7.7.7");
+            cache.Store(q, r);
+        }
+
+        await Assert.ThrowsAsync<IOException>(() => sharing.WriteAsync(CancellationToken.None));
+        Assert.AreEqual(2, sharing.Remove(CacheSharing.Forward, cache, DnsNamePattern.Parse("*.example.org")));
+
+        await sharing.WriteAsync(CancellationToken.None);
+        IReadOnlyList<DnsCacheRow> rows = await memory.ReadCacheAsync(0);
+        Assert.HasCount(1, rows);
+        Assert.IsTrue(DnsMessage.TryParse(rows[0].Response, out DnsMessage? msg));
+        Assert.AreEqual("keep.test", msg.Questions[0].Name.ToString(false));
+    }
+
+    [TestMethod]
+    public async Task Pending_RemovesOnlyFlushedCacheOnFullFlushAfterFailedWrite()
+    {
+        var memory = new MemoryIoModule();
+        var io = new FailingCacheIo(memory) { WriteFailures = 1 };
+        await using var forward = new CachingDnsClient(new StubClient());
+        await using var root = new CachingDnsClient(new StubClient());
+        await using var sharing = new CacheSharing(io, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, () => TimeSpan.FromHours(1));
+        sharing.Attach(CacheSharing.Forward, forward);
+        sharing.Attach(CacheSharing.Root, root);
+
+        (byte[] q1, byte[] r1) = BuildAnswer("fwd.example.org", "10.1.1.1");
+        (byte[] q2, byte[] r2) = BuildAnswer("root.example.org", "10.2.2.2");
+        forward.Store(q1, r1);
+        root.Store(q2, r2);
+
+        await Assert.ThrowsAsync<IOException>(() => sharing.WriteAsync(CancellationToken.None));
+        Assert.AreEqual(1, sharing.Remove(CacheSharing.Forward, forward, DnsNamePattern.All));
+
+        await sharing.WriteAsync(CancellationToken.None);
+        IReadOnlyList<DnsCacheRow> rows = await memory.ReadCacheAsync(0);
+        Assert.HasCount(1, rows);
+        Assert.AreEqual(CacheSharing.Root, rows[0].Cache);
+        Assert.AreEqual("10.2.2.2", FirstAddress(rows[0].Response));
+    }
+
+    [TestMethod]
+    public async Task Pending_SameKeyInDifferentCaches_AreKeptSeparate()
+    {
+        var memory = new MemoryIoModule();
+        var io = new FailingCacheIo(memory) { WriteFailures = 1 };
+        await using var forward = new CachingDnsClient(new StubClient());
+        await using var root = new CachingDnsClient(new StubClient());
+        await using var sharing = new CacheSharing(io, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, () => TimeSpan.FromHours(1));
+        sharing.Attach(CacheSharing.Forward, forward);
+        sharing.Attach(CacheSharing.Root, root);
+
+        (byte[] q1, byte[] r1) = BuildAnswer("same.example.org", "10.1.1.1");
+        (byte[] q2, byte[] r2) = BuildAnswer("same.example.org", "10.2.2.2");
+        forward.Store(q1, r1);
+        root.Store(q2, r2);
+
+        await Assert.ThrowsAsync<IOException>(() => sharing.WriteAsync(CancellationToken.None));
+        await sharing.WriteAsync(CancellationToken.None);
+
+        IReadOnlyList<DnsCacheRow> rows = await memory.ReadCacheAsync(0);
+        Assert.HasCount(2, rows);
+        Assert.AreEqual("10.1.1.1", FirstAddress(rows.Single(r => r.Cache == CacheSharing.Forward).Response));
+        Assert.AreEqual("10.2.2.2", FirstAddress(rows.Single(r => r.Cache == CacheSharing.Root).Response));
+    }
+
+    [TestMethod]
+    public async Task Pending_ManyEntriesAcrossFailedWrites_AllWrittenAndCleared()
+    {
+        var memory = new MemoryIoModule();
+        var io = new FailingCacheIo(memory) { WriteFailures = 2 };
+        await using var cache = new CachingDnsClient(new StubClient());
+        await using var sharing = new CacheSharing(io, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, () => TimeSpan.FromHours(1));
+        sharing.Attach(CacheSharing.Forward, cache);
+
+        for (int i = 0; i < 1_000; i++)
+        {
+            (byte[] q, byte[] r) = BuildAnswer($"h{i}.batch1.example", "10.3.3.3");
+            cache.Store(q, r);
+        }
+        await Assert.ThrowsAsync<IOException>(() => sharing.WriteAsync(CancellationToken.None));
+
+        for (int i = 0; i < 1_000; i++)
+        {
+            (byte[] q, byte[] r) = BuildAnswer($"h{i}.batch2.example", "10.4.4.4");
+            cache.Store(q, r);
+        }
+        await Assert.ThrowsAsync<IOException>(() => sharing.WriteAsync(CancellationToken.None));
+
+        await sharing.WriteAsync(CancellationToken.None);
+        IReadOnlyList<DnsCacheRow> rows = await memory.ReadCacheAsync(0);
+        Assert.HasCount(2_000, rows);
+        Assert.AreEqual(2_000, sharing.Written);
+
+        // Second write should have nothing pending.
+        await sharing.WriteAsync(CancellationToken.None);
+        Assert.AreEqual(2_000, sharing.Written);
+    }
+
     /// <summary>A store whose cache store fails on request; everything else goes to the memory module.</summary>
     private sealed class FailingCacheIo(MemoryIoModule inner) : IDnsIoModule, IDnsCacheStore
     {
