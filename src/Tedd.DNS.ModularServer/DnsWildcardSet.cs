@@ -1,5 +1,7 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Tedd.DNS.Modular;
 
@@ -12,37 +14,45 @@ namespace Tedd.DNS.Modular;
 /// pattern of the form <c>*.example.com</c> is a lookup of each parent domain of the name in a set. Only the other
 /// patterns (<c>ads*.example.com</c>, <c>*-tracker.*</c>) are tried one by one.</para>
 /// <para>A match does not allocate. The object does not change after its construction, so it is safe for concurrent use.</para>
-/// <para>The patterns are kept as UTF-8 bytes in one <see cref="Utf8StringStore"/>; the two sets refer to byte ranges of
-/// it, so a large list costs a few arrays, not one string per pattern. A name is converted to UTF-8 one time per match.</para>
+/// <para>All patterns (exact, suffix, and scanned) are kept as UTF-8 bytes in one <see cref="Utf8StringStore"/>; the
+/// tables refer to byte ranges of it, so a large list costs a few arrays, not one string per pattern. A name is
+/// converted to UTF-8 one time per match.</para>
 /// </remarks>
 public sealed class DnsWildcardSet
 {
+    [StructLayout(LayoutKind.Sequential)]
     private readonly struct ScannedPattern
     {
-        public readonly string Pattern;
-        public readonly string Prefix;
-        public readonly string Suffix;
-        public readonly int MinLength;
+        public readonly int ChunkIndex;
+        public readonly int Offset;
+        public readonly int Length;
+        public readonly int PrefixLength;
+        public readonly int SuffixLength;
+        public readonly int MinByteLength;
         public readonly bool IsSingleStar;
 
-        public ScannedPattern(string pattern)
+        public ScannedPattern(int chunkIndex, int offset, ReadOnlySpan<byte> pattern)
         {
-            Pattern = pattern;
-            ReadOnlySpan<char> span = pattern.AsSpan();
-            int firstWild = span.IndexOfAny('*', '?');
-            Prefix = firstWild > 0 ? pattern[..firstWild] : "";
-            int lastWild = span.LastIndexOfAny('*', '?');
-            Suffix = lastWild >= 0 && lastWild < span.Length - 1 ? pattern[(lastWild + 1)..] : "";
-            IsSingleStar = firstWild >= 0 && firstWild == lastWild && span[firstWild] == '*';
+            ChunkIndex = chunkIndex;
+            Offset = offset;
+            Length = pattern.Length;
+            int firstWild = pattern.IndexOfAny((byte)'*', (byte)'?');
+            PrefixLength = firstWild > 0 ? firstWild : 0;
+            int lastWild = pattern.LastIndexOfAny((byte)'*', (byte)'?');
+            SuffixLength = lastWild >= 0 && lastWild < pattern.Length - 1 ? pattern.Length - lastWild - 1 : 0;
+            IsSingleStar = firstWild >= 0 && firstWild == lastWild && pattern[firstWild] == (byte)'*';
             int minLen = 0;
-            foreach (char c in span)
-                if (c != '*') minLen++;
-            MinLength = minLen;
+            foreach (byte b in pattern)
+                if (b != (byte)'*') minLen++;
+            MinByteLength = minLen;
         }
     }
 
+    private const WildcardOptions MatchOptions = WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant;
+
     private readonly Utf8SliceSet _exact;
     private readonly Utf8SliceSet _suffix; // "*.example.com" is stored as "example.com"
+    private readonly byte[][] _scannedChunks;
     private readonly ScannedPattern[] _scanned;
 
     /// <summary>The number of patterns, without duplicates.</summary>
@@ -68,7 +78,9 @@ public sealed class DnsWildcardSet
         ArgumentNullException.ThrowIfNull(values);
         var exact = new Utf8SliceSet(values);
         var suffix = new Utf8SliceSet(values);
-        var scannedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Utf8SliceSet? scannedSeen = null;
+        List<byte[]>? scannedChunks = null;
+        Dictionary<byte[], int>? scannedChunkIndex = null;
         var scanned = new List<ScannedPattern>();
         Utf8Text.ForEachDecoded(values, (handle, value) =>
         {
@@ -87,14 +99,28 @@ public sealed class DnsWildcardSet
             }
             else
             {
-                string pattern = normalized.ToString();
-                if (scannedNames.Add(pattern)) scanned.Add(new ScannedPattern(pattern));
+                (int offset, int length) = Utf8Text.ByteRange(value, start, normalized.Length);
+                scannedSeen ??= new Utf8SliceSet(values);
+                if (!scannedSeen.Add(handle, offset, length)) return;
+                ArraySegment<byte> segment = values.Store.GetUtf8Segment(handle);
+                byte[] chunk = segment.Array ?? [];
+                scannedChunkIndex ??= new Dictionary<byte[], int>(ReferenceEqualityComparer.Instance);
+                if (!scannedChunkIndex.TryGetValue(chunk, out int chunkIdx))
+                {
+                    scannedChunks ??= [];
+                    chunkIdx = scannedChunks.Count;
+                    scannedChunks.Add(chunk);
+                    scannedChunkIndex.Add(chunk, chunkIdx);
+                }
+                int absOffset = segment.Offset + offset;
+                scanned.Add(new ScannedPattern(chunkIdx, absOffset, new ReadOnlySpan<byte>(chunk, absOffset, length)));
             }
         });
         exact.TrimBuildData();
         suffix.TrimBuildData();
         _exact = exact;
         _suffix = suffix;
+        _scannedChunks = scannedChunks is not null ? [.. scannedChunks] : [];
         _scanned = [.. scanned];
         Count = _exact.Count + _suffix.Count + _scanned.Length;
     }
@@ -119,48 +145,34 @@ public sealed class DnsWildcardSet
     /// <summary>The first pattern that matches the full name, or null. This call allocates the text of the pattern it returns.</summary>
     public string? FindMatch(ReadOnlySpan<char> name) => Find(name, out string? pattern, wantPattern: true) ? pattern : null;
 
-    [System.Runtime.CompilerServices.SkipLocalsInit]
+    [SkipLocalsInit]
     private bool Find(ReadOnlySpan<char> name, out string? pattern, bool wantPattern)
     {
         pattern = null;
+        if (Count == 0) return false;
         name = Normalize(name);
         if (name.IsEmpty) return false;
-        if (_exact.Count > 0 || _suffix.Count > 0)
+
+        byte[]? rented = null;
+        int max = Utf8Text.MaxBytes(name.Length);
+        Span<byte> buffer = max <= Utf8Text.StackBytes ? stackalloc byte[max] : (rented = ArrayPool<byte>.Shared.Rent(max));
+        try
         {
-            byte[]? rented = null;
-            int max = Utf8Text.MaxBytes(name.Length);
-            Span<byte> buffer = max <= Utf8Text.StackBytes ? stackalloc byte[max] : (rented = ArrayPool<byte>.Shared.Rent(max));
-            try
-            {
-                // A name with a lone surrogate equals no stored pattern; only the scanned patterns can match it.
-                if (Utf8Text.TryEncode(name, buffer, out int written) && FindInSets(buffer[..written], ref pattern, wantPattern)) return true;
-            }
-            finally
-            {
-                if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
-            }
+            // A name with a lone surrogate has no UTF-8 form and equals no stored pattern.
+            if (!Utf8Text.TryEncode(name, buffer, out int written)) return false;
+            return FindUtf8(buffer[..written], ref pattern, wantPattern);
         }
-        ScannedPattern[] scanned = _scanned;
-        for (int i = 0; i < scanned.Length; i++)
+        finally
         {
-            ref readonly ScannedPattern sp = ref scanned[i];
-            if (name.Length < sp.MinLength) continue;
-            if (sp.Prefix.Length > 0 && !name.StartsWith(sp.Prefix, StringComparison.OrdinalIgnoreCase)) continue;
-            if (sp.Suffix.Length > 0 && !name.EndsWith(sp.Suffix, StringComparison.OrdinalIgnoreCase)) continue;
-            if (sp.IsSingleStar || MatchGlobIgnoreCase(name, sp.Pattern))
-            {
-                pattern = sp.Pattern;
-                return true;
-            }
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
         }
-        return false;
     }
 
-    private bool FindInSets(ReadOnlySpan<byte> name, ref string? pattern, bool wantPattern)
+    private bool FindUtf8(ReadOnlySpan<byte> name, ref string? pattern, bool wantPattern)
     {
         if (_exact.TryGetValue(name, out ReadOnlySpan<byte> exact))
         {
-            if (wantPattern) pattern = System.Text.Encoding.UTF8.GetString(exact);
+            if (wantPattern) pattern = Encoding.UTF8.GetString(exact);
             return true;
         }
         if (_suffix.Count > 0 && name.Length > _suffix.MinByteLength + 1)
@@ -178,63 +190,25 @@ public sealed class DnsWildcardSet
                 if (rest.Length < minSuffix) break;
                 if (rest.Length > maxSuffix) continue;
                 if (!_suffix.TryGetValue(rest, out ReadOnlySpan<byte> parent)) continue;
-                if (wantPattern) pattern = "*." + System.Text.Encoding.UTF8.GetString(parent);
+                if (wantPattern) pattern = "*." + Encoding.UTF8.GetString(parent);
+                return true;
+            }
+        }
+        ScannedPattern[] scanned = _scanned;
+        byte[][] chunks = _scannedChunks;
+        for (int i = 0; i < scanned.Length; i++)
+        {
+            ref readonly ScannedPattern sp = ref scanned[i];
+            if (name.Length < sp.MinByteLength) continue;
+            ReadOnlySpan<byte> pat = new(chunks[sp.ChunkIndex], sp.Offset, sp.Length);
+            if (sp.PrefixLength > 0 && !Utf8Text.EqualsIgnoreAsciiCase(name[..sp.PrefixLength], pat[..sp.PrefixLength])) continue;
+            if (sp.SuffixLength > 0 && !Utf8Text.EqualsIgnoreAsciiCase(name[^sp.SuffixLength..], pat[^sp.SuffixLength..])) continue;
+            if (sp.IsSingleStar || WildcardMatch.IsMatch(name, pat, MatchOptions, WildcardEncoding.Utf8))
+            {
+                if (wantPattern) pattern = Encoding.UTF8.GetString(pat);
                 return true;
             }
         }
         return false;
-    }
-
-    /// <summary>
-    /// Guaranteed O(text.Length * pattern.Length) iterative glob match for '*' and '?'.
-    /// Zero allocations, zero recursion, no exponential backtracking.
-    /// </summary>
-    private static bool MatchGlobIgnoreCase(ReadOnlySpan<char> text, ReadOnlySpan<char> pattern)
-    {
-        int ti = 0, pi = 0;
-        int starPi = -1, starTi = 0;
-        int tLen = text.Length, pLen = pattern.Length;
-        while (ti < tLen)
-        {
-            if (pi < pLen)
-            {
-                char pc = pattern[pi];
-                if (pc == '?' || CharsEqualIgnoreCase(pc, text[ti]))
-                {
-                    ti++;
-                    pi++;
-                    continue;
-                }
-                if (pc == '*')
-                {
-                    starPi = pi++;
-                    starTi = ti;
-                    continue;
-                }
-            }
-            if (starPi >= 0)
-            {
-                pi = starPi + 1;
-                ti = ++starTi;
-            }
-            else
-            {
-                return false;
-            }
-        }
-        while (pi < pLen && pattern[pi] == '*') pi++;
-        return pi == pLen;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool CharsEqualIgnoreCase(char a, char b)
-    {
-        if (a == b) return true;
-        if ((a | b) <= 0x7F)
-        {
-            uint la = (uint)(a | 0x20);
-            return la == (uint)(b | 0x20) && (la - 'a') <= ('z' - 'a');
-        }
-        return char.ToUpperInvariant(a) == char.ToUpperInvariant(b);
     }
 }
