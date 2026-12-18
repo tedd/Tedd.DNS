@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Globalization;
@@ -94,27 +95,33 @@ internal sealed class CachedKeyValueStore(IDnsIoModule io, string name) : IKeyVa
 /// A value list with a local copy. The copy is an immutable snapshot; the set view, the regular expression view, and the
 /// wildcard view are built at first use, so a list that is used only one way pays only for that way.
 /// </summary>
+/// <remarks>
+/// The snapshot keeps the values as UTF-8 bytes in one <see cref="Utf8StringStore"/> (<see cref="Utf8ValueList"/>), not as
+/// one string per value. The set view and the wildcard view refer to byte ranges of that store, so a list of 100,000
+/// domains holds a few large arrays instead of hundreds of thousands of objects. A change builds a new snapshot and
+/// never changes a published one, so readers take no lock.
+/// </remarks>
 internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
 {
-    private sealed class Snapshot(string[] values)
+    private sealed class Snapshot(Utf8ValueList values)
     {
-        public readonly string[] Values = values;
-        private readonly Lazy<FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>>> _set = new(() => BuildSet(values));
+        public readonly Utf8ValueList Values = values;
+        private readonly Lazy<Utf8SliceSet> _set = new(() => BuildSet(values));
         private readonly Lazy<(Regex[] Expressions, string[] Invalid)> _regex = new(() => BuildRegex(values));
         private readonly Lazy<DnsWildcardSet> _wildcards = new(() => new DnsWildcardSet(values));
 
-        public FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> Set => _set.Value;
+        public Utf8SliceSet Set => _set.Value;
         public Regex[] Expressions => _regex.Value.Expressions;
         public IReadOnlyList<string> Invalid => _regex.IsValueCreated ? _regex.Value.Invalid : [];
         public DnsWildcardSet Wildcards => _wildcards.Value;
     }
 
     private static readonly TimeSpan BacktrackingTimeout = TimeSpan.FromMilliseconds(100);
-    private volatile Snapshot _snapshot = new([]);
+    private volatile Snapshot _snapshot = new(Utf8ValueList.Empty);
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
     public string Name => name;
-    public int Count => _snapshot.Values.Length;
+    public int Count => _snapshot.Values.Count;
     public IReadOnlyList<string> Values => _snapshot.Values;
     public IReadOnlyList<string> InvalidPatterns => _snapshot.Invalid;
 
@@ -131,21 +138,24 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
         return value;
     }
 
-    private static FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> BuildSet(string[] values)
+    /// <summary>The set view: the normalized form of each value is a byte range of the value, so the set copies no bytes.</summary>
+    private static Utf8SliceSet BuildSet(Utf8ValueList values)
     {
-        var set = new HashSet<string>(values.Length, StringComparer.OrdinalIgnoreCase);
-        var lookup = set.GetAlternateLookup<ReadOnlySpan<char>>();
-        foreach (string value in values)
+        var set = new Utf8SliceSet(values, values.Count);
+        Utf8Text.ForEachDecoded(values, (handle, value) =>
         {
             ReadOnlySpan<char> normal = Normalize(value);
-            if (!normal.IsEmpty) lookup.Add(normal);
-        }
-        return set.ToFrozenSet(StringComparer.OrdinalIgnoreCase).GetAlternateLookup<ReadOnlySpan<char>>();
+            if (normal.IsEmpty) return;
+            (int offset, int length) = Utf8Text.ByteRange(value, Utf8Text.CharOffset(value, normal), normal.Length);
+            set.Add(handle, offset, length);
+        });
+        set.TrimBuildData();
+        return set;
     }
 
-    private static (Regex[], string[]) BuildRegex(string[] values)
+    private static (Regex[], string[]) BuildRegex(Utf8ValueList values)
     {
-        var expressions = new List<Regex>(values.Length);
+        var expressions = new List<Regex>(values.Count);
         var invalid = new List<string>();
         foreach (string value in values)
         {
@@ -176,23 +186,53 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
         return ([.. expressions], [.. invalid]);
     }
 
+    [System.Runtime.CompilerServices.SkipLocalsInit]
     public bool Contains(ReadOnlySpan<char> value)
     {
         value = Normalize(value);
-        return !value.IsEmpty && _snapshot.Set.Contains(value);
+        if (value.IsEmpty) return false;
+        Utf8SliceSet set = _snapshot.Set;
+        // A UTF-8 value has at least as many bytes as chars.
+        if (set.Count == 0 || value.Length > set.MaxByteLength) return false;
+        byte[]? rented = null;
+        int max = Utf8Text.MaxBytes(value.Length);
+        Span<byte> buffer = max <= Utf8Text.StackBytes ? stackalloc byte[max] : (rented = ArrayPool<byte>.Shared.Rent(max));
+        try
+        {
+            return Utf8Text.TryEncode(value, buffer, out int written) && set.Contains(buffer[..written]);
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
+    [System.Runtime.CompilerServices.SkipLocalsInit]
     public bool ContainsDomain(ReadOnlySpan<char> name)
     {
         if (name.Length > 1 && name[^1] == '.') name = name[..^1];
         if (name.IsEmpty) return false;
-        FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> set = _snapshot.Set;
-        while (true)
+        Utf8SliceSet set = _snapshot.Set;
+        if (set.Count == 0) return false;
+        byte[]? rented = null;
+        int max = Utf8Text.MaxBytes(name.Length);
+        Span<byte> buffer = max <= Utf8Text.StackBytes ? stackalloc byte[max] : (rented = ArrayPool<byte>.Shared.Rent(max));
+        try
         {
-            if (set.Contains(name)) return true;
-            int dot = name.IndexOf('.');
-            if (dot < 0 || dot == name.Length - 1) return false;
-            name = name[(dot + 1)..];
+            if (!Utf8Text.TryEncode(name, buffer, out int written)) return false;
+            // The name is converted one time; each parent domain is a byte range of it ('.' is one byte in UTF-8).
+            ReadOnlySpan<byte> rest = buffer[..written];
+            while (true)
+            {
+                if (set.Contains(rest)) return true;
+                int dot = rest.IndexOf((byte)'.');
+                if (dot < 0 || dot == rest.Length - 1) return false;
+                rest = rest[(dot + 1)..];
+            }
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
@@ -224,7 +264,7 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
         try
         {
             await io.AddListValuesAsync(name, added, cancellationToken).ConfigureAwait(false);
-            _snapshot = new Snapshot([.. _snapshot.Values, .. added]);
+            _snapshot = new Snapshot(Utf8ValueList.Concat(_snapshot.Values, added));
         }
         finally
         {
@@ -238,7 +278,7 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
         try
         {
             int removed = await io.RemoveListValuesAsync(name, [value], cancellationToken).ConfigureAwait(false);
-            _snapshot = new Snapshot(Array.FindAll(_snapshot.Values, v => !string.Equals(v, value, StringComparison.Ordinal)));
+            _snapshot = new Snapshot(_snapshot.Values.Without(value));
             return removed;
         }
         finally
@@ -254,7 +294,7 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
         try
         {
             await io.ReplaceListAsync(name, replacement, cancellationToken).ConfigureAwait(false);
-            _snapshot = new Snapshot(replacement);
+            _snapshot = new Snapshot(Utf8ValueList.Create(replacement));
         }
         finally
         {
@@ -268,9 +308,7 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
         try
         {
             IReadOnlyList<ListEntry> entries = await io.GetListAsync(name, cancellationToken).ConfigureAwait(false);
-            string[] values = new string[entries.Count];
-            for (int i = 0; i < values.Length; i++) values[i] = entries[i].Value;
-            _snapshot = new Snapshot(values);
+            _snapshot = new Snapshot(Utf8ValueList.Create(entries));
         }
         finally
         {

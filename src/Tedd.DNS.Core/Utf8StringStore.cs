@@ -322,6 +322,19 @@ public sealed class Utf8StringStore : IEnumerable<Utf8StringHandle>
         return s.Length == 0 ? default : new ReadOnlySpan<byte>(_chunks[s.Chunk].Buffer, s.Offset, s.Length);
     }
 
+    /// <summary>
+    /// The location of the UTF-8 bytes of a string: the chunk array, offset and length. For a store that does not change
+    /// any more (a snapshot), a caller can keep the segment and skip the handle lookup on each read. The segment stays
+    /// valid until <see cref="Compact(double)"/>, <see cref="Clear"/>, <see cref="Set(Utf8StringHandle, ReadOnlySpan{byte})"/>
+    /// or <see cref="Remove"/> of the same handle; after that it shows the old bytes and keeps the old chunk alive.
+    /// The caller must not write to the array.
+    /// </summary>
+    public ArraySegment<byte> GetUtf8Segment(Utf8StringHandle handle)
+    {
+        ref Slot s = ref GetSlot(handle);
+        return s.Length == 0 ? ArraySegment<byte>.Empty : new ArraySegment<byte>(_chunks[s.Chunk].Buffer!, s.Offset, s.Length);
+    }
+
     /// <summary>The UTF-8 bytes of a string, or false when the handle is default or stale.</summary>
     public bool TryGetUtf8(Utf8StringHandle handle, out ReadOnlySpan<byte> utf8)
     {
