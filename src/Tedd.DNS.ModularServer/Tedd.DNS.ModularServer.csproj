@@ -7,7 +7,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.9.0" />
-    <PackageReference Include="Tedd.WildcardMatch" Version="2.5.0" />
+    <PackageReference Include="Tedd.WildcardMatch" Version="2.6.0" />
     <InternalsVisibleTo Include="Tedd.DNS.ModularServer.Tests" />
   </ItemGroup>
   <ItemGroup>

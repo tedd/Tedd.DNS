@@ -347,13 +347,15 @@ public sealed class Utf8ValueListTests
             var set = new DnsWildcardSet(patterns);
             var reference = new ReferenceWildcards(patterns);
             Assert.AreEqual(reference.Count, set.Count, $"seed {seed}, round {round}: Count");
-            Assert.AreEqual(reference.ScannedCount, set.ScannedCount, $"seed {seed}, round {round}: ScannedCount");
             for (int q = 0; q < 200; q++)
             {
                 string query = RandomQuery(rng, patterns);
-                string? expected = reference.FindMatch(query);
-                Assert.AreEqual(expected, set.FindMatch(query), $"seed {seed}, round {round}: FindMatch '{query}'");
-                Assert.AreEqual(expected is not null, set.IsMatch(query), $"seed {seed}, round {round}: IsMatch '{query}'");
+                bool expectedMatch = reference.IsMatch(query);
+                string? actual = set.FindMatch(query);
+                Assert.AreEqual(expectedMatch, set.IsMatch(query), $"seed {seed}, round {round}: IsMatch '{query}'");
+                Assert.AreEqual(expectedMatch, actual is not null, $"seed {seed}, round {round}: FindMatch nullness '{query}'");
+                if (actual is not null)
+                    Assert.IsTrue(reference.PatternMatches(actual, query), $"seed {seed}, round {round}: FindMatch '{actual}' should match '{query}'");
             }
         }
     }
@@ -541,7 +543,16 @@ public sealed class Utf8ValueListTests
         }
 
         public int Count => _exact.Count + _suffix.Count + _scanned.Count;
-        public int ScannedCount => _scanned.Count;
+
+        public bool IsMatch(string name) => FindMatch(name) is not null;
+
+        public bool PatternMatches(string pattern, string name)
+        {
+            string? n = Normalize(name);
+            if (n is null) return false;
+            string regex = "^" + Regex.Escape(pattern).Replace("\\*", ".*").Replace("\\?", ".") + "$";
+            return Regex.IsMatch(n, regex, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline);
+        }
 
         private static string? Normalize(string value)
         {

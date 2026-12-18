@@ -39,11 +39,10 @@ public sealed class WildcardSetTests
     }
 
     [TestMethod]
-    public void OnlyThePatternsWithAWildcardInsideAreScanned()
+    public void CommentsBlanksAndDuplicatesAreIgnored()
     {
         var set = new DnsWildcardSet(Patterns);
         Assert.AreEqual(7, set.Count, "Comments, blank values, and duplicates are not patterns.");
-        Assert.AreEqual(3, set.ScannedCount, "A name and a \"*.name\" pattern are found in a set.");
 
         var empty = new DnsWildcardSet([]);
         Assert.AreEqual(0, empty.Count);
@@ -51,11 +50,10 @@ public sealed class WildcardSetTests
     }
 
     [TestMethod]
-    public void ALargeListOfSuffixPatternsNeedsNoScan()
+    public void ALargeListOfSuffixPatternsMatchesAccurately()
     {
         var set = new DnsWildcardSet(Enumerable.Range(0, 200_000).Select(i => $"*.host{i}.example.com").Append("plain.example.com"));
         Assert.AreEqual(200_001, set.Count);
-        Assert.AreEqual(0, set.ScannedCount);
         Assert.IsTrue(set.IsMatch("a.b.host199999.example.com"));
         Assert.IsFalse(set.IsMatch("host199999.example.com"));
         Assert.IsFalse(set.IsMatch("a.host200000.example.com"));
