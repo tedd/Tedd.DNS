@@ -94,7 +94,7 @@ public sealed class UserScope
 /// module, decodes them, and keeps the newest records (configuration "Ui:QueryLogRecords", default 200 000) for the
 /// dashboard and the query log page.
 /// </summary>
-public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfiguration configuration, ILogger<QueryLogIndex> logger) : BackgroundService
+public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfiguration configuration, ILogger<QueryLogIndex> logger, StorageStatus? storage = null) : BackgroundService
 {
     // A batch that another server wrote with a clock that is behind ours can appear with an older time, so each read goes back this far.
     private const long OverlapMilliseconds = 60_000;
@@ -126,6 +126,7 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (storage is { IsAvailable: false }) return;
         TimeSpan interval = TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue("Ui:QueryLogSeconds", 5), 1, 3600));
         while (!stoppingToken.IsCancellationRequested)
         {

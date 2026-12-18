@@ -22,7 +22,7 @@ public sealed record DataUpgradeStep(int Version, string Title, string Descripti
 /// while steps are pending. Each step can run again without harm, and the version is written after each step, so an
 /// update that stops in the middle continues at the step that did not end.</para>
 /// </remarks>
-public sealed class DataUpgradeService(IDnsIoModule io, UserDirectory users, StoreWatcher watcher, SubscribedListService listService, ILogger<DataUpgradeService> logger) : IHostedService
+public sealed class DataUpgradeService(IDnsIoModule io, UserDirectory users, StoreWatcher watcher, SubscribedListService listService, ILogger<DataUpgradeService> logger, StorageStatus? storage = null) : IHostedService
 {
     /// <summary>The key-value store of the version.</summary>
     public const string Store = "ui.meta";
@@ -74,6 +74,7 @@ public sealed class DataUpgradeService(IDnsIoModule io, UserDirectory users, Sto
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        if (storage is { IsAvailable: false }) return;
         watcher.Changed += OnStoreChanged;
         try
         {

@@ -22,7 +22,7 @@ public sealed record SubscribedListProgress(string ListId, string Address, strin
 /// operation that also changes the synchronization token of the list, so the other servers read a complete list.</para>
 /// </remarks>
 public sealed class SubscribedListService(IDnsIoModule io, DnsData data, SettingsService settings, IHttpClientFactory httpClients, ILogger<SubscribedListService> logger,
-    IConfiguration? configuration = null, TimeProvider? timeProvider = null) : BackgroundService
+    IConfiguration? configuration = null, TimeProvider? timeProvider = null, StorageStatus? storage = null) : BackgroundService
 {
     /// <summary>The largest download in octets. A list beyond this size is refused, so a wrong URL cannot fill the memory.</summary>
     public const long MaxDownloadBytes = 256L * 1024 * 1024;
@@ -507,6 +507,7 @@ public sealed class SubscribedListService(IDnsIoModule io, DnsData data, Setting
     /// <summary>Looks for lists that are due: first after <see cref="StartDelay"/>, then at each <see cref="PollInterval"/>.</summary>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (storage is { IsAvailable: false }) return;
         // The first pass is soon after the start: it gives the lists of an older version their interval
         // and downloads the lists that became due while the server was stopped.
         TimeSpan wait = StartDelay;

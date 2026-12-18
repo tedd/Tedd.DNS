@@ -26,9 +26,11 @@ internal static class IdentityComponentsEndpointRouteBuilderExtensions
             HttpContext context,
             [FromServices] SignInManager<ApplicationUser> signInManager,
             [FromServices] ExternalSignIn external,
+            [FromServices] StorageStatus storage,
             [FromForm] string provider,
             [FromForm] string? returnUrl) =>
         {
+            if (!storage.IsAvailable) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             // A scheme that is turned off in the settings has no valid client data.
             if (!external.IsEnabled(provider)) return Results.NotFound();
 
@@ -58,8 +60,10 @@ internal static class IdentityComponentsEndpointRouteBuilderExtensions
             HttpContext context,
             [FromServices] UserManager<ApplicationUser> userManager,
             [FromServices] SignInManager<ApplicationUser> signInManager,
-            [FromServices] IAntiforgery antiforgery) =>
+            [FromServices] IAntiforgery antiforgery,
+            [FromServices] StorageStatus storage) =>
         {
+            if (!storage.IsAvailable) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             await antiforgery.ValidateRequestAsync(context);
 
             var user = await userManager.GetUserAsync(context.User);
@@ -84,8 +88,10 @@ internal static class IdentityComponentsEndpointRouteBuilderExtensions
             [FromServices] UserManager<ApplicationUser> userManager,
             [FromServices] SignInManager<ApplicationUser> signInManager,
             [FromServices] IAntiforgery antiforgery,
+            [FromServices] StorageStatus storage,
             [FromQuery] string? username) =>
         {
+            if (!storage.IsAvailable) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             await antiforgery.ValidateRequestAsync(context);
 
             var user = string.IsNullOrEmpty(username) ? null : await userManager.FindByNameAsync(username);

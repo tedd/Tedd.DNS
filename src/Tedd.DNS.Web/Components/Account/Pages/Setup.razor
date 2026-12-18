@@ -9,6 +9,7 @@
 @attribute [AllowAnonymous]
 
 @inject SetupService SetupState
+@inject StorageStatus Storage
 @inject UserManager<ApplicationUser> UserManager
 @inject SignInManager<ApplicationUser> SignInManager
 @inject IdentityRedirectManager RedirectManager
@@ -75,11 +76,16 @@
     protected override async Task OnInitializedAsync()
     {
         Input ??= new();
-        if (!await SetupState.IsRequiredAsync()) RedirectManager.RedirectTo("Account/Login");
+        if (!Storage.IsAvailable || !await SetupState.IsRequiredAsync()) RedirectManager.RedirectTo("Account/Login");
     }
 
     private async Task CreateAsync()
     {
+        if (!Storage.IsAvailable)
+        {
+            RedirectManager.RedirectTo("Account/Login");
+            return;
+        }
         if (!SetupState.Verify(Input.SetupKey))
         {
             // The delay makes a search for the key slow.

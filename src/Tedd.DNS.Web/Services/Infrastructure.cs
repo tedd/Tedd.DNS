@@ -14,7 +14,7 @@ namespace Tedd.DNS.Web.Services;
 /// Watches the synchronization tokens of the storage module for the web interface, so that its caches follow the changes
 /// that other servers of a cluster (or other programs) make. The DNS server has its own poll with its own interval.
 /// </summary>
-public sealed class StoreWatcher(IDnsIoModule io, IConfiguration configuration, ILogger<StoreWatcher> logger) : BackgroundService
+public sealed class StoreWatcher(IDnsIoModule io, IConfiguration configuration, ILogger<StoreWatcher> logger, StorageStatus? storage = null) : BackgroundService
 {
     private readonly SemaphoreSlim _lock = new(1, 1);
     private readonly Dictionary<string, long> _known = new(StringComparer.Ordinal);
@@ -57,6 +57,7 @@ public sealed class StoreWatcher(IDnsIoModule io, IConfiguration configuration, 
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (storage is { IsAvailable: false }) return;
         TimeSpan interval = TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue("Ui:SyncSeconds", 5), 1, 3600));
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -300,12 +301,13 @@ public sealed class StoreXmlRepository(IDnsIoModule io) : IXmlRepository
 /// only a person with access to the server can know: the value of the environment variable TEDD_DNS_SETUP_KEY (or the
 /// configuration value "SetupKey"), or else a random key that the server writes to its log at each start.
 /// </summary>
-public sealed class SetupService(UserDirectory users, IConfiguration configuration, ILogger<SetupService> logger) : IHostedService
+public sealed class SetupService(UserDirectory users, IConfiguration configuration, ILogger<SetupService> logger, StorageStatus? storage = null) : IHostedService
 {
     private string? _key;
     private bool _fromConfiguration;
 
-    public async Task<bool> IsRequiredAsync(CancellationToken cancellationToken = default) => await users.CountAsync(cancellationToken) == 0;
+    public async Task<bool> IsRequiredAsync(CancellationToken cancellationToken = default) =>
+        storage is not { IsAvailable: false } && await users.CountAsync(cancellationToken) == 0;
 
     /// <summary>True if the key comes from the environment or the configuration, false if it was generated and logged.</summary>
     public bool KeyIsConfigured => _fromConfiguration;
@@ -337,6 +339,7 @@ public sealed class SetupService(UserDirectory users, IConfiguration configurati
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        if (storage is { IsAvailable: false }) return;
         string? configured = Environment.GetEnvironmentVariable("TEDD_DNS_SETUP_KEY") ?? configuration["SetupKey"];
         if (!string.IsNullOrWhiteSpace(configured))
         {

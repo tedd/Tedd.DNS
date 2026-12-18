@@ -11,6 +11,7 @@
 @inject SignInManager<ApplicationUser> SignInManager
 @inject SettingsService Settings
 @inject ExternalSignIn External
+@inject StorageStatus Storage
 @inject ILogger<Login> Logger
 @inject IdentityRedirectManager RedirectManager
 
@@ -21,6 +22,22 @@
 
 <StatusMessage Message="@errorMessage" />
 
+@if (!Storage.IsAvailable)
+{
+    <div class="alert alert-danger" role="alert">
+        <Icon Name="alert" />
+        <div>
+            <strong>Storage is not available</strong>
+            <div>The configured storage module (<code>@Storage.ModuleName</code>) could not be reached. Sign-in is disabled until storage is available.</div>
+            @if (!string.IsNullOrEmpty(Storage.ErrorMessage))
+            {
+                <div class="field-hint" style="margin-top:.45rem;color:inherit;opacity:.9;word-break:break-word">@Storage.ErrorMessage</div>
+            }
+        </div>
+    </div>
+}
+else
+{
 @if (ShowPassword || ShowPasskey)
 {
     <EditForm EditContext="editContext" method="post" OnSubmit="LoginUser" FormName="login" class="auth-form">
@@ -69,6 +86,7 @@
         }
     </form>
 }
+}
 
 @code {
     private string? errorMessage;
@@ -96,12 +114,12 @@
     {
         Input ??= new();
         editContext = new EditContext(Input);
-        providers = External.Enabled;
+        providers = Storage.IsAvailable ? External.Enabled : [];
 
         if (HttpMethods.IsGet(HttpContext.Request.Method))
         {
             // A signed-in browser has no use for the form, and a form made for one session fails when that session ends.
-            if (HttpContext.User.Identity?.IsAuthenticated == true) RedirectManager.RedirectTo(ReturnUrl);
+            if (Storage.IsAvailable && HttpContext.User.Identity?.IsAuthenticated == true) RedirectManager.RedirectTo(ReturnUrl);
 
             // Clear the existing external cookie to ensure a clean login process
             await HttpContext.SignOutAsync(IdentityConstants.ExternalScheme);
@@ -110,6 +128,12 @@
 
     public async Task LoginUser()
     {
+        if (!Storage.IsAvailable)
+        {
+            errorMessage = $"Error: Storage ({Storage.ModuleName}) is not available. Sign-in is disabled.";
+            return;
+        }
+
         if (!string.IsNullOrEmpty(Input.Passkey?.Error))
         {
             errorMessage = $"Error: {Input.Passkey.Error}";
@@ -118,34 +142,53 @@
 
         SignInResult result;
         ApplicationUser? user = null;
-        if (!string.IsNullOrEmpty(Input.Passkey?.CredentialJson))
+        try
         {
-            if (!ShowPasskey)
+            if (!string.IsNullOrEmpty(Input.Passkey?.CredentialJson))
             {
-                errorMessage = "Error: Sign-in with a passkey is turned off.";
-                return;
+                if (!ShowPasskey)
+                {
+                    errorMessage = "Error: Sign-in with a passkey is turned off.";
+                    return;
+                }
+                // A passkey sign-in does not use the form fields.
+                result = await SignInManager.PasskeySignInAsync(Input.Passkey.CredentialJson);
             }
-            // A passkey sign-in does not use the form fields.
-            result = await SignInManager.PasskeySignInAsync(Input.Passkey.CredentialJson);
+            else
+            {
+                if (!ShowPassword || !editContext.Validate()) return;
+                string name = Input.UserName.Trim();
+                user = await UserManager.FindByNameAsync(name);
+                // An e-mail address identifies the user too, if exactly one user has it.
+                if (user is null && name.Contains('@')) user = await UserManager.FindByEmailAsync(name);
+                // Each wrong password counts toward the temporary lockout of the account.
+                result = user is null ? SignInResult.Failed : await SignInManager.PasswordSignInAsync(user, Input.Password, Input.RememberMe, lockoutOnFailure: true);
+            }
         }
-        else
+        catch (Exception e)
         {
-            if (!ShowPassword || !editContext.Validate()) return;
-            string name = Input.UserName.Trim();
-            user = await UserManager.FindByNameAsync(name);
-            // An e-mail address identifies the user too, if exactly one user has it.
-            if (user is null && name.Contains('@')) user = await UserManager.FindByEmailAsync(name);
-            // Each wrong password counts toward the temporary lockout of the account.
-            result = user is null ? SignInResult.Failed : await SignInManager.PasswordSignInAsync(user, Input.Password, Input.RememberMe, lockoutOnFailure: true);
+            Logger.LogError(e, "Sign-in failed because storage module '{Module}' is not available.", Storage.ModuleName);
+            errorMessage = $"Error: Storage ({Storage.ModuleName}) is not available: {StorageStatus.FormatError(e)}";
+            return;
         }
 
         if (result.Succeeded)
         {
             Logger.LogInformation("User {User} signed in.", user?.UserName ?? "(passkey)");
-            if (user is not null && await UserManager.FindByIdAsync(user.Id) is { } current)
+            if (user is not null)
             {
-                current.LastSignIn = DateTimeOffset.UtcNow;
-                await UserManager.UpdateAsync(current);
+                try
+                {
+                    if (await UserManager.FindByIdAsync(user.Id) is { } current)
+                    {
+                        current.LastSignIn = DateTimeOffset.UtcNow;
+                        await UserManager.UpdateAsync(current);
+                    }
+                }
+                catch (Exception e)
+                {
+                    Logger.LogWarning(e, "Could not update LastSignIn for user {User}.", user.UserName);
+                }
             }
             RedirectManager.RedirectTo(ReturnUrl);
         }

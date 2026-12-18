@@ -9,7 +9,7 @@ namespace Tedd.DNS.Web.Services;
 /// interface to it. With "Dns:Enabled" false, the web interface only administers the store, and separate
 /// Tedd.DNS.ModularServer.Host processes answer the DNS requests.
 /// </summary>
-public sealed class DnsServerHost(IDnsIoModule io, StoreWatcher watcher, IConfiguration configuration, ILoggerFactory loggerFactory, ILogger<DnsServerHost> logger) : IHostedService
+public sealed class DnsServerHost(IDnsIoModule io, StoreWatcher watcher, IConfiguration configuration, ILoggerFactory loggerFactory, ILogger<DnsServerHost> logger, StorageStatus? storage = null) : IHostedService
 {
     /// <summary>The DNS server of this process, or null if it is off.</summary>
     public ModularDnsServer? Server { get; private set; }
@@ -21,6 +21,7 @@ public sealed class DnsServerHost(IDnsIoModule io, StoreWatcher watcher, IConfig
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        if (storage is { IsAvailable: false }) return;
         // The built-in scripts of this version read the entries of the subscribed lists under their new store names.
         int moved = await SubscribedListService.MoveLegacyStoresAsync(io, cancellationToken);
         if (moved > 0) logger.LogInformation("Moved the entries of {Count} subscribed lists from the stores \"gravity.*\" to \"list.*\".", moved);

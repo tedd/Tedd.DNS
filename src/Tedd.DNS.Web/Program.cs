@@ -35,18 +35,30 @@ DnsIoModules.Register("memory", () => new MemoryIoModule());
 DnsIoModules.RegisterFromDirectory(AppContext.BaseDirectory);
 string moduleName = Environment.GetEnvironmentVariable("TEDD_DNS_MODULE") is { Length: > 0 } environmentModule ? environmentModule : builder.Configuration["Storage:Module"] is { Length: > 0 } configuredModule ? configuredModule : "sqlite";
 string? moduleConfiguration = Environment.GetEnvironmentVariable("TEDD_DNS_CONFIG") is { Length: > 0 } environmentConfiguration ? environmentConfiguration : builder.Configuration["Storage:Config"];
-if (string.IsNullOrWhiteSpace(moduleConfiguration))
+IDnsIoModule io;
+StorageStatus storageStatus;
+try
 {
-    string dataDirectory = Path.Combine(builder.Environment.ContentRootPath, "data");
-    moduleConfiguration = moduleName.ToLowerInvariant() switch
+    if (string.IsNullOrWhiteSpace(moduleConfiguration))
     {
-        "sqlite" => Path.Combine(dataDirectory, "tedd-dns.db"),
-        "filesystem" or "file" or "fs" => dataDirectory,
-        "memory" => "",
-        _ => throw new InvalidOperationException($"The storage module '{moduleName}' needs a configuration string: set Storage:Config or the environment variable TEDD_DNS_CONFIG."),
-    };
+        string dataDirectory = Path.Combine(builder.Environment.ContentRootPath, "data");
+        moduleConfiguration = moduleName.ToLowerInvariant() switch
+        {
+            "sqlite" => Path.Combine(dataDirectory, "tedd-dns.db"),
+            "filesystem" or "file" or "fs" => dataDirectory,
+            "memory" => "",
+            _ => throw new InvalidOperationException($"The storage module '{moduleName}' needs a configuration string: set Storage:Config or the environment variable TEDD_DNS_CONFIG."),
+        };
+    }
+    io = await DnsIoModules.OpenAsync(moduleName, moduleConfiguration);
+    storageStatus = StorageStatus.Available(io.Name);
 }
-IDnsIoModule io = await DnsIoModules.OpenAsync(moduleName, moduleConfiguration);
+catch (Exception e)
+{
+    storageStatus = StorageStatus.Unavailable(moduleName, e);
+    io = new UnavailableIoModule(moduleName, storageStatus.ErrorMessage!);
+}
+builder.Services.AddSingleton(storageStatus);
 builder.Services.AddSingleton(io);
 
 // ----- Listening addresses -----
@@ -60,7 +72,9 @@ if (string.IsNullOrEmpty(builder.Configuration["urls"]) && string.IsNullOrEmpty(
     int httpsPort = builder.Configuration.GetValue("Ui:HttpsPort", 5381);
     X509Certificate2? certificate = null;
     X509Certificate2Collection? certificateChain = null;
-    if (httpsPort > 0) (certificate, certificateChain) = await GetCertificateAsync(io);
+    if (httpsPort > 0) (certificate, certificateChain) = storageStatus.IsAvailable
+        ? await GetCertificateAsync(io)
+        : (DnsCertificate.CreateSelfSigned("Tedd.DNS", ["localhost", Environment.MachineName], [IPAddress.Loopback, IPAddress.IPv6Loopback]), []);
     builder.WebHost.ConfigureKestrel(kestrel =>
     {
         if (httpPort > 0) kestrel.ListenAnyIP(httpPort);
@@ -149,8 +163,16 @@ builder.Services.AddScoped<AuthenticationStateProvider, IdentityRevalidatingAuth
 
 // ----- Sign-in -----
 // The keys that protect the cookies are in the store, so all web servers of a cluster accept the same sign-in.
-builder.Services.AddDataProtection().SetApplicationName("Tedd.DNS.Web");
-builder.Services.AddOptions<KeyManagementOptions>().Configure<IDnsIoModule>((options, module) => options.XmlRepository = new StoreXmlRepository(module));
+// When storage is unavailable, ephemeral keys keep the web interface running so the sign-in page can show the status.
+IDataProtectionBuilder dataProtection = builder.Services.AddDataProtection().SetApplicationName("Tedd.DNS.Web");
+if (storageStatus.IsAvailable)
+{
+    builder.Services.AddOptions<KeyManagementOptions>().Configure<IDnsIoModule>((options, module) => options.XmlRepository = new StoreXmlRepository(module));
+}
+else
+{
+    dataProtection.UseEphemeralDataProtectionProvider();
+}
 
 builder.Services.AddAuthentication(options =>
     {
@@ -237,13 +259,20 @@ if (trustedProxies.Length > 0)
 
 var app = builder.Build();
 
-// The settings are in memory before the first request, because the sign-in options read them synchronously.
-SettingsService settings = app.Services.GetRequiredService<SettingsService>();
-await settings.GetAllAsync();
-app.Services.GetRequiredService<ExternalSignIn>();
-DnsServerHost dnsHost = app.Services.GetRequiredService<DnsServerHost>();
-// A setting that the web interface stores takes effect in the DNS server of this process at once, not at its next poll.
-settings.Changed += () => dnsHost.Server?.RequestPoll();
+if (!storageStatus.IsAvailable)
+{
+    app.Logger.LogError(storageStatus.Exception, "Storage module '{Module}' is not available: {Error} The web interface is starting in degraded mode; sign-in is disabled.", storageStatus.ModuleName, storageStatus.ErrorMessage);
+}
+else
+{
+    // The settings are in memory before the first request, because the sign-in options read them synchronously.
+    SettingsService settings = app.Services.GetRequiredService<SettingsService>();
+    await settings.GetAllAsync();
+    app.Services.GetRequiredService<ExternalSignIn>();
+    DnsServerHost dnsHost = app.Services.GetRequiredService<DnsServerHost>();
+    // A setting that the web interface stores takes effect in the DNS server of this process at once, not at its next poll.
+    settings.Changed += () => dnsHost.Server?.RequestPoll();
+}
 
 if (trustedProxies.Length > 0) app.UseForwardedHeaders();
 if (!app.Environment.IsDevelopment()) app.UseExceptionHandler("/Error", createScopeForErrors: true);
@@ -262,7 +291,7 @@ app.UseAuthorization();
 SetupService setup = app.Services.GetRequiredService<SetupService>();
 app.Use(async (context, next) =>
 {
-    if (HttpMethods.IsGet(context.Request.Method) && !context.Request.Path.StartsWithSegments("/setup")
+    if (storageStatus.IsAvailable && HttpMethods.IsGet(context.Request.Method) && !context.Request.Path.StartsWithSegments("/setup")
         && context.GetEndpoint()?.Metadata.GetMetadata<Microsoft.AspNetCore.Components.Endpoints.ComponentTypeMetadata>() is not null
         && await setup.IsRequiredAsync(context.RequestAborted))
     {
@@ -326,14 +355,17 @@ app.MapGet("/upgrade/later", (HttpContext context, string? returnUrl) =>
 app.MapTeddMcp();
 
 await app.StartAsync();
-try
+if (storageStatus.IsAvailable)
 {
-    // A new store has no runtime data for the built-in scripts yet.
-    if ((await io.GetKeyValuesAsync(DnsData.GroupsStore)).Count == 0) await app.Services.GetRequiredService<DnsData>().RebuildRuntimeAsync();
-}
-catch (Exception e)
-{
-    app.Logger.LogError(e, "The runtime data of the built-in scripts could not be written.");
+    try
+    {
+        // A new store has no runtime data for the built-in scripts yet.
+        if ((await io.GetKeyValuesAsync(DnsData.GroupsStore)).Count == 0) await app.Services.GetRequiredService<DnsData>().RebuildRuntimeAsync();
+    }
+    catch (Exception e)
+    {
+        app.Logger.LogError(e, "The runtime data of the built-in scripts could not be written.");
+    }
 }
 await app.WaitForShutdownAsync();
 await io.DisposeAsync();

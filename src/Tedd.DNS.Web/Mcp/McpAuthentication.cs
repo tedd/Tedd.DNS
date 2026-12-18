@@ -33,10 +33,11 @@ public sealed class McpTokenAuthenticationOptions : AuthenticationSchemeOptions;
 /// changed role, a locked or deleted user, or a deleted token applies at once.
 /// </summary>
 public sealed class McpTokenAuthenticationHandler(IOptionsMonitor<McpTokenAuthenticationOptions> options, ILoggerFactory logger, UrlEncoder encoder,
-    McpTokenService tokens, UserDirectory users) : AuthenticationHandler<McpTokenAuthenticationOptions>(options, logger, encoder)
+    McpTokenService tokens, UserDirectory users, StorageStatus? storage = null) : AuthenticationHandler<McpTokenAuthenticationOptions>(options, logger, encoder)
 {
     protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
     {
+        if (storage is { IsAvailable: false }) return AuthenticateResult.Fail("Storage is not available.");
         string? header = Request.Headers.Authorization;
         if (string.IsNullOrEmpty(header) || !header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) return AuthenticateResult.NoResult();
         if (!tokens.IsEnabled) return AuthenticateResult.Fail("The MCP server is turned off in the settings (mcp.enabled).");
