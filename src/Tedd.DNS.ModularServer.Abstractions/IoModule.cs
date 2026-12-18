@@ -175,6 +175,9 @@ public interface IDnsIoModule : IAsyncDisposable
 /// <param name="Version">The version of the <see cref="DnsSyncTokens.Cache"/> token of the write that stored the row. The module sets it.</param>
 public readonly record struct DnsCacheRow(string Cache, byte[] Key, long StoredAt, long ExpiresAt, byte[] Response, long Version = 0);
 
+/// <summary>A delegate that receives one cached row as zero-copy spans from <see cref="IDnsCacheStore.ReadCacheAsync{TState}"/>.</summary>
+public delegate void DnsCacheRowAction<in TState>(TState state, string cache, ReadOnlySpan<byte> key, long storedAt, long expiresAt, ReadOnlySpan<byte> response, long version);
+
 /// <summary>
 /// A shared store for the response cache of the servers of a cluster. A storage module that implements this interface in
 /// addition to <see cref="IDnsIoModule"/> lets the servers keep their cached responses over a restart and share them.
@@ -201,6 +204,22 @@ public interface IDnsCacheStore
     /// result is empty.
     /// </summary>
     ValueTask<IReadOnlyList<DnsCacheRow>> ReadCacheAsync(long afterVersion, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Streams rows with a version later than <paramref name="afterVersion"/> as zero-copy spans to <paramref name="consumer"/>.
+    /// Returns the number of rows delivered in this part (0 when caught up).
+    /// </summary>
+    async ValueTask<int> ReadCacheAsync<TState>(long afterVersion, TState state, DnsCacheRowAction<TState> consumer, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(consumer);
+        IReadOnlyList<DnsCacheRow> rows = await ReadCacheAsync(afterVersion, cancellationToken).ConfigureAwait(false);
+        for (int i = 0; i < rows.Count; i++)
+        {
+            DnsCacheRow row = rows[i];
+            consumer(state, row.Cache, row.Key, row.StoredAt, row.ExpiresAt, row.Response, row.Version);
+        }
+        return rows.Count;
+    }
 
     /// <summary>Deletes rows of one cache. The token keeps its version.</summary>
     /// <param name="keys">The keys to delete, or null for all rows of the cache.</param>

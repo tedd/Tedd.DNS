@@ -146,4 +146,60 @@ public abstract partial class IoModuleContractTests
         Assert.AreEqual(1, rows.Select(r => r.Version).Distinct().Count());
         Assert.AreEqual(rows[0].Version, (await second.ReadCacheAsync(0, Cancellation))[0].Version);
     }
+
+    [TestMethod]
+    public async Task QueryLog_AppendSlicedMemory_PersistsExactSlice()
+    {
+        IDnsIoModule module = await OpenAsync();
+        byte[] rented = new byte[4096];
+        for (int i = 0; i < rented.Length; i++) rented[i] = (byte)((i * 31 + 7) & 0xFF);
+
+        ReadOnlyMemory<byte> sliceZeroOffset = rented.AsMemory(0, 123);
+        ReadOnlyMemory<byte> sliceNonZeroOffset = rented.AsMemory(17, 234);
+        await module.AppendQueryLogAsync(1_000, 1, sliceZeroOffset, Cancellation);
+        await module.AppendQueryLogAsync(2_000, 2, sliceNonZeroOffset, Cancellation);
+
+        List<QueryLogBatch> batches = [];
+        await foreach (QueryLogBatch batch in module.ReadQueryLogAsync(0, Cancellation))
+            batches.Add(batch);
+
+        Assert.HasCount(2, batches);
+        Assert.AreEqual(123, batches[0].Data.Length);
+        CollectionAssert.AreEqual(sliceZeroOffset.ToArray(), batches[0].Data.ToArray());
+        Assert.AreEqual(234, batches[1].Data.Length);
+        CollectionAssert.AreEqual(sliceNonZeroOffset.ToArray(), batches[1].Data.ToArray());
+    }
+
+    [TestMethod]
+    public async Task Cache_ReadStreaming_GivesEachRowOnceAcrossPages()
+    {
+        (_, IDnsCacheStore cache) = await OpenCacheAsync();
+        int total = 0;
+        foreach (int size in new[] { 7_000, 6_000, 12_000, 1 })
+        {
+            await cache.WriteCacheAsync([.. Enumerable.Range(total, size).Select(i => Row("forward", BitConverter.GetBytes(i), i))], Cancellation);
+            total += size;
+        }
+
+        var seen = new HashSet<int>();
+        long after = 0;
+        while (true)
+        {
+            long maxVersion = after;
+            int delivered = await cache.ReadCacheAsync(after, seen, (set, cacheName, key, storedAt, expiresAt, response, version) =>
+            {
+                Assert.AreEqual("forward", cacheName);
+                int id = BitConverter.ToInt32(key);
+                Assert.AreEqual((long)id, storedAt);
+                Assert.AreEqual((long)id + 60_000, expiresAt);
+                Assert.IsTrue(response.SequenceEqual(DefaultResponse));
+                Assert.IsTrue(set.Add(id), $"The row {id} was streamed twice.");
+                if (version > maxVersion) maxVersion = version;
+            }, Cancellation);
+            if (delivered == 0) break;
+            Assert.IsGreaterThan(after, maxVersion);
+            after = maxVersion;
+        }
+        Assert.HasCount(total, seen);
+    }
 }

@@ -360,14 +360,87 @@ public sealed class CacheSharingTests
         Assert.HasCount(callsBefore, io.WriteBatchSizes);
     }
 
+    [TestMethod]
+    public async Task WildcardFlush_ManyKeys_DeletesInBoundedBatches_AndResumesAfterFailure()
+    {
+        var memory = new MemoryIoModule();
+        var io = new FailingCacheIo(memory);
+        await using var cache = new CachingDnsClient(new StubClient());
+        await using var sharing = new CacheSharing(io, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, () => TimeSpan.FromHours(1));
+        sharing.Attach(CacheSharing.Forward, cache);
+
+        const int flushCount = 3_500;
+        const int keepCount = 100;
+        for (int i = 0; i < flushCount; i++)
+        {
+            (byte[] q, byte[] r) = BuildAnswer($"h{i}.flush.example", "10.6.6.6");
+            cache.Store(q, r);
+        }
+        for (int i = 0; i < keepCount; i++)
+        {
+            (byte[] q, byte[] r) = BuildAnswer($"k{i}.keep.example", "10.6.6.7");
+            cache.Store(q, r);
+        }
+        await sharing.WriteAsync(CancellationToken.None);
+        Assert.AreEqual(flushCount + keepCount, await RowCountAsync(memory));
+
+        Assert.AreEqual(flushCount, sharing.Remove(CacheSharing.Forward, cache, DnsNamePattern.Parse("*.flush.example")));
+
+        io.FailOnDeleteCall = 2;
+        await Assert.ThrowsAsync<IOException>(() => sharing.WriteAsync(CancellationToken.None));
+        Assert.IsGreaterThan(1, io.DeleteBatchSizes.Count, "Expected large wildcard delete to be split into bounded batches.");
+        Assert.IsTrue(io.DeleteBatchSizes.All(s => s <= 2_000), $"All delete batches must be bounded: [{string.Join(", ", io.DeleteBatchSizes)}]");
+
+        io.FailOnDeleteCall = 0;
+        await sharing.WriteAsync(CancellationToken.None);
+        Assert.AreEqual(keepCount, await RowCountAsync(memory));
+    }
+
+    [TestMethod]
+    public async Task Pending_InterleavedUpsertsAndMultiBatchDrain_WritesAllEntriesOnce()
+    {
+        var memory = new MemoryIoModule();
+        var io = new FailingCacheIo(memory);
+        await using var cache = new CachingDnsClient(new StubClient());
+        await using var sharing = new CacheSharing(io, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, () => TimeSpan.FromHours(1));
+        sharing.Attach(CacheSharing.Forward, cache);
+
+        for (int i = 0; i < 4_500; i++)
+        {
+            (byte[] q, byte[] r) = BuildAnswer($"a{i}.wrap.example", "10.8.8.1");
+            cache.Store(q, r);
+        }
+
+        // Fail on batch 2 so cursor advances past batch 1.
+        io.FailOnWriteCall = 2;
+        await Assert.ThrowsAsync<IOException>(() => sharing.WriteAsync(CancellationToken.None));
+
+        // Add more entries while partially drained, then resume.
+        for (int i = 0; i < 1_500; i++)
+        {
+            (byte[] q, byte[] r) = BuildAnswer($"b{i}.wrap.example", "10.8.8.2");
+            cache.Store(q, r);
+        }
+
+        io.FailOnWriteCall = 0;
+        await sharing.WriteAsync(CancellationToken.None);
+
+        IReadOnlyList<DnsCacheRow> rows = await memory.ReadCacheAsync(0);
+        Assert.HasCount(6_000, rows);
+        Assert.AreEqual(6_000, sharing.Written);
+    }
+
     /// <summary>A store whose cache store fails on request; everything else goes to the memory module.</summary>
     private sealed class FailingCacheIo(MemoryIoModule inner) : IDnsIoModule, IDnsCacheStore
     {
         public bool FailReads;
         public int WriteFailures;
         public int FailOnWriteCall;
+        public int FailOnDeleteCall;
         private int _writeCalls;
+        private int _deleteCalls;
         public List<int> WriteBatchSizes { get; } = [];
+        public List<int> DeleteBatchSizes { get; } = [];
 
         public string Name => "failing";
         public ValueTask InitializeAsync(string configuration, CancellationToken cancellationToken = default) => inner.InitializeAsync(configuration, cancellationToken);
@@ -408,7 +481,13 @@ public sealed class CacheSharingTests
         }
         public ValueTask<IReadOnlyList<DnsCacheRow>> ReadCacheAsync(long afterVersion, CancellationToken cancellationToken = default) =>
             FailReads ? throw new IOException("The cache store failed.") : inner.ReadCacheAsync(afterVersion, cancellationToken);
-        public ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<byte[]>? keys, CancellationToken cancellationToken = default) => inner.DeleteCacheAsync(cache, keys, cancellationToken);
+        public ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<byte[]>? keys, CancellationToken cancellationToken = default)
+        {
+            int call = Interlocked.Increment(ref _deleteCalls);
+            if (keys is not null) DeleteBatchSizes.Add(keys.Count);
+            if (FailOnDeleteCall > 0 && call == FailOnDeleteCall) throw new IOException("The cache store failed on delete batch.");
+            return inner.DeleteCacheAsync(cache, keys, cancellationToken);
+        }
         public ValueTask<long> PurgeCacheAsync(long expiredBefore, CancellationToken cancellationToken = default) => inner.PurgeCacheAsync(expiredBefore, cancellationToken);
     }
 }

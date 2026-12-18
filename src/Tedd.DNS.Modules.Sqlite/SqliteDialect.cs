@@ -23,6 +23,8 @@ internal sealed class SqliteDialect : SqlDialect
     // The limit of SQLite before version 3.32. A newer library permits 32766.
     public override int MaxParameters => 999;
 
+    public override bool SupportsBinaryParameterSize => true;
+
     // BeginTransaction with this level sends BEGIN IMMEDIATE: the transaction takes the write lock at its start and waits
     // for it with the busy timeout. A deferred transaction fails without a wait when another writer comes first.
     public override IsolationLevel WriteIsolationLevel => IsolationLevel.Serializable;

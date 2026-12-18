@@ -35,6 +35,8 @@ internal sealed class CacheSharing : IAsyncDisposable
     /// <summary>The interval of the deletion of rows past their grace period, in milliseconds.</summary>
     private const long PurgeIntervalMilliseconds = 600_000;
 
+    private readonly record struct DeleteRequest(string Cache, ChunkedByteStore? Keys);
+
     private readonly IDnsCacheStore _store;
     private readonly ILogger _logger;
     private readonly Func<TimeSpan> _writeInterval;
@@ -42,7 +44,7 @@ internal sealed class CacheSharing : IAsyncDisposable
     private readonly Dictionary<string, CachingDnsClient> _caches = new(StringComparer.Ordinal);
     /// <summary>For each cache: responses stored before this time (Unix milliseconds) are not read, because a flush of all answers removed them.</summary>
     private readonly ConcurrentDictionary<string, long> _floors = new(StringComparer.Ordinal);
-    private readonly ConcurrentQueue<(string Cache, byte[][]? Keys)> _deletes = new();
+    private readonly ConcurrentQueue<DeleteRequest> _deletes = new();
     private readonly SemaphoreSlim _ioLock = new(1, 1);
     private readonly SemaphoreSlim _signal = new(0, 1);
     private readonly CancellationTokenSource _stop = new();
@@ -87,7 +89,7 @@ internal sealed class CacheSharing : IAsyncDisposable
             {
                 old.TrackChanges = false;
                 _floors[name] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                _deletes.Enqueue((name, null));
+                _deletes.Enqueue(new DeleteRequest(name, null));
             }
         }
     }
@@ -101,12 +103,13 @@ internal sealed class CacheSharing : IAsyncDisposable
         {
             _floors[name] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             int count = cache.Remove(pattern);
-            _deletes.Enqueue((name, null));
+            _deletes.Enqueue(new DeleteRequest(name, null));
             return count;
         }
-        var keys = new List<byte[]>();
-        int removed = cache.Remove(pattern, keys);
-        if (keys.Count != 0) _deletes.Enqueue((name, [.. keys]));
+        var keys = new ChunkedByteStore(chunkSize: 64 * 1024, maxPooledChunks: 2, synchronized: false);
+        int removed = cache.Remove(pattern, keys, static (store, key) => store.Add(key));
+        if (keys.Count != 0) _deletes.Enqueue(new DeleteRequest(name, keys));
+        else keys.Dispose();
         return removed;
     }
 
@@ -147,15 +150,39 @@ internal sealed class CacheSharing : IAsyncDisposable
         await _ioLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            while (_deletes.TryPeek(out (string Cache, byte[][]? Keys) delete))
+            while (_deletes.TryPeek(out DeleteRequest delete))
             {
-                await _store.DeleteCacheAsync(delete.Cache, delete.Keys, cancellationToken).ConfigureAwait(false);
-                _deletes.TryDequeue(out _);
-                // A row that waits from a failed write must not bring a removed response back.
                 if (delete.Keys is null)
+                {
+                    await _store.DeleteCacheAsync(delete.Cache, null, cancellationToken).ConfigureAwait(false);
+                    _deletes.TryDequeue(out _);
+                    // A row that waits from a failed write must not bring a removed response back.
                     _pending.RemoveCache(delete.Cache);
-                else
-                    foreach (byte[] key in delete.Keys) _pending.Remove(delete.Cache, key);
+                    continue;
+                }
+
+                ChunkedByteStore keyStore = delete.Keys;
+                while (keyStore.Count > 0)
+                {
+                    int take = Math.Min(keyStore.Count, WriteBatchSize);
+                    var batchHandles = new ChunkHandle[take];
+                    var batchKeys = new byte[take][];
+                    int n = 0;
+                    foreach (ChunkHandle handle in keyStore)
+                    {
+                        batchHandles[n] = handle;
+                        batchKeys[n] = keyStore.GetSpan(handle).ToArray();
+                        if (++n == take) break;
+                    }
+                    await _store.DeleteCacheAsync(delete.Cache, batchKeys, cancellationToken).ConfigureAwait(false);
+                    for (int i = 0; i < n; i++)
+                    {
+                        _pending.Remove(delete.Cache, batchKeys[i]);
+                        keyStore.Remove(batchHandles[i]);
+                    }
+                }
+                _deletes.TryDequeue(out _);
+                keyStore.Dispose();
             }
 
             KeyValuePair<string, CachingDnsClient>[] caches;
@@ -207,27 +234,26 @@ internal sealed class CacheSharing : IAsyncDisposable
         {
             Dictionary<string, CachingDnsClient> caches;
             lock (_lock) caches = new(_caches, StringComparer.Ordinal);
-            int added = 0;
+            var state = new ReadState(caches, _floors);
             // The module can return the delta in parts; each part ends with a whole version.
             while (true)
             {
                 long after = Interlocked.Read(ref _readVersion);
-                IReadOnlyList<DnsCacheRow> rows = await _store.ReadCacheAsync(after, cancellationToken).ConfigureAwait(false);
-                if (rows.Count == 0) break;
-                long last = after;
-                foreach (DnsCacheRow row in rows)
+                state.LastVersion = after;
+                int count = await _store.ReadCacheAsync(after, state, static (s, cacheName, key, storedAt, expiresAt, response, version) =>
                 {
-                    last = Math.Max(last, row.Version);
-                    if (!caches.TryGetValue(row.Cache, out CachingDnsClient? cache)) continue;
-                    if (_floors.TryGetValue(row.Cache, out long floor) && row.StoredAt < floor) continue;
-                    if (cache.Import(new DnsCachedResponse(row.Key, row.Response, row.StoredAt, row.ExpiresAt))) added++;
-                }
-                Interlocked.Add(ref _read, rows.Count);
-                Volatile.Write(ref _readVersion, last);
-                if (last == after) break;
+                    if (version > s.LastVersion) s.LastVersion = version;
+                    if (!s.Caches.TryGetValue(cacheName, out CachingDnsClient? cache)) return;
+                    if (s.Floors.TryGetValue(cacheName, out long floor) && storedAt < floor) return;
+                    if (cache.Import(key, response, storedAt, expiresAt)) s.Added++;
+                }, cancellationToken).ConfigureAwait(false);
+                if (count == 0) break;
+                Interlocked.Add(ref _read, count);
+                Volatile.Write(ref _readVersion, state.LastVersion);
+                if (state.LastVersion == after) break;
             }
-            Interlocked.Add(ref _imported, added);
-            return added;
+            Interlocked.Add(ref _imported, state.Added);
+            return state.Added;
         }
         finally
         {
@@ -261,9 +287,18 @@ internal sealed class CacheSharing : IAsyncDisposable
         }
     }
 
+    private sealed class ReadState(Dictionary<string, CachingDnsClient> caches, ConcurrentDictionary<string, long> floors)
+    {
+        public readonly Dictionary<string, CachingDnsClient> Caches = caches;
+        public readonly ConcurrentDictionary<string, long> Floors = floors;
+        public long LastVersion;
+        public int Added;
+    }
+
     public async ValueTask DisposeAsync()
     {
         await StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        while (_deletes.TryDequeue(out DeleteRequest delete)) delete.Keys?.Dispose();
         _pending.Dispose();
     }
 
@@ -298,6 +333,7 @@ internal sealed class CacheSharing : IAsyncDisposable
         private readonly List<string> _cacheNames = [];
         private Bucket[] _buckets = [];
         private int _count;
+        private int _peekCursor;
 
         public int Count => _count;
 
@@ -369,9 +405,13 @@ internal sealed class CacheSharing : IAsyncDisposable
             }
             var rows = new DnsCacheRow[take];
             taken = new (uint Hash, int Slot)[take];
+            int len = _buckets.Length;
+            int mask = len - 1;
+            int cursor = _peekCursor & mask;
             int n = 0;
-            for (int i = 0; i < _buckets.Length && n < take; i++)
+            for (int visited = 0; visited < len && n < take; visited++)
             {
+                int i = (cursor + visited) & mask;
                 uint h = _buckets[i].Hash;
                 if (h == 0) continue;
                 int slot = _buckets[i].Slot;
@@ -386,6 +426,7 @@ internal sealed class CacheSharing : IAsyncDisposable
                 rows[n] = new DnsCacheRow(_cacheNames[cacheId], key, storedAt, expiresAt, response);
                 taken[n] = (h, slot);
                 n++;
+                if (n == take) _peekCursor = (i + 1) & mask;
             }
             return rows;
         }
@@ -426,6 +467,7 @@ internal sealed class CacheSharing : IAsyncDisposable
         {
             _buckets = [];
             _count = 0;
+            _peekCursor = 0;
             _blobs.Clear();
             _blobs.TrimExcess();
         }
@@ -541,6 +583,7 @@ internal sealed class CacheSharing : IAsyncDisposable
                 next[idx] = _buckets[i];
             }
             _buckets = next;
+            _peekCursor = 0;
         }
 
         private void CompactIfNeeded()

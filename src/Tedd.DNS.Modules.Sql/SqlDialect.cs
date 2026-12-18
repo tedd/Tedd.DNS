@@ -67,6 +67,12 @@ public abstract partial class SqlDialect
     /// </summary>
     public virtual bool AcceptsNulCharacter => true;
 
+    /// <summary>
+    /// True when the ADO.NET provider truncates a <see cref="byte"/>[] parameter at offset 0 to <see cref="DbParameter.Size"/>,
+    /// allowing sliced pooled buffers to be passed without copying.
+    /// </summary>
+    public virtual bool SupportsBinaryParameterSize => false;
+
     /// <summary>The isolation level of the write transactions.</summary>
     public virtual IsolationLevel WriteIsolationLevel => IsolationLevel.ReadCommitted;
 

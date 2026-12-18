@@ -64,6 +64,9 @@ public sealed class DnsCacheOptions
 /// <summary>A delegate that receives one changed cache entry as zero-copy spans from <see cref="CachingDnsClient.TakeChanges{TState}"/>.</summary>
 public delegate void DnsCachedChangeAction<in TState>(TState state, ReadOnlySpan<byte> key, ReadOnlySpan<byte> response, long storedAt, long expiresAt);
 
+/// <summary>A delegate that receives one removed cache key as a zero-copy span from <see cref="CachingDnsClient.Remove{TState}"/>.</summary>
+public delegate void DnsRemovedKeyAction<in TState>(TState state, ReadOnlySpan<byte> key);
+
 /// <summary>A cached response with wall clock times, for the transfer of a cache to a store or to another server.</summary>
 /// <param name="Key">The cache key: lower-case question name in wire format, type, class, and one octet of flags.</param>
 /// <param name="Response">The response as received.</param>
@@ -374,7 +377,7 @@ public sealed class CachingDnsClient : IDnsClient
 
     /// <summary>
     /// True: the cache records the responses it stores from the inner client, for <see cref="TakeChanges"/>. Responses that
-    /// <see cref="Import"/> adds are not recorded. The default is false.
+    /// <see cref="Import(DnsCachedResponse)"/> adds are not recorded. The default is false.
     /// </summary>
     public bool TrackChanges
     {
@@ -498,14 +501,22 @@ public sealed class CachingDnsClient : IDnsClient
     /// </summary>
     /// <returns>True if the response was added.</returns>
     public bool Import(DnsCachedResponse response)
+        => response.Key is not null && response.Response is not null
+            && Import(response.Key, response.Response, response.StoredAt, response.ExpiresAt);
+
+    /// <summary>
+    /// Adds a response from zero-copy spans without allocating per-entry arrays. The response is not added if it is past
+    /// its grace period, or if the cache has a response for the key that was stored at the same time or later.
+    /// </summary>
+    /// <returns>True if the response was added.</returns>
+    public bool Import(ReadOnlySpan<byte> key, ReadOnlySpan<byte> response, long storedAtUnixMs, long expiresAtUnixMs)
     {
-        byte[]? key = response.Key, message = response.Response;
-        if (key is null || key.Length is < 6 or > MaxKeyLength || message is null || message.Length > ushort.MaxValue || !DnsHeader.TryRead(message, out _)) return false;
-        if (response.ExpiresAt <= response.StoredAt) return false;
+        if (key.Length is < 6 or > MaxKeyLength || response.Length > ushort.MaxValue || !DnsHeader.TryRead(response, out _)) return false;
+        if (expiresAtUnixMs <= storedAtUnixMs) return false;
         long now = Now, unixNow = _time.GetUtcNow().ToUnixTimeMilliseconds();
         // The clocks of two servers can differ: a time in the future is now.
-        long storedAt = now - Math.Max(0, unixNow - response.StoredAt);
-        long expiresAt = now + Math.Clamp(response.ExpiresAt - unixNow, -(long.MaxValue / 4), (long)_options.MaxTtl * 1000);
+        long storedAt = now - Math.Max(0, unixNow - storedAtUnixMs);
+        long expiresAt = now + Math.Clamp(expiresAtUnixMs - unixNow, -(long.MaxValue / 4), (long)_options.MaxTtl * 1000);
         if (now >= expiresAt && IsPastRetention(expiresAt, now, RetentionMilliseconds)) return false;
 
         uint hash = HashKey(key);
@@ -518,7 +529,7 @@ public sealed class CachingDnsClient : IDnsClient
         }
 
         if (Volatile.Read(ref _entryCount) >= _options.MaxEntries) Evict();
-        PutEntry(hash, key, message, storedAt, expiresAt, CacheRefreshReason.None, 0, carryUses: false, recordChange: false);
+        PutEntry(hash, key, response, storedAt, expiresAt, CacheRefreshReason.None, 0, carryUses: false, recordChange: false);
         return true;
     }
 
@@ -737,8 +748,19 @@ public sealed class CachingDnsClient : IDnsClient
     /// <summary>Removes the entries of the names that match the pattern, for all types.</summary>
     /// <param name="removedKeys">Receives the keys of the removed entries, or null.</param>
     /// <returns>The number of removed entries.</returns>
-    [SkipLocalsInit]
     public int Remove(DnsNamePattern pattern, ICollection<byte[]>? removedKeys)
+    {
+        if (removedKeys is null) return Remove<object?>(pattern, null, null);
+        return Remove(pattern, removedKeys, static (target, key) => target.Add(key.ToArray()));
+    }
+
+    /// <summary>
+    /// Removes the entries of the names that match the pattern, for all types, delivering each removed key as a
+    /// zero-copy span to <paramref name="onRemoved"/>.
+    /// </summary>
+    /// <returns>The number of removed entries.</returns>
+    [SkipLocalsInit]
+    public int Remove<TState>(DnsNamePattern pattern, TState state, DnsRemovedKeyAction<TState>? onRemoved)
     {
         ArgumentNullException.ThrowIfNull(pattern);
         int totalRemoved = 0;
@@ -750,14 +772,14 @@ public sealed class CachingDnsClient : IDnsClient
                 {
                     int removed = shard.Count;
                     if (removed == 0 && shard.Buckets.Length == 0) continue;
-                    if (removedKeys is not null && removed > 0)
+                    if (onRemoved is not null && removed > 0)
                     {
                         for (int i = 0; i < shard.Buckets.Length; i++)
                         {
                             if (shard.Buckets[i].Hash == 0) continue;
                             ReadOnlySpan<byte> blob = shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot);
                             int keyLen = ReadBlobKeyLength(blob);
-                            removedKeys.Add(blob.Slice(BlobHeaderSize, keyLen).ToArray());
+                            onRemoved(state, blob.Slice(BlobHeaderSize, keyLen));
                         }
                     }
                     shard.ClearAndRelease();
@@ -789,7 +811,7 @@ public sealed class CachingDnsClient : IDnsClient
                         && DnsNameWire.TryFormat(blob.Slice(BlobHeaderSize + prefix, nameLen), text, out int written, false)
                         && pattern.IsMatch(text[..written]))
                     {
-                        removedKeys?.Add(blob.Slice(BlobHeaderSize, keyLen).ToArray());
+                        onRemoved?.Invoke(state, blob.Slice(BlobHeaderSize, keyLen));
                         shard.RemoveEntryAt(i);
                         removed++;
                         continue;
