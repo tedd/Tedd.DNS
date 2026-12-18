@@ -193,4 +193,63 @@ public sealed class QueryLogIndexTests
             Assert.AreEqual(1, clients[1].Blocked);
         }
     }
+
+    [TestMethod]
+    public async Task PartialClientPrefix_And_DashboardTopN_ReturnExactResults()
+    {
+        (MemoryIoModule io, QueryLogIndex index) = CreateIndex(capacity: 2_000);
+        using (index)
+        {
+            long baseMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 60_000;
+            var buffer = new byte[65_536];
+            int pos = 0;
+            int count = 0;
+
+            void Add(long ts, string ip, DnsQueryStatus status, string domain)
+            {
+                ReadOnlySpan<byte> wire = DnsName.Parse(domain).Wire;
+                int written = DnsQueryLogFormat.Write(
+                    buffer.AsSpan(pos), ts, TimeSpan.FromMilliseconds(1).Ticks,
+                    NetAddress.Parse(ip), DnsTransportProtocol.Udp, status, tag: 0, DnsRecordType.A, wire, response: default);
+                Assert.IsGreaterThan(0, written);
+                pos += written;
+                count++;
+            }
+
+            // 25 unique permitted domains with distinct counts (1..25) and 15 blocked domains (1..15).
+            for (int d = 1; d <= 25; d++)
+            {
+                for (int r = 0; r < d; r++)
+                    Add(baseMs + count, d % 2 == 0 ? "10.20.1.5" : "2001:db8::42", DnsQueryStatus.Forwarded, $"p{d}.example");
+            }
+            for (int d = 1; d <= 15; d++)
+            {
+                for (int r = 0; r < d; r++)
+                    Add(baseMs + count, "10.20.2.9", DnsQueryStatus.BlockedList, $"b{d}.example");
+            }
+
+            await io.AppendQueryLogAsync(baseMs + 10_000, count, buffer.AsMemory(0, pos));
+            await index.RefreshAsync();
+
+            // Partial IPv4 prefix matches both 10.20.1.5 and 10.20.2.9.
+            List<QueryEntry> v4 = index.Query(AdminScope, new QueryFilter(Client: "10.20."), 0, 50, out int v4Total);
+            Assert.IsGreaterThan(0, v4Total);
+            Assert.IsTrue(v4.All(e => e.Client.ToString().StartsWith("10.20.", StringComparison.Ordinal)));
+
+            // Partial IPv6 prefix (case-insensitive) matches 2001:db8::42.
+            List<QueryEntry> v6 = index.Query(AdminScope, new QueryFilter(Client: "2001:DB8:"), 0, 50, out int v6Total);
+            Assert.IsGreaterThan(0, v6Total);
+            Assert.IsTrue(v6.All(e => e.Client == NetAddress.Parse("2001:db8::42")));
+
+            // Dashboard top-5 permitted and blocked must be exact descending order.
+            DashboardData dash = index.GetDashboard(AdminScope, hours: 1, bucketMinutes: 10, top: 5);
+            Assert.HasCount(5, dash.TopPermitted);
+            CollectionAssert.AreEqual(new[] { "p25.example", "p24.example", "p23.example", "p22.example", "p21.example" }, dash.TopPermitted.Select(x => x.Name).ToArray());
+            CollectionAssert.AreEqual(new long[] { 25, 24, 23, 22, 21 }, dash.TopPermitted.Select(x => x.Count).ToArray());
+
+            Assert.HasCount(5, dash.TopBlocked);
+            CollectionAssert.AreEqual(new[] { "b15.example", "b14.example", "b13.example", "b12.example", "b11.example" }, dash.TopBlocked.Select(x => x.Name).ToArray());
+            CollectionAssert.AreEqual(new long[] { 15, 14, 13, 12, 11 }, dash.TopBlocked.Select(x => x.Count).ToArray());
+        }
+    }
 }

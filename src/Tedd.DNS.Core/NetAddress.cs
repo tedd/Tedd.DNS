@@ -10,7 +10,7 @@ namespace Tedd.DNS;
 /// so a server can pass it to a handler for every packet.
 /// </summary>
 [StructLayout(LayoutKind.Auto)]
-public readonly struct NetAddress : IEquatable<NetAddress>
+public readonly struct NetAddress : IEquatable<NetAddress>, IComparable<NetAddress>, ISpanFormattable
 {
     private readonly ulong _high;
     private readonly ulong _low;
@@ -135,7 +135,127 @@ public readonly struct NetAddress : IEquatable<NetAddress>
     public static bool operator ==(NetAddress a, NetAddress b) => a.Equals(b);
     public static bool operator !=(NetAddress a, NetAddress b) => !a.Equals(b);
 
-    public override string ToString() => _length == 0 ? "" : ToIPAddress().ToString();
+    public int CompareTo(NetAddress other)
+    {
+        int cmp = _length.CompareTo(other._length);
+        if (cmp != 0) return cmp;
+        cmp = _high.CompareTo(other._high);
+        if (cmp != 0) return cmp;
+        cmp = _low.CompareTo(other._low);
+        return cmp != 0 ? cmp : _scopeId.CompareTo(other._scopeId);
+    }
+
+    public bool TryFormat(Span<char> destination, out int charsWritten, ReadOnlySpan<char> format = default, IFormatProvider? provider = default)
+    {
+        if (_length == 0)
+        {
+            charsWritten = 0;
+            return true;
+        }
+        if (_length == 4)
+            return TryFormatIPv4((uint)(_high >> 32), destination, out charsWritten);
+        return TryFormatIPv6(destination, out charsWritten);
+    }
+
+    private static bool TryFormatIPv4(uint value, Span<char> destination, out int charsWritten)
+    {
+        int pos = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            if (i > 0)
+            {
+                if (pos >= destination.Length) { charsWritten = 0; return false; }
+                destination[pos++] = '.';
+            }
+            byte octet = (byte)(value >> (24 - i * 8));
+            if (!octet.TryFormat(destination[pos..], out int w)) { charsWritten = 0; return false; }
+            pos += w;
+        }
+        charsWritten = pos;
+        return true;
+    }
+
+    private bool TryFormatIPv6(Span<char> destination, out int charsWritten)
+    {
+        int pos = 0;
+        if (IsIPv4MappedToIPv6)
+        {
+            ReadOnlySpan<char> prefix = "::ffff:";
+            if (destination.Length < prefix.Length) { charsWritten = 0; return false; }
+            prefix.CopyTo(destination);
+            pos = prefix.Length;
+            if (!TryFormatIPv4((uint)_low, destination[pos..], out int v4Written)) { charsWritten = 0; return false; }
+            pos += v4Written;
+        }
+        else
+        {
+            Span<ushort> groups = stackalloc ushort[8];
+            groups[0] = (ushort)(_high >> 48);
+            groups[1] = (ushort)(_high >> 32);
+            groups[2] = (ushort)(_high >> 16);
+            groups[3] = (ushort)_high;
+            groups[4] = (ushort)(_low >> 48);
+            groups[5] = (ushort)(_low >> 32);
+            groups[6] = (ushort)(_low >> 16);
+            groups[7] = (ushort)_low;
+
+            int bestStart = -1, bestLen = 1;
+            int runStart = -1, runLen = 0;
+            for (int i = 0; i < 8; i++)
+            {
+                if (groups[i] == 0)
+                {
+                    if (runStart < 0) { runStart = i; runLen = 1; }
+                    else runLen++;
+                    if (runLen > bestLen) { bestStart = runStart; bestLen = runLen; }
+                }
+                else
+                {
+                    runStart = -1;
+                    runLen = 0;
+                }
+            }
+
+            int bestEnd = bestStart >= 0 ? bestStart + bestLen : -1;
+            for (int i = 0; i < 8; i++)
+            {
+                if (i == bestStart)
+                {
+                    if (pos + 2 > destination.Length) { charsWritten = 0; return false; }
+                    destination[pos++] = ':';
+                    destination[pos++] = ':';
+                    i = bestEnd - 1;
+                    continue;
+                }
+                if (i > 0 && i != bestEnd)
+                {
+                    if (pos >= destination.Length) { charsWritten = 0; return false; }
+                    destination[pos++] = ':';
+                }
+                if (!groups[i].TryFormat(destination[pos..], out int w, "x")) { charsWritten = 0; return false; }
+                pos += w;
+            }
+        }
+
+        if (_scopeId != 0)
+        {
+            if (pos >= destination.Length) { charsWritten = 0; return false; }
+            destination[pos++] = '%';
+            if (!_scopeId.TryFormat(destination[pos..], out int w)) { charsWritten = 0; return false; }
+            pos += w;
+        }
+        charsWritten = pos;
+        return true;
+    }
+
+    string IFormattable.ToString(string? format, IFormatProvider? formatProvider) => ToString();
+
+    public override string ToString()
+    {
+        if (_length == 0) return "";
+        Span<char> buffer = stackalloc char[64];
+        return TryFormat(buffer, out int written) ? new string(buffer[..written]) : ToIPAddress().ToString();
+    }
 }
 
 /// <summary>An address and a port as a value type.</summary>

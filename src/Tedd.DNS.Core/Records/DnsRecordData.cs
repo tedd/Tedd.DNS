@@ -54,17 +54,61 @@ public abstract class DnsRecordData : IEquatable<DnsRecordData>
         }
     }
 
+    private const int StackWireBufferSize = 512;
+
     public bool Equals(DnsRecordData? other)
-        => other is not null && other.Type == Type && (ReferenceEquals(this, other) || ToArray(true).AsSpan().SequenceEqual(other.ToArray(true)));
+    {
+        if (other is null || other.Type != Type) return false;
+        if (ReferenceEquals(this, other)) return true;
+
+        Span<byte> stackA = stackalloc byte[StackWireBufferSize];
+        Span<byte> stackB = stackalloc byte[StackWireBufferSize];
+        byte[]? rentedA = null;
+        byte[]? rentedB = null;
+        try
+        {
+            ReadOnlySpan<byte> bytesA = WriteCanonical(stackA, ref rentedA);
+            ReadOnlySpan<byte> bytesB = other.WriteCanonical(stackB, ref rentedB);
+            return bytesA.SequenceEqual(bytesB);
+        }
+        finally
+        {
+            if (rentedA is not null) ArrayPool<byte>.Shared.Return(rentedA);
+            if (rentedB is not null) ArrayPool<byte>.Shared.Return(rentedB);
+        }
+    }
 
     public override bool Equals(object? obj) => Equals(obj as DnsRecordData);
 
     public override int GetHashCode()
     {
-        var hash = new HashCode();
-        hash.Add(Type);
-        hash.AddBytes(ToArray(true));
-        return hash.ToHashCode();
+        Span<byte> stackBuf = stackalloc byte[StackWireBufferSize];
+        byte[]? rented = null;
+        try
+        {
+            ReadOnlySpan<byte> bytes = WriteCanonical(stackBuf, ref rented);
+            var hash = new HashCode();
+            hash.Add(Type);
+            hash.AddBytes(bytes);
+            return hash.ToHashCode();
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private ReadOnlySpan<byte> WriteCanonical(Span<byte> stackBuffer, ref byte[]? rented)
+    {
+        var writer = new DnsWireWriter(stackBuffer, compress: false) { LowercaseNames = true };
+        Write(ref writer);
+        if (!writer.Overflowed) return writer.WrittenSpan;
+
+        rented = ArrayPool<byte>.Shared.Rent(DnsMessage.MaxLength);
+        var large = new DnsWireWriter(rented.AsSpan(0, DnsMessage.MaxLength), compress: false) { LowercaseNames = true };
+        Write(ref large);
+        if (large.Overflowed) throw new InvalidOperationException("The record data exceeds 65535 octets.");
+        return large.WrittenSpan;
     }
 
     /// <summary>Reads RDATA that stands alone: it must not contain compression pointers.</summary>

@@ -922,4 +922,33 @@ public sealed class RecordDataTests
         Assert.ThrowsExactly<DnsFormatException>(() => PresentationText.Unescape("\\256"));
         Assert.ThrowsExactly<DnsFormatException>(() => PresentationText.Unescape("\\999"));
     }
+
+    [TestMethod]
+    public void RecordData_EqualsAndHashCode_SmallAndLargePayloads()
+    {
+        // Small RDATA (stackalloc path) including case-insensitive domain names.
+        var c1 = new NameRecordData(DnsRecordType.CNAME, DnsName.Parse("Host.Example.COM."));
+        var c2 = new NameRecordData(DnsRecordType.CNAME, DnsName.Parse("host.example.com."));
+        var c3 = new NameRecordData(DnsRecordType.CNAME, DnsName.Parse("other.example.com."));
+        Assert.AreEqual(c1, c2);
+        Assert.AreEqual(c1.GetHashCode(), c2.GetHashCode());
+        Assert.AreNotEqual(c1, c3);
+
+        // Large RDATA (> 512 bytes, ArrayPool fallback path).
+        byte[] largeA = new byte[2048];
+        byte[] largeB = new byte[2048];
+        byte[] largeC = new byte[2048];
+        for (int i = 0; i < largeA.Length; i++)
+        {
+            largeA[i] = largeB[i] = largeC[i] = (byte)(i * 13 + 5);
+        }
+        largeC[2000] ^= 0xFF;
+
+        var u1 = new UnknownRecordData((DnsRecordType)65280, largeA);
+        var u2 = new UnknownRecordData((DnsRecordType)65280, largeB);
+        var u3 = new UnknownRecordData((DnsRecordType)65280, largeC);
+        Assert.AreEqual(u1, u2);
+        Assert.AreEqual(u1.GetHashCode(), u2.GetHashCode());
+        Assert.AreNotEqual(u1, u3);
+    }
 }

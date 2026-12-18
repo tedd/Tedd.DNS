@@ -788,4 +788,79 @@ public sealed class NetAddressTests
         Assert.AreEqual(new NetEndPoint((IPEndPoint)sender.LocalEndPoint!), endPoint);
         Assert.IsTrue(endPoint.Address.IsLoopback);
     }
+
+    [TestMethod]
+    public void TryFormat_MatchesIPAddressToString_ForIPv4IPv6AndEdgeCases()
+    {
+        string[] samples =
+        [
+            "0.0.0.0",
+            "127.0.0.1",
+            "192.168.1.42",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "2001:db8::1",
+            "fe80::1%12",
+            "::ffff:192.0.2.128",
+            "2001:db8:0:1:1:1:1:1",
+            "2001:db8::1:0:0:1",
+            "2001:db8:0:0:1::1",
+            "0:0:1:0:0:0:1:0",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "1:203:405:607:809:a0b:c0d:e0f",
+        ];
+
+        Span<char> buf = stackalloc char[64];
+        foreach (string sample in samples)
+        {
+            NetAddress addr = NetAddress.Parse(sample);
+            string expected = addr.ToIPAddress().ToString();
+            Assert.IsTrue(addr.TryFormat(buf, out int written), $"TryFormat failed for {sample}");
+            Assert.AreEqual(expected, new string(buf[..written]), $"Mismatch for {sample}");
+            Assert.AreEqual(expected, addr.ToString(), $"ToString mismatch for {sample}");
+
+            // Buffer one char too short must fail cleanly.
+            if (written > 0)
+            {
+                Assert.IsFalse(addr.TryFormat(buf[..(written - 1)], out int tooShort), $"Expected false for short buffer on {sample}");
+                Assert.AreEqual(0, tooShort);
+            }
+        }
+
+        // Empty NetAddress formats as empty string.
+        NetAddress empty = default;
+        Assert.IsTrue(empty.TryFormat(buf, out int emptyWritten));
+        Assert.AreEqual(0, emptyWritten);
+        Assert.IsTrue(empty.TryFormat([], out emptyWritten));
+        Assert.AreEqual(0, emptyWritten);
+    }
+
+    [TestMethod]
+    public void CompareTo_IsTotalAndConsistentWithEquals()
+    {
+        NetAddress[] ordered =
+        [
+            default,
+            NetAddress.Parse("0.0.0.0"),
+            NetAddress.Parse("10.0.0.1"),
+            NetAddress.Parse("192.168.1.1"),
+            NetAddress.Parse("255.255.255.255"),
+            NetAddress.Parse("::"),
+            NetAddress.Parse("::1"),
+            NetAddress.Parse("2001:db8::1"),
+            NetAddress.Parse("fe80::1%1"),
+            NetAddress.Parse("fe80::1%2"),
+        ];
+
+        for (int i = 0; i < ordered.Length; i++)
+        {
+            Assert.AreEqual(0, ordered[i].CompareTo(ordered[i]));
+            for (int j = i + 1; j < ordered.Length; j++)
+            {
+                Assert.IsLessThan(0, ordered[i].CompareTo(ordered[j]), $"{ordered[i]} < {ordered[j]}");
+                Assert.IsGreaterThan(0, ordered[j].CompareTo(ordered[i]), $"{ordered[j]} > {ordered[i]}");
+            }
+        }
+    }
 }

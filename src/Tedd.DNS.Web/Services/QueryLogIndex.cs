@@ -486,6 +486,7 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
         try
         {
             Span<char> decodeBuf = stackalloc char[DnsName.MaxWireLength * 4];
+            Span<char> clientBuf = stackalloc char[64];
             lock (_lock)
             {
                 DomainTable? domains = _domains;
@@ -505,7 +506,18 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
                         }
                         else if (!ContainsUtf8IgnoreCase(utf8, domain, decodeBuf)) continue;
                     }
-                    if (client is not null && !(isExactClient ? entry.Client == exactClient : entry.Client.ToString().StartsWith(client, StringComparison.OrdinalIgnoreCase))) continue;
+                    if (client is not null)
+                    {
+                        if (isExactClient)
+                        {
+                            if (entry.Client != exactClient) continue;
+                        }
+                        else if (!entry.Client.TryFormat(clientBuf, out int clientChars)
+                            || !clientBuf[..clientChars].StartsWith(client, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                    }
 
                     if (total++ >= skip && result.Count < take)
                     {
@@ -579,7 +591,7 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
                 value.LastSeen = Math.Max(value.LastSeen, entry.UnixMilliseconds);
             }
         }
-        return [.. clients.OrderByDescending(c => c.Value.Queries).ThenBy(c => c.Key.ToString(), StringComparer.Ordinal)
+        return [.. clients.OrderByDescending(c => c.Value.Queries).ThenBy(c => c.Key)
             .Select(c => new ClientActivity(c.Key, c.Value.Queries, c.Value.Blocked, DateTimeOffset.FromUnixTimeMilliseconds(c.Value.LastSeen)))];
     }
 
@@ -594,9 +606,9 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
         var permitted = new int[bucketCount];
         var blocked = new int[bucketCount];
         var cached = new int[bucketCount];
-        var domains = new Dictionary<Utf8StringHandle, (long Permitted, long Blocked)>();
-        var clients = new Dictionary<NetAddress, long>();
-        var types = new Dictionary<DnsRecordType, long>();
+        var domains = new Dictionary<Utf8StringHandle, (long Permitted, long Blocked)>(Math.Min(_domains?.Count ?? 0, 1024));
+        var clients = new Dictionary<NetAddress, long>(64);
+        var types = new Dictionary<DnsRecordType, long>(16);
         var status = new long[16];
         long total = 0, elapsed = 0;
         NameCount[] topPermitted;
@@ -624,12 +636,10 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
                 CollectionsMarshal.GetValueRefOrAddDefault(types, entry.Type, out _)++;
             }
 
-            // Materialize only the top-N domain strings while holding _lock so handles cannot be evicted or compacted.
+            // Materialize only the top-N domain strings while holding _lock using bounded min-heaps (O(U log top) instead of sorting all U domains).
             DomainTable? domainTable = _domains;
-            topPermitted = [.. domains.Where(d => d.Value.Permitted > 0).OrderByDescending(d => d.Value.Permitted).Take(top)
-                .Select(d => new NameCount(domainTable!.GetString(d.Key), d.Value.Permitted))];
-            topBlocked = [.. domains.Where(d => d.Value.Blocked > 0).OrderByDescending(d => d.Value.Blocked).Take(top)
-                .Select(d => new NameCount(domainTable!.GetString(d.Key), d.Value.Blocked))];
+            topPermitted = TopDomains(domains, domainTable!, top, blockedOnly: false);
+            topBlocked = TopDomains(domains, domainTable!, top, blockedOnly: true);
         }
 
         var timeline = new TimeBucket[bucketCount];
@@ -643,5 +653,33 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
             [.. types.OrderByDescending(t => t.Value).Select(t => new NameCount(t.Key.ToString(), t.Value))],
             [.. Enumerable.Range(0, 16).Where(i => status[i] > 0).OrderByDescending(i => status[i]).Select(i => new NameCount(((DnsQueryStatus)i).ToString(), status[i]))],
             total == 0 ? 0 : elapsed / 10.0 / total);
+    }
+
+    private static NameCount[] TopDomains(Dictionary<Utf8StringHandle, (long Permitted, long Blocked)> domains, DomainTable table, int top, bool blockedOnly)
+    {
+        if (top <= 0 || domains.Count == 0) return [];
+        var heap = new PriorityQueue<(Utf8StringHandle Handle, long Count), long>(top + 1);
+        foreach (KeyValuePair<Utf8StringHandle, (long Permitted, long Blocked)> kv in domains)
+        {
+            long count = blockedOnly ? kv.Value.Blocked : kv.Value.Permitted;
+            if (count <= 0) continue;
+            if (heap.Count < top)
+            {
+                heap.Enqueue((kv.Key, count), count);
+            }
+            else if (heap.TryPeek(out _, out long minCount) && count > minCount)
+            {
+                heap.EnqueueDequeue((kv.Key, count), count);
+            }
+        }
+        int n = heap.Count;
+        if (n == 0) return [];
+        var result = new NameCount[n];
+        for (int i = n - 1; i >= 0; i--)
+        {
+            (Utf8StringHandle handle, long count) = heap.Dequeue();
+            result[i] = new NameCount(table.GetString(handle), count);
+        }
+        return result;
     }
 }
