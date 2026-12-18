@@ -108,7 +108,7 @@ button.script-open:focus-visible { outline: 2px solid var(--accent); outline-off
 .zone-disk-empty { margin: 0; }
 .zone-disk-errors { display: grid; gap: .5rem; }
 .zone-disk-errors .alert { margin: 0; }
-.card + .card { margin-top: 1.2rem; }
+:not(.grid, .stack) > .card + .card { margin-top: 1.2rem; }
 .cell-note { margin-top: .2rem; color: var(--muted); font-family: var(--font); font-size: .8rem; word-break: normal; }
 .cell-error { margin-top: .25rem; color: var(--blocked); font-size: .8rem; max-width: 26rem; overflow-wrap: anywhere; }
 .zone-count { opacity: .7; font-weight: 500; margin-left: .15rem; }
