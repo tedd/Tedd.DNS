@@ -93,7 +93,8 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         public int FreeHint;     // word index in Bitmap to check first on fallback scan
     }
 
-    private readonly ReaderWriterLockSlim _rwLock = new(LockRecursionPolicy.NoRecursion);
+    private readonly Lock? _lock;
+    private bool _writeHeld;
     private readonly ByteChunkPool _pool;
     private readonly int _chunkSize;
     private readonly int _itemsPerChunk;
@@ -109,9 +110,9 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
     private int _freeChunkCount;
     private int _nonFullHint;
 
-    // One 64-byte cache line of recently freed/prefetched packed locations (chunk * _itemsPerChunk + index).
+    // One 64-byte cache line of recently freed/prefetched packed locations (0 = empty, packed + 1 = location).
+    // Scanned and written lock-free (Roslyn / Tedd.ObjectPool style); the per-chunk bitmap remains the source of truth.
     private FastFreeCache _fastFree;
-    private int _fastFreeCount;
 
     private int _count;
     private long _allocatedBytes;
@@ -126,19 +127,22 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
     public ChunkedStructStore(
         int chunkSize = ByteChunkPool.DefaultChunkSize,
         int initialCapacity = 0,
-        int maxPooledChunks = ByteChunkPool.DefaultMaxPooled)
-        : this(new ByteChunkPool(chunkSize, maxPooledChunks), initialCapacity)
+        int maxPooledChunks = ByteChunkPool.DefaultMaxPooled,
+        bool synchronized = true)
+        : this(new ByteChunkPool(chunkSize, maxPooledChunks), initialCapacity, synchronized)
     {
     }
 
     /// <summary>Creates a struct store backed by a shared <see cref="ByteChunkPool"/>.</summary>
     /// <param name="pool">The shared chunk pool.</param>
     /// <param name="initialCapacity">The number of slots to preallocate.</param>
-    public ChunkedStructStore(ByteChunkPool pool, int initialCapacity = 0)
+    /// <param name="synchronized">True (default) to guard operations with an internal <see cref="Lock"/>; false when the caller provides external synchronization.</param>
+    public ChunkedStructStore(ByteChunkPool pool, int initialCapacity = 0, bool synchronized = true)
     {
         ArgumentNullException.ThrowIfNull(pool);
         ArgumentOutOfRangeException.ThrowIfNegative(initialCapacity);
 
+        _lock = synchronized ? new Lock() : null;
         _pool = pool;
         _chunkSize = pool.ChunkSize;
         if (s_stride > _chunkSize)
@@ -204,9 +208,9 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
     {
         get
         {
-            _rwLock.EnterReadLock();
+            _lock?.Enter();
             try { return DeadBytesCore(); }
-            finally { _rwLock.ExitReadLock(); }
+            finally { _lock?.Exit(); }
         }
     }
 
@@ -215,9 +219,9 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
     {
         get
         {
-            _rwLock.EnterReadLock();
+            _lock?.Enter();
             try { return _slots.Length; }
-            finally { _rwLock.ExitReadLock(); }
+            finally { _lock?.Exit(); }
         }
     }
 
@@ -226,26 +230,27 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
     {
         get
         {
-            _rwLock.EnterReadLock();
-            try { return _fastFreeCount; }
-            finally { _rwLock.ExitReadLock(); }
+            int count = 0;
+            for (int i = 0; i < FastFreeCapacity; i++)
+                if (Volatile.Read(ref _fastFree[i]) != 0) count++;
+            return count;
         }
     }
 
     // ---- Lock Scopes ----
 
     /// <summary>Enters the read lock, blocking <see cref="Compact(double)"/> and mutations until disposed.</summary>
-    public ChunkedByteStore.ReadLockScope EnterReadLock() => new(_rwLock);
+    public ChunkedByteStore.ReadLockScope EnterReadLock() => new(_lock);
 
     /// <summary>Enters the exclusive write lock, blocking readers and other writers until disposed.</summary>
-    public ChunkedByteStore.WriteLockScope EnterWriteLock() => new(_rwLock);
+    public ChunkedByteStore.WriteLockScope EnterWriteLock() => new(_lock, ref _writeHeld);
 
     // ---- Add / Set / Update / Remove ----
 
     /// <summary>Adds a struct to the store, reusing a cached or bitmap-free slot when available. Thread-safe.</summary>
     public ChunkHandle<T> Add(in T value)
     {
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             int slot = AllocateSlot();
@@ -261,14 +266,14 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
     /// <summary>Replaces the struct at <paramref name="handle"/> in place. Thread-safe.</summary>
     public void Set(ChunkHandle<T> handle, in T value)
     {
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             ref Slot s = ref GetSlot(handle);
@@ -277,7 +282,7 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
@@ -285,7 +290,7 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
     public bool TryUpdate(ChunkHandle<T> handle, StructUpdateAction<T> updater)
     {
         ArgumentNullException.ThrowIfNull(updater);
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             if (!IsLive(handle)) return false;
@@ -295,7 +300,7 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
@@ -303,7 +308,7 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
     public bool TryUpdate<TState>(ChunkHandle<T> handle, TState state, StructUpdateAction<T, TState> updater)
     {
         ArgumentNullException.ThrowIfNull(updater);
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             if (!IsLive(handle)) return false;
@@ -313,7 +318,7 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
@@ -323,7 +328,7 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
     /// </summary>
     public bool Remove(ChunkHandle<T> handle)
     {
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             if (!IsLive(handle)) return false;
@@ -336,14 +341,14 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
     /// <summary>Removes all structs and returns all standard chunks to <see cref="Pool"/>. Thread-safe.</summary>
     public void Clear()
     {
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             for (int i = 0; i < _slotHighWater; i++)
@@ -370,7 +375,7 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
             _chunkHighWater = 0;
             _freeChunkCount = 0;
             _nonFullHint = 0;
-            _fastFreeCount = 0;
+            ClearFastFree();
             _count = 0;
             _allocatedBytes = 0;
             _bufferCount = 0;
@@ -378,7 +383,7 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
@@ -387,15 +392,15 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
     /// <summary>True if <paramref name="handle"/> refers to a live struct. Thread-safe.</summary>
     public bool Contains(ChunkHandle<T> handle)
     {
-        _rwLock.EnterReadLock();
+        _lock?.Enter();
         try { return IsLive(handle); }
-        finally { _rwLock.ExitReadLock(); }
+        finally { _lock?.Exit(); }
     }
 
     /// <summary>Returns a copy of the struct at <paramref name="handle"/> under the read lock. Thread-safe.</summary>
     public T Get(ChunkHandle<T> handle)
     {
-        _rwLock.EnterReadLock();
+        _lock?.Enter();
         try
         {
             ref Slot s = ref GetSlot(handle);
@@ -403,14 +408,14 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         }
         finally
         {
-            _rwLock.ExitReadLock();
+            _lock?.Exit();
         }
     }
 
     /// <summary>Copies the struct at <paramref name="handle"/> into <paramref name="value"/> under the read lock. Returns false if stale. Thread-safe.</summary>
     public bool TryGet(ChunkHandle<T> handle, out T value)
     {
-        _rwLock.EnterReadLock();
+        _lock?.Enter();
         try
         {
             if (!IsLive(handle))
@@ -424,7 +429,119 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         }
         finally
         {
-            _rwLock.ExitReadLock();
+            _lock?.Exit();
+        }
+    }
+
+    /// <summary>
+    /// Removes a batch of structs in a single lock acquisition to amortize bitmap locking overhead.
+    /// </summary>
+    /// <returns>The number of live handles that were removed.</returns>
+    public int RemoveBatch(ReadOnlySpan<ChunkHandle<T>> handles)
+    {
+        if (handles.IsEmpty) return 0;
+        _lock?.Enter();
+        try
+        {
+            int removed = 0;
+            for (int i = 0; i < handles.Length; i++)
+            {
+                ChunkHandle<T> handle = handles[i];
+                if (!IsLive(handle)) continue;
+                ref Slot s = ref _slots[handle.Slot];
+                FreeLocation(s.Chunk, s.Index);
+                ReleaseSlot(handle.Slot);
+                _count--;
+                removed++;
+            }
+            if (removed > 0) _version++;
+            return removed;
+        }
+        finally
+        {
+            _lock?.Exit();
+        }
+    }
+
+    /// <summary>
+    /// Best-effort lock-free read of a struct by handle for heuristic pre-scans (e.g. TTL expiry or popularity).
+    /// May observe stale data if mutated concurrently; callers must re-verify under lock before mutating.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryPeekUnsynchronized(ChunkHandle<T> handle, out T value)
+    {
+        if (handle.Generation == 0)
+        {
+            value = default;
+            return false;
+        }
+        Slot[] slots = Volatile.Read(ref _slots);
+        uint slotIdx = (uint)handle.Slot;
+        if (slotIdx >= (uint)slots.Length)
+        {
+            value = default;
+            return false;
+        }
+        Slot s = slots[slotIdx];
+        if (s.Generation != handle.Generation || s.Chunk == NoChunk)
+        {
+            value = default;
+            return false;
+        }
+        Chunk[] chunks = Volatile.Read(ref _chunks);
+        uint chunkIdx = (uint)s.Chunk;
+        uint itemIdx = (uint)s.Index;
+        if (chunkIdx >= (uint)chunks.Length || itemIdx >= (uint)_itemsPerChunk)
+        {
+            value = default;
+            return false;
+        }
+        byte[]? buf = Volatile.Read(ref chunks[chunkIdx].Buffer);
+        int byteOff = (int)itemIdx * s_stride;
+        if (buf is null || (uint)(byteOff + s_itemSize) > (uint)buf.Length)
+        {
+            value = default;
+            return false;
+        }
+        value = Unsafe.As<byte, T>(ref buf[byteOff]);
+        return true;
+    }
+
+    /// <summary>
+    /// Best-effort lock-free scan over all live structs across chunks for heuristic passes (e.g. popularity threshold).
+    /// Takes no locks; inaccuracies from concurrent mutations are benign and corrected on the next round.
+    /// </summary>
+    public void ScanUnsynchronized<TState>(TState state, Action<T, TState> visitor)
+    {
+        Chunk[] chunks = Volatile.Read(ref _chunks);
+        int hw = Math.Min(Volatile.Read(ref _chunkHighWater), chunks.Length);
+        int stride = s_stride;
+        int itemSize = s_itemSize;
+        int itemsPerChunk = _itemsPerChunk;
+
+        for (int c = 0; c < hw; c++)
+        {
+            byte[]? buf = Volatile.Read(ref chunks[c].Buffer);
+            ulong[]? bitmap = Volatile.Read(ref chunks[c].Bitmap);
+            if (buf is null || bitmap is null) continue;
+            int chHw = Math.Min(Volatile.Read(ref chunks[c].HighWater), itemsPerChunk);
+            int maxWords = Math.Min((chHw + 63) >> 6, bitmap.Length);
+            for (int w = 0; w < maxWords; w++)
+            {
+                ulong bits = Volatile.Read(ref bitmap[w]);
+                if (bits == 0) continue;
+                int baseIdx = w << 6;
+                while (bits != 0)
+                {
+                    int bit = BitOperations.TrailingZeroCount(bits);
+                    bits &= bits - 1;
+                    int idx = baseIdx + bit;
+                    if (idx >= chHw) break;
+                    int byteOff = idx * stride;
+                    if ((uint)(byteOff + itemSize) > (uint)buf.Length) break;
+                    visitor(Unsafe.As<byte, T>(ref buf[byteOff]), state);
+                }
+            }
         }
     }
 
@@ -464,7 +581,7 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ref T GetMutableRef(ChunkHandle<T> handle)
     {
-        if (!_rwLock.IsWriteLockHeld)
+        if (_lock is not null && (!_lock.IsHeldByCurrentThread || !_writeHeld))
             throw new SynchronizationLockException("GetMutableRef requires holding EnterWriteLock().");
         ref Slot s = ref GetSlot(handle);
         return ref GetItemRef(s.Chunk, s.Index);
@@ -484,12 +601,12 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         if (double.IsNaN(minDeadFraction) || minDeadFraction < 0 || minDeadFraction > 1)
             throw new ArgumentOutOfRangeException(nameof(minDeadFraction));
 
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             _version++;
             long deadBefore = DeadBytesCore();
-            _fastFreeCount = 0;
+            ClearFastFree();
 
             bool[]? source = null;
             bool any = false;
@@ -553,14 +670,14 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
     /// <summary>Shrinks the slot table to the highest slot in use. Thread-safe.</summary>
     public void TrimExcess()
     {
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             int high = _slotHighWater;
@@ -584,14 +701,14 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
     /// <summary>Validates all internal invariants under the read lock.</summary>
     public void Validate()
     {
-        _rwLock.EnterReadLock();
+        _lock?.Enter();
         try
         {
             int count = 0;
@@ -672,11 +789,11 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         }
         finally
         {
-            _rwLock.ExitReadLock();
+            _lock?.Exit();
         }
     }
 
-    public void Dispose() => _rwLock.Dispose();
+    public void Dispose() { }
 
     // ---- Enumerate ----
 
@@ -742,12 +859,58 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         return ref Unsafe.As<byte, T>(ref ptr);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ClearFastFree()
+    {
+        for (int i = 0; i < FastFreeCapacity; i++)
+            _fastFree[i] = 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryPopFastFree(out int packed)
+    {
+        bool sync = _lock is not null;
+        for (int i = 0; i < FastFreeCapacity; i++)
+        {
+            int val = sync ? Volatile.Read(ref _fastFree[i]) : _fastFree[i];
+            if (val != 0)
+            {
+                if (sync)
+                {
+                    if (Interlocked.CompareExchange(ref _fastFree[i], 0, val) != val) continue;
+                }
+                else
+                {
+                    _fastFree[i] = 0;
+                }
+                packed = val - 1;
+                return true;
+            }
+        }
+        packed = 0;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void TryPushFastFree(int packed)
+    {
+        int encoded = packed + 1;
+        for (int i = 0; i < FastFreeCapacity; i++)
+        {
+            if (_fastFree[i] == 0)
+            {
+                // Single 32-bit write is atomic; a missed hint is benign because the bitmap is the source of truth.
+                _fastFree[i] = encoded;
+                return;
+            }
+        }
+    }
+
     private void AllocateLocation(out int chunk, out int index)
     {
-        // 1. Hot 64-byte cache-line fast-free stack (instant reuse for batch-expired entries).
-        while (_fastFreeCount > 0)
+        // 1. Hot 64-byte cache-line fast-free scan (Roslyn / Tedd.ObjectPool style).
+        while (TryPopFastFree(out int packed))
         {
-            int packed = _fastFree[--_fastFreeCount];
             int c = packed / _itemsPerChunk;
             int idx = packed - c * _itemsPerChunk;
             if ((uint)c < (uint)_chunkHighWater)
@@ -831,18 +994,23 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
         if (index + 1 > c.HighWater) c.HighWater = index + 1;
 
         // Prefetch any additional free bits from the same register word into the 64-byte fast-free cache.
-        if (prefetchFastFree && _fastFreeCount < FastFreeCapacity)
+        if (prefetchFastFree)
         {
             long chunkBase = (long)chunkIndex * _itemsPerChunk;
-            if (chunkBase + _itemsPerChunk <= int.MaxValue)
+            if (chunkBase + _itemsPerChunk < int.MaxValue)
             {
                 freeBits &= freeBits - 1; // clear the bit we just allocated
                 int baseIdx = (int)chunkBase + (wordIdx << 6);
-                while (freeBits != 0 && _fastFreeCount < FastFreeCapacity)
+                int slot = 0;
+                while (freeBits != 0 && slot < FastFreeCapacity)
                 {
-                    int nextBit = BitOperations.TrailingZeroCount(freeBits);
-                    _fastFree[_fastFreeCount++] = baseIdx + nextBit;
-                    freeBits &= freeBits - 1;
+                    if (_fastFree[slot] == 0)
+                    {
+                        int nextBit = BitOperations.TrailingZeroCount(freeBits);
+                        _fastFree[slot] = baseIdx + nextBit + 1;
+                        freeBits &= freeBits - 1;
+                    }
+                    slot++;
                 }
             }
         }
@@ -875,13 +1043,10 @@ public sealed class ChunkedStructStore<T> : IEnumerable<ChunkHandle<T>>, IDispos
 
         if (chunkIndex < _nonFullHint) _nonFullHint = chunkIndex;
 
-        // Cache freed location in the 64-byte fast-free stack for instant batch reuse.
-        if (_fastFreeCount < FastFreeCapacity)
-        {
-            long packed = (long)chunkIndex * _itemsPerChunk + index;
-            if (packed <= int.MaxValue)
-                _fastFree[_fastFreeCount++] = (int)packed;
-        }
+        // Cache freed location in the 64-byte fast-free cache for instant reuse.
+        long packed = (long)chunkIndex * _itemsPerChunk + index;
+        if (packed < int.MaxValue)
+            TryPushFastFree((int)packed);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

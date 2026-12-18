@@ -49,6 +49,10 @@ public sealed class DnssecValidator
     private readonly IDnsClient _client;
     private readonly DsRecordData[] _trustAnchors;
     private readonly ConcurrentDictionary<DnsName, KeySet> _keyCache = new();
+    private int _trimmingKeys;
+
+    /// <summary>The maximum number of zones kept in the DNSKEY cache. The default is 50 000.</summary>
+    public int MaxCachedKeys { get; set; } = 50_000;
 
     /// <summary>The root zone trust anchors published by IANA: KSK-2017 (20326) and KSK-2024 (38696).</summary>
     public static IReadOnlyList<DsRecordData> RootTrustAnchors { get; } =
@@ -221,8 +225,36 @@ public sealed class DnssecValidator
     {
         if (_keyCache.TryGetValue(zone, out KeySet cached) && Environment.TickCount64 < cached.ExpiresAt) return cached;
         KeySet result = await LoadKeysAsync(zone, depth, cancellationToken).ConfigureAwait(false);
-        if (result.Status != DnssecStatus.Indeterminate) _keyCache[zone] = result;
+        if (result.Status != DnssecStatus.Indeterminate)
+        {
+            if (_keyCache.Count >= MaxCachedKeys) TrimKeyCache();
+            _keyCache[zone.Clone()] = result;
+        }
         return result;
+    }
+
+    private void TrimKeyCache()
+    {
+        int max = Math.Max(16, MaxCachedKeys);
+        if (_keyCache.Count < max || Interlocked.Exchange(ref _trimmingKeys, 1) != 0) return;
+        try
+        {
+            long now = Environment.TickCount64;
+            foreach (KeyValuePair<DnsName, KeySet> pair in _keyCache)
+                if (now >= pair.Value.ExpiresAt) _keyCache.TryRemove(pair);
+
+            int target = max - Math.Max(1, max / 10);
+            if (_keyCache.Count <= target) return;
+            foreach (KeyValuePair<DnsName, KeySet> pair in _keyCache)
+            {
+                if (_keyCache.Count <= target) break;
+                _keyCache.TryRemove(pair);
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _trimmingKeys, 0);
+        }
     }
 
     private async ValueTask<KeySet> LoadKeysAsync(DnsName zone, int depth, CancellationToken cancellationToken)

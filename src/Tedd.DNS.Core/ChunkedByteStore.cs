@@ -94,7 +94,8 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         public bool Retired;   // no more appends: dedicated chunk or compaction source
     }
 
-    private readonly ReaderWriterLockSlim _rwLock = new(LockRecursionPolicy.NoRecursion);
+    private readonly Lock? _lock;
+    private bool _writeHeld;
     private readonly ByteChunkPool _pool;
     private readonly int _chunkSize;
     private readonly int _alignment;
@@ -122,8 +123,9 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         int chunkSize = DefaultChunkSize,
         int initialCapacity = 0,
         int maxPooledChunks = ByteChunkPool.DefaultMaxPooled,
-        int alignment = 1)
-        : this(new ByteChunkPool(chunkSize, maxPooledChunks), initialCapacity, alignment)
+        int alignment = 1,
+        bool synchronized = true)
+        : this(new ByteChunkPool(chunkSize, maxPooledChunks), initialCapacity, alignment, synchronized)
     {
     }
 
@@ -131,7 +133,8 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     /// <param name="pool">The shared chunk pool. Its <see cref="ByteChunkPool.ChunkSize"/> determines the store's chunk size.</param>
     /// <param name="initialCapacity">The number of slots to preallocate.</param>
     /// <param name="alignment">Power-of-two byte alignment for stored entries (1 for unaligned bytes, 8/16 for structs).</param>
-    public ChunkedByteStore(ByteChunkPool pool, int initialCapacity = 0, int alignment = 1)
+    /// <param name="synchronized">True (default) to guard operations with an internal <see cref="Lock"/>; false when the caller provides external synchronization.</param>
+    public ChunkedByteStore(ByteChunkPool pool, int initialCapacity = 0, int alignment = 1, bool synchronized = true)
     {
         ArgumentNullException.ThrowIfNull(pool);
         ArgumentOutOfRangeException.ThrowIfNegative(initialCapacity);
@@ -140,6 +143,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         if (alignment > pool.ChunkSize)
             throw new ArgumentOutOfRangeException(nameof(alignment), "Alignment cannot exceed ChunkSize.");
 
+        _lock = synchronized ? new Lock() : null;
         _pool = pool;
         _chunkSize = pool.ChunkSize;
         _alignment = alignment;
@@ -173,14 +177,14 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     {
         get
         {
-            _rwLock.EnterReadLock();
+            _lock?.Enter();
             try
             {
                 return DeadBytesCore();
             }
             finally
             {
-                _rwLock.ExitReadLock();
+                _lock?.Exit();
             }
         }
     }
@@ -190,9 +194,9 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     {
         get
         {
-            _rwLock.EnterReadLock();
+            _lock?.Enter();
             try { return _slots.Length; }
-            finally { _rwLock.ExitReadLock(); }
+            finally { _lock?.Exit(); }
         }
     }
 
@@ -202,41 +206,54 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     /// Enters the read lock. Multiple readers may run concurrently; <see cref="Compact(double)"/> and other mutations
     /// wait until all read scopes are disposed. Zero heap allocations.
     /// </summary>
-    public ReadLockScope EnterReadLock() => new(_rwLock);
+    public ReadLockScope EnterReadLock() => new(_lock);
 
     /// <summary>
     /// Enters the exclusive write lock. Blocks all readers and other writers until disposed. Zero heap allocations.
     /// Do not call self-locking mutating methods (<see cref="Add(ReadOnlySpan{byte})"/>, <see cref="Compact(double)"/>, etc.)
-    /// while holding this scope (the lock is non-recursive).
+    /// while holding this scope.
     /// </summary>
-    public WriteLockScope EnterWriteLock() => new(_rwLock);
+    public WriteLockScope EnterWriteLock() => new(_lock, ref _writeHeld);
 
-    /// <summary>A zero-allocation scope holding the store's read lock.</summary>
+    /// <summary>A zero-allocation scope holding the store's lock for reading.</summary>
     public readonly ref struct ReadLockScope
     {
-        private readonly ReaderWriterLockSlim? _lock;
+        private readonly Lock? _lock;
 
-        internal ReadLockScope(ReaderWriterLockSlim rwLock)
+        internal ReadLockScope(Lock? syncLock)
         {
-            rwLock.EnterReadLock();
-            _lock = rwLock;
+            syncLock?.Enter();
+            _lock = syncLock;
         }
 
-        public void Dispose() => _lock?.ExitReadLock();
+        public void Dispose() => _lock?.Exit();
     }
 
-    /// <summary>A zero-allocation scope holding the store's write lock.</summary>
+    /// <summary>A zero-allocation scope holding the store's lock for writing.</summary>
     public readonly ref struct WriteLockScope
     {
-        private readonly ReaderWriterLockSlim? _lock;
+        private readonly Lock? _lock;
+        private readonly ref bool _writeHeld;
 
-        internal WriteLockScope(ReaderWriterLockSlim rwLock)
+        internal WriteLockScope(Lock? syncLock, ref bool writeHeld)
         {
-            rwLock.EnterWriteLock();
-            _lock = rwLock;
+            if (syncLock is not null)
+            {
+                syncLock.Enter();
+                writeHeld = true;
+                _lock = syncLock;
+                _writeHeld = ref writeHeld;
+            }
         }
 
-        public void Dispose() => _lock?.ExitWriteLock();
+        public void Dispose()
+        {
+            if (_lock is not null)
+            {
+                _writeHeld = false;
+                _lock.Exit();
+            }
+        }
     }
 
     // ---- Add ----
@@ -244,7 +261,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     /// <summary>Adds a binary entry by copying <paramref name="data"/> into a chunk. Thread-safe.</summary>
     public ChunkHandle Add(ReadOnlySpan<byte> data)
     {
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             int slot = AllocateSlot();
@@ -262,7 +279,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
@@ -274,7 +291,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     {
         ArgumentOutOfRangeException.ThrowIfNegative(byteLength);
         ArgumentNullException.ThrowIfNull(writer);
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             int slot = AllocateSlot();
@@ -304,7 +321,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
@@ -316,7 +333,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     /// </summary>
     public void Set(ChunkHandle handle, ReadOnlySpan<byte> data)
     {
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             ref Slot s = ref GetSlot(handle);
@@ -326,7 +343,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
@@ -338,7 +355,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     {
         ArgumentOutOfRangeException.ThrowIfNegative(byteLength);
         ArgumentNullException.ThrowIfNull(writer);
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             ref Slot s = ref GetSlot(handle);
@@ -347,7 +364,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
@@ -389,7 +406,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     /// <summary>Removes an entry. Returns false if the handle is default or stale. Thread-safe.</summary>
     public bool Remove(ChunkHandle handle)
     {
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             if (!IsLive(handle)) return false;
@@ -402,14 +419,14 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
     /// <summary>Removes all entries and returns all standard chunks to <see cref="Pool"/>. Thread-safe.</summary>
     public void Clear()
     {
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             for (int i = 0; i < _slotHighWater; i++)
@@ -440,7 +457,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
@@ -449,17 +466,17 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     /// <summary>True if <paramref name="handle"/> refers to a live entry. Thread-safe.</summary>
     public bool Contains(ChunkHandle handle)
     {
-        _rwLock.EnterReadLock();
+        _lock?.Enter();
         try { return IsLive(handle); }
-        finally { _rwLock.ExitReadLock(); }
+        finally { _lock?.Exit(); }
     }
 
     /// <summary>The byte length of a live entry. Thread-safe.</summary>
     public int GetLength(ChunkHandle handle)
     {
-        _rwLock.EnterReadLock();
+        _lock?.Enter();
         try { return GetSlot(handle).Length; }
-        finally { _rwLock.ExitReadLock(); }
+        finally { _lock?.Exit(); }
     }
 
     /// <summary>
@@ -468,7 +485,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     /// </summary>
     public bool TryCopyTo(ChunkHandle handle, Span<byte> destination, out int bytesWritten)
     {
-        _rwLock.EnterReadLock();
+        _lock?.Enter();
         try
         {
             if (!IsLive(handle))
@@ -488,14 +505,14 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
         finally
         {
-            _rwLock.ExitReadLock();
+            _lock?.Exit();
         }
     }
 
     /// <summary>Allocates a copy of the entry's bytes under the read lock. Thread-safe.</summary>
     public byte[] ToArray(ChunkHandle handle)
     {
-        _rwLock.EnterReadLock();
+        _lock?.Enter();
         try
         {
             ref Slot s = ref GetSlot(handle);
@@ -503,7 +520,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
         finally
         {
-            _rwLock.ExitReadLock();
+            _lock?.Exit();
         }
     }
 
@@ -511,14 +528,14 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     public TResult Read<TResult>(ChunkHandle handle, ReadSpanFunc<TResult> reader)
     {
         ArgumentNullException.ThrowIfNull(reader);
-        _rwLock.EnterReadLock();
+        _lock?.Enter();
         try
         {
             return reader(GetSpanUnlocked(handle));
         }
         finally
         {
-            _rwLock.ExitReadLock();
+            _lock?.Exit();
         }
     }
 
@@ -526,14 +543,14 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     public TResult Read<TState, TResult>(ChunkHandle handle, TState state, ReadSpanFunc<TState, TResult> reader) where TState : allows ref struct
     {
         ArgumentNullException.ThrowIfNull(reader);
-        _rwLock.EnterReadLock();
+        _lock?.Enter();
         try
         {
             return reader(GetSpanUnlocked(handle), state);
         }
         finally
         {
-            _rwLock.ExitReadLock();
+            _lock?.Exit();
         }
     }
 
@@ -544,7 +561,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     public bool TryRead<TState, TResult>(ChunkHandle handle, TState state, ReadSpanFunc<TState, TResult> reader, [MaybeNullWhen(false)] out TResult result) where TState : allows ref struct
     {
         ArgumentNullException.ThrowIfNull(reader);
-        _rwLock.EnterReadLock();
+        _lock?.Enter();
         try
         {
             if (!IsLive(handle))
@@ -559,7 +576,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
         finally
         {
-            _rwLock.ExitReadLock();
+            _lock?.Exit();
         }
     }
 
@@ -594,7 +611,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Span<byte> GetMutableSpan(ChunkHandle handle)
     {
-        if (!_rwLock.IsWriteLockHeld)
+        if (_lock is not null && (!_lock.IsHeldByCurrentThread || !_writeHeld))
             throw new SynchronizationLockException("GetMutableSpan requires holding EnterWriteLock().");
         ref Slot s = ref GetSlot(handle);
         return s.Length == 0 ? default : new Span<byte>(_chunks[s.Chunk].Buffer, s.Offset, s.Length);
@@ -630,7 +647,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         if (double.IsNaN(minDeadFraction) || minDeadFraction < 0 || minDeadFraction > 1)
             throw new ArgumentOutOfRangeException(nameof(minDeadFraction));
 
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             _version++;
@@ -693,14 +710,14 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
     /// <summary>Shrinks the slot table to the highest slot in use. Thread-safe.</summary>
     public void TrimExcess()
     {
-        _rwLock.EnterWriteLock();
+        _lock?.Enter();
         try
         {
             int high = _slotHighWater;
@@ -724,7 +741,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
         finally
         {
-            _rwLock.ExitWriteLock();
+            _lock?.Exit();
         }
     }
 
@@ -786,7 +803,7 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
     /// </summary>
     public void Validate()
     {
-        _rwLock.EnterReadLock();
+        _lock?.Enter();
         try
         {
             int count = 0;
@@ -875,11 +892,11 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
         finally
         {
-            _rwLock.ExitReadLock();
+            _lock?.Exit();
         }
     }
 
-    public void Dispose() => _rwLock.Dispose();
+    public void Dispose() { }
 
     // ---- Internals ----
 

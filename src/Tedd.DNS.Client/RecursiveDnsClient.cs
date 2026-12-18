@@ -78,51 +78,12 @@ public sealed class RecursiveDnsClient : IDnsClient
 {
     private sealed class Zone
     {
+        public required uint Id;
         public required DnsName Name;
         public volatile IPEndPoint[] Addresses = [];
         public volatile DnsName[] NameServers = [];
         public long ExpiresAt;
         public long LastUsed;
-        public required IDnsClient Client;
-        public CachingDnsClient? Cache;
-    }
-
-    /// <summary>Sends a step query to the servers of one zone, the fastest first.</summary>
-    private sealed class ZoneClient(RecursiveDnsClient owner, Zone zone) : IDnsClient
-    {
-        public async ValueTask<int> QueryAsync(ReadOnlyMemory<byte> query, Memory<byte> responseBuffer, CancellationToken cancellationToken = default)
-        {
-            Interlocked.Increment(ref owner._serverQueries);
-            IPEndPoint[] addresses = owner.Order(zone.Addresses);
-            if (addresses.Length == 0) throw new DnsClientException($"No address of a name server of {Display(zone.Name)} is known.");
-            int tries = Math.Min(addresses.Length, Math.Max(1, owner._options.MaxServersPerStep));
-            DnsClientException? failure = null;
-            for (int i = 0; i < tries; i++)
-            {
-                IPEndPoint server = addresses[i];
-                long start = Stopwatch.GetTimestamp();
-                try
-                {
-                    int length = await owner.GetTransport(server).QueryAsync(query, responseBuffer, cancellationToken).ConfigureAwait(false);
-                    owner.RecordTime(server, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
-                    var code = (DnsResponseCode)(responseBuffer.Span[3] & 0x0F);
-                    if (code is DnsResponseCode.ServerFailure or DnsResponseCode.NotImplemented or DnsResponseCode.Refused)
-                    {
-                        failure = new DnsClientException($"The name server {server} of {Display(zone.Name)} answered {code.ToMnemonic()}.");
-                        continue;
-                    }
-                    return length;
-                }
-                catch (DnsClientException e)
-                {
-                    owner.RecordTime(server, owner._options.Timeout.TotalMilliseconds * 2);
-                    failure = e;
-                }
-            }
-            throw failure ?? new DnsClientException($"No name server of {Display(zone.Name)} answered.");
-        }
-
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private sealed class Transport(IDnsClient client)
@@ -148,11 +109,13 @@ public sealed class RecursiveDnsClient : IDnsClient
 
     private readonly RecursiveDnsClientOptions _options;
     private readonly TimeProvider _time;
+    private readonly CachingDnsClient? _stepCache;
     private readonly Zone _root;
     private readonly ConcurrentDictionary<DnsName, Zone> _zones = new();
     private readonly ConcurrentDictionary<IPEndPoint, Transport> _transports = new();
     private readonly ConcurrentDictionary<IPEndPoint, double> _serverTimes = new();
-    private long _requests, _stepQueries, _serverQueries, _failures, _nextBoundCheck;
+    private uint _nextZoneId;
+    private long _requests, _stepQueries, _serverQueries, _failures;
     private int _trimming;
     private volatile bool _disposed;
 
@@ -160,15 +123,15 @@ public sealed class RecursiveDnsClient : IDnsClient
     {
         _options = options ?? new RecursiveDnsClientOptions();
         _time = _options.TimeProvider ?? TimeProvider.System;
+        if (_options.StepCache is { } stepCacheOptions)
+            _stepCache = CachingDnsClient.CreatePartitioned(stepCacheOptions, _time);
         IPEndPoint[] roots = _options.RootServers.Count != 0
             ? [.. _options.RootServers]
             : [.. RootServerHints.Default.Select(h => new IPEndPoint(h.IPv4, 53)).Concat(RootServerHints.Default.Select(h => new IPEndPoint(h.IPv6, 53)))];
         roots = [.. roots.Where(UsesFamily)];
         if (roots.Length == 0)
             throw new ArgumentException(_options.UseIPv6 ? "The list of root servers is empty." : "The list of root servers has no IPv4 address, and IPv6 is off.", nameof(options));
-        _root = CreateZone(DnsName.Root);
-        _root.Addresses = roots;
-        _root.ExpiresAt = long.MaxValue;
+        _root = new Zone { Id = 0, Name = DnsName.Root, Addresses = roots, ExpiresAt = long.MaxValue };
     }
 
     /// <summary>The options. A change of the step cache options applies to the next lookup.</summary>
@@ -187,8 +150,8 @@ public sealed class RecursiveDnsClient : IDnsClient
     public long Failures => Interlocked.Read(ref _failures);
     /// <summary>The known zones, the root included.</summary>
     public int ZoneCount => _zones.Count + 1;
-    /// <summary>The entries of all step caches.</summary>
-    public int StepCacheCount => (_root.Cache?.Count ?? 0) + _zones.Values.Sum(z => z.Cache?.Count ?? 0);
+    /// <summary>The entries of the shared step cache.</summary>
+    public int StepCacheCount => _stepCache?.Count ?? 0;
 
     private long Now
     {
@@ -203,14 +166,7 @@ public sealed class RecursiveDnsClient : IDnsClient
 
     private static string Display(DnsName name) => name.IsRoot ? "the root zone" : name.ToString();
 
-    private Zone CreateZone(DnsName name)
-    {
-        var zone = new Zone { Name = name, Client = null! };
-        IDnsClient servers = new ZoneClient(this, zone);
-        if (_options.StepCache is { } cacheOptions) zone.Client = zone.Cache = new CachingDnsClient(servers, cacheOptions, ownsInner: true, _time);
-        else zone.Client = servers;
-        return zone;
-    }
+    private Zone CreateZone(DnsName name) => new() { Id = Interlocked.Increment(ref _nextZoneId), Name = name };
 
     // ----- Request -----
 
@@ -556,7 +512,7 @@ public sealed class RecursiveDnsClient : IDnsClient
         return addresses;
     }
 
-    /// <summary>Sends one step query to the servers of a zone through the step cache of the zone.</summary>
+    /// <summary>Sends one step query to the servers of a zone through the shared partitioned step cache.</summary>
     private async ValueTask<DnsMessage> QueryZoneAsync(Zone zone, DnsName name, DnsRecordType type, Context context, CancellationToken cancellationToken)
     {
         if (++context.Queries > _options.MaxQueriesPerRequest)
@@ -568,7 +524,37 @@ public sealed class RecursiveDnsClient : IDnsClient
         try
         {
             int queryLength = DnsQuery.Write(query, name, type, recursionDesired: false, dnssecOk: context.DnssecOk);
-            int length = await zone.Client.QueryAsync(query.AsMemory(0, queryLength), response, cancellationToken).ConfigureAwait(false);
+            int length = 0;
+            CachingDnsClient? stepCache = _stepCache;
+            if (stepCache is not null)
+                length = stepCache.TryGetCachedPartitioned(zone.Id, query.AsSpan(0, queryLength), response);
+
+            if (length == 0)
+            {
+                try
+                {
+                    length = await QueryZoneServersAsync(zone, query.AsMemory(0, queryLength), response, cancellationToken).ConfigureAwait(false);
+                    if (stepCache is not null)
+                    {
+                        if (CachingDnsClient.IsServerFailure(response.AsSpan(0, length)))
+                        {
+                            int stale = stepCache.TryGetStalePartitioned(zone.Id, query.AsSpan(0, queryLength), response);
+                            if (stale > 0) length = stale;
+                        }
+                        else
+                        {
+                            stepCache.StorePartitioned(zone.Id, query.AsSpan(0, queryLength), response.AsSpan(0, length));
+                        }
+                    }
+                }
+                catch (DnsClientException) when (!cancellationToken.IsCancellationRequested && stepCache is not null)
+                {
+                    int stale = stepCache.TryGetStalePartitioned(zone.Id, query.AsSpan(0, queryLength), response);
+                    if (stale > 0) length = stale;
+                    else throw;
+                }
+            }
+
             if (!DnsMessage.TryParse(response.AsSpan(0, length), out DnsMessage? message))
                 throw new DnsClientException($"A name server of {Display(zone.Name)} sent a response that is not valid.");
             if (message.IsTruncated) throw new DnsClientException($"The response of a name server of {Display(zone.Name)} is truncated.");
@@ -578,11 +564,43 @@ public sealed class RecursiveDnsClient : IDnsClient
         {
             ArrayPool<byte>.Shared.Return(query);
             ArrayPool<byte>.Shared.Return(response);
-            CheckStepCacheBound();
         }
     }
 
-    /// <summary>Removes the least recently used zones when there are too many.</summary>
+    /// <summary>Sends a step query directly to the servers of one zone, the fastest first.</summary>
+    private async ValueTask<int> QueryZoneServersAsync(Zone zone, ReadOnlyMemory<byte> query, Memory<byte> responseBuffer, CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _serverQueries);
+        IPEndPoint[] addresses = Order(zone.Addresses);
+        if (addresses.Length == 0) throw new DnsClientException($"No address of a name server of {Display(zone.Name)} is known.");
+        int tries = Math.Min(addresses.Length, Math.Max(1, _options.MaxServersPerStep));
+        DnsClientException? failure = null;
+        for (int i = 0; i < tries; i++)
+        {
+            IPEndPoint server = addresses[i];
+            long start = Stopwatch.GetTimestamp();
+            try
+            {
+                int length = await GetTransport(server).QueryAsync(query, responseBuffer, cancellationToken).ConfigureAwait(false);
+                RecordTime(server, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                var code = (DnsResponseCode)(responseBuffer.Span[3] & 0x0F);
+                if (code is DnsResponseCode.ServerFailure or DnsResponseCode.NotImplemented or DnsResponseCode.Refused)
+                {
+                    failure = new DnsClientException($"The name server {server} of {Display(zone.Name)} answered {code.ToMnemonic()}.");
+                    continue;
+                }
+                return length;
+            }
+            catch (DnsClientException e)
+            {
+                RecordTime(server, _options.Timeout.TotalMilliseconds * 2);
+                failure = e;
+            }
+        }
+        throw failure ?? new DnsClientException($"No name server of {Display(zone.Name)} answered.");
+    }
+
+    /// <summary>Removes older zones when there are too many, using a sampled timestamp cutoff to avoid sorting the whole table.</summary>
     private void TrimZones()
     {
         int max = Math.Max(16, _options.MaxZones);
@@ -590,44 +608,34 @@ public sealed class RecursiveDnsClient : IDnsClient
         try
         {
             int target = max - Math.Max(1, max / 10);
-            foreach (KeyValuePair<DnsName, Zone> pair in _zones.OrderBy(p => Volatile.Read(ref p.Value.LastUsed)).Take(_zones.Count - target).ToList())
-                RemoveZone(pair);
-        }
-        finally
-        {
-            Volatile.Write(ref _trimming, 0);
-        }
-    }
-
-    /// <summary>At most once per second: when the step caches together hold more than the limit, removes the least recently used zones.</summary>
-    private void CheckStepCacheBound()
-    {
-        if (_options.StepCache is not { } cacheOptions) return;
-        long now = Now, due = Volatile.Read(ref _nextBoundCheck);
-        if (now < due || Interlocked.CompareExchange(ref _nextBoundCheck, now + 1000, due) != due) return;
-        int max = Math.Max(16, cacheOptions.MaxEntries);
-        int total = StepCacheCount;
-        if (total <= max || Interlocked.Exchange(ref _trimming, 1) != 0) return;
-        try
-        {
-            int target = max - Math.Max(1, max / 10);
-            foreach (KeyValuePair<DnsName, Zone> pair in _zones.OrderBy(p => Volatile.Read(ref p.Value.LastUsed)).ToList())
+            Span<long> sample = stackalloc long[64];
+            int sampleCount = 0;
+            foreach (KeyValuePair<DnsName, Zone> pair in _zones)
             {
-                if (total <= target) break;
-                total -= pair.Value.Cache?.Count ?? 0;
-                RemoveZone(pair);
+                sample[sampleCount++] = Volatile.Read(ref pair.Value.LastUsed);
+                if (sampleCount == sample.Length) break;
             }
-            if (total > target) _root.Cache?.Clear();
+            if (sampleCount == 0) return;
+            sample[..sampleCount].Sort();
+            long cutoff = sample[Math.Max(0, sampleCount / 5)];
+
+            foreach (KeyValuePair<DnsName, Zone> pair in _zones)
+            {
+                if (_zones.Count <= target) return;
+                if (Volatile.Read(ref pair.Value.LastUsed) <= cutoff)
+                    _zones.TryRemove(pair);
+            }
+            // Fallback pass if timestamps were all equal or clustered above the sample cutoff.
+            foreach (KeyValuePair<DnsName, Zone> pair in _zones)
+            {
+                if (_zones.Count <= target) return;
+                _zones.TryRemove(pair);
+            }
         }
         finally
         {
             Volatile.Write(ref _trimming, 0);
         }
-    }
-
-    private void RemoveZone(KeyValuePair<DnsName, Zone> pair)
-    {
-        if (_zones.TryRemove(pair)) _ = pair.Value.Client.DisposeAsync().AsTask();
     }
 
     // ----- Servers -----
@@ -663,7 +671,18 @@ public sealed class RecursiveDnsClient : IDnsClient
     {
         var removed = new List<IDnsClient>();
         foreach (KeyValuePair<IPEndPoint, Transport> pair in _transports)
-            if (now - Volatile.Read(ref pair.Value.LastUsed) > 60_000 && _transports.TryRemove(pair)) removed.Add(pair.Value.Client);
+        {
+            if (now - Volatile.Read(ref pair.Value.LastUsed) > 60_000 && _transports.TryRemove(pair))
+            {
+                _serverTimes.TryRemove(pair.Key, out _);
+                removed.Add(pair.Value.Client);
+            }
+        }
+        if (_serverTimes.Count > MaxTransports * 2)
+        {
+            foreach (KeyValuePair<IPEndPoint, double> pair in _serverTimes)
+                if (!_transports.ContainsKey(pair.Key)) _serverTimes.TryRemove(pair.Key, out _);
+        }
         if (removed.Count == 0) return;
         _ = Task.Run(async () =>
         {
@@ -690,11 +709,11 @@ public sealed class RecursiveDnsClient : IDnsClient
 
     // ----- Cache control -----
 
-    /// <summary>Removes all delegations and the entries of all step caches. The root servers stay.</summary>
+    /// <summary>Removes all delegations and the entries of the step cache. The root servers stay.</summary>
     public void Clear()
     {
-        _root.Cache?.Clear();
-        foreach (KeyValuePair<DnsName, Zone> pair in _zones) RemoveZone(pair);
+        _stepCache?.Clear();
+        _zones.Clear();
     }
 
     /// <summary>
@@ -705,15 +724,20 @@ public sealed class RecursiveDnsClient : IDnsClient
     public int Remove(DnsNamePattern pattern)
     {
         ArgumentNullException.ThrowIfNull(pattern);
-        int removed = _root.Cache?.Remove(pattern) ?? 0;
+        if (pattern.MatchesAll)
+        {
+            int total = (_stepCache?.Count ?? 0) + _zones.Count;
+            Clear();
+            return total;
+        }
+        int removed = _stepCache?.Remove(pattern) ?? 0;
         foreach (KeyValuePair<DnsName, Zone> pair in _zones)
         {
-            if (pattern.IsMatch(pair.Key))
+            if (pattern.IsMatch(pair.Key) && _zones.TryRemove(pair))
             {
-                removed += 1 + (pair.Value.Cache?.Count ?? 0);
-                RemoveZone(pair);
+                removed++;
+                removed += _stepCache?.RemovePartition(pair.Value.Id) ?? 0;
             }
-            else removed += pair.Value.Cache?.Remove(pattern) ?? 0;
         }
         return removed;
     }
@@ -722,10 +746,10 @@ public sealed class RecursiveDnsClient : IDnsClient
     {
         if (_disposed) return;
         _disposed = true;
-        await _root.Client.DisposeAsync().ConfigureAwait(false);
-        foreach (Zone zone in _zones.Values) await zone.Client.DisposeAsync().ConfigureAwait(false);
+        if (_stepCache is not null) await _stepCache.DisposeAsync().ConfigureAwait(false);
         _zones.Clear();
         foreach (Transport transport in _transports.Values) await transport.Client.DisposeAsync().ConfigureAwait(false);
         _transports.Clear();
+        _serverTimes.Clear();
     }
 }

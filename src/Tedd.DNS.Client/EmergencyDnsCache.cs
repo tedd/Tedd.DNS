@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Numerics;
@@ -48,36 +47,37 @@ public sealed record DnsEmergencyDelegation(DnsName[] NameServers, IPEndPoint[] 
 /// answers when its inner client fails.
 /// </summary>
 /// <remarks>
-/// Kept answers are stored in sharded open-addressed hash tables backed by <see cref="ChunkedByteStore"/> and a shared
-/// <see cref="ByteChunkPool"/>, keeping millions of answers in a small constant number of byte arrays with zero
-/// per-entry heap objects or GC references.
+/// Both kept delegations and kept answers are stored in sharded open-addressed hash tables backed by
+/// <see cref="ChunkedByteStore"/> and shared <see cref="ByteChunkPool"/> arrays, keeping millions of entries in a small
+/// constant number of byte arrays with zero per-entry heap objects or GC references.
 /// </remarks>
 public sealed class DnsEmergencyCache
 {
     /// <summary>The TTL of the records in an answer from this cache, in seconds (as a stale answer of RFC 8767).</summary>
     public const uint AnswerTtl = 30;
 
-    private const int BlobHeaderSize = 2; // ushort keyLength
+    private const int AnswerHeaderSize = 2;      // ushort keyLength
+    private const int DelegationHeaderSize = 10; // ushort keyLength + int depth + ushort nsCount + ushort addrCount
     private static readonly ulong s_hashSeed = (ulong)Random.Shared.NextInt64();
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct AnswerBucket
+    private struct BlobBucket
     {
         public uint Hash; // 0 means empty.
         public ChunkHandle Handle;
     }
 
-    private sealed class AnswerShard(ByteChunkPool pool)
+    private sealed class BlobShard(ByteChunkPool pool, int keyOffset)
     {
-        public readonly ReaderWriterLockSlim Lock = new(LockRecursionPolicy.NoRecursion);
-        public readonly ChunkedByteStore Blobs = new(pool);
-        public AnswerBucket[] Buckets = [];
+        public readonly Lock Lock = new();
+        public readonly ChunkedByteStore Blobs = new(pool, synchronized: false);
+        public BlobBucket[] Buckets = [];
         public int Count;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int FindBucket(uint hash, ReadOnlySpan<byte> key)
         {
-            AnswerBucket[] buckets = Buckets;
+            BlobBucket[] buckets = Buckets;
             int len = buckets.Length;
             if (len == 0) return -1;
             int mask = len - 1;
@@ -90,7 +90,7 @@ public sealed class DnsEmergencyCache
                 {
                     ReadOnlySpan<byte> blob = Blobs.GetSpan(buckets[idx].Handle);
                     int keyLen = Unsafe.ReadUnaligned<ushort>(ref MemoryMarshal.GetReference(blob));
-                    if (keyLen == key.Length && blob.Slice(BlobHeaderSize, keyLen).SequenceEqual(key))
+                    if (keyLen == key.Length && blob.Slice(keyOffset, keyLen).SequenceEqual(key))
                         return idx;
                 }
                 idx = (idx + 1) & mask;
@@ -104,8 +104,37 @@ public sealed class DnsEmergencyCache
             int mask = Buckets.Length - 1;
             int idx = (int)hash & mask;
             while (Buckets[idx].Hash != 0) idx = (idx + 1) & mask;
-            Buckets[idx] = new AnswerBucket { Hash = hash, Handle = handle };
+            Buckets[idx] = new BlobBucket { Hash = hash, Handle = handle };
             Count++;
+        }
+
+        /// <summary>Removes the bucket at <paramref name="index"/> using Knuth Algorithm R backward-shift (no tombstones).</summary>
+        public void RemoveBucketAt(int index)
+        {
+            BlobBucket[] buckets = Buckets;
+            int mask = buckets.Length - 1;
+            int hole = index;
+            int scan = (hole + 1) & mask;
+            while (buckets[scan].Hash != 0)
+            {
+                int home = (int)buckets[scan].Hash & mask;
+                if (((hole - home) & mask) < ((scan - home) & mask))
+                {
+                    buckets[hole] = buckets[scan];
+                    hole = scan;
+                }
+                scan = (scan + 1) & mask;
+            }
+            buckets[hole] = default;
+            Count--;
+        }
+
+        public void ClearAndRelease()
+        {
+            Buckets = [];
+            Count = 0;
+            Blobs.Clear();
+            Blobs.TrimExcess();
         }
 
         public void CompactIfNeeded()
@@ -118,7 +147,7 @@ public sealed class DnsEmergencyCache
         private void GrowBuckets()
         {
             int newCap = Buckets.Length == 0 ? 16 : Buckets.Length * 2;
-            var next = new AnswerBucket[newCap];
+            var next = new BlobBucket[newCap];
             int mask = newCap - 1;
             for (int i = 0; i < Buckets.Length; i++)
             {
@@ -132,20 +161,28 @@ public sealed class DnsEmergencyCache
         }
     }
 
-    private readonly ConcurrentDictionary<DnsName, DnsEmergencyDelegation> _delegations = new();
+    private readonly ByteChunkPool _delegationPool;
+    private readonly BlobShard[] _delegationShards;
     private readonly ByteChunkPool _answerPool;
-    private readonly AnswerShard[] _answerShards;
+    private readonly BlobShard[] _answerShards;
     private readonly int _shardMask;
+    private int _delegationCount;
     private int _answerCount;
     private long _answersSent, _delegationsUsed;
 
     public DnsEmergencyCache(DnsEmergencyOptions? options = null)
     {
         Options = options ?? new DnsEmergencyOptions();
-        int shardCount = Math.Clamp((int)BitOperations.RoundUpToPowerOf2((uint)Environment.ProcessorCount), 4, 16);
+        int shardCount = Math.Clamp((int)BitOperations.RoundUpToPowerOf2((uint)Environment.ProcessorCount), 4, 32);
+        _delegationPool = new ByteChunkPool(chunkSize: 256 * 1024, maxPooled: 4);
         _answerPool = new ByteChunkPool(chunkSize: 1024 * 1024, maxPooled: 4);
-        _answerShards = new AnswerShard[shardCount];
-        for (int i = 0; i < shardCount; i++) _answerShards[i] = new AnswerShard(_answerPool);
+        _delegationShards = new BlobShard[shardCount];
+        _answerShards = new BlobShard[shardCount];
+        for (int i = 0; i < shardCount; i++)
+        {
+            _delegationShards[i] = new BlobShard(_delegationPool, DelegationHeaderSize);
+            _answerShards[i] = new BlobShard(_answerPool, AnswerHeaderSize);
+        }
         _shardMask = shardCount - 1;
     }
 
@@ -153,7 +190,7 @@ public sealed class DnsEmergencyCache
     public DnsEmergencyOptions Options { get; }
 
     /// <summary>The zones whose name servers are kept.</summary>
-    public int DelegationCount => _delegations.Count;
+    public int DelegationCount => Volatile.Read(ref _delegationCount);
     /// <summary>The kept answers.</summary>
     public int AnswerCount => Volatile.Read(ref _answerCount);
     /// <summary>The answers that came from this cache.</summary>
@@ -176,27 +213,34 @@ public sealed class DnsEmergencyCache
     /// <summary>Removes everything.</summary>
     public void Clear()
     {
-        _delegations.Clear();
+        ClearDelegations();
         ClearAnswers();
+    }
+
+    private void ClearDelegations()
+    {
+        foreach (BlobShard shard in _delegationShards)
+        {
+            lock (shard.Lock)
+            {
+                int removed = shard.Count;
+                if (removed == 0 && shard.Buckets.Length == 0) continue;
+                shard.ClearAndRelease();
+                if (removed > 0) Interlocked.Add(ref _delegationCount, -removed);
+            }
+        }
     }
 
     private void ClearAnswers()
     {
-        foreach (AnswerShard shard in _answerShards)
+        foreach (BlobShard shard in _answerShards)
         {
-            shard.Lock.EnterWriteLock();
-            try
+            lock (shard.Lock)
             {
                 int removed = shard.Count;
-                if (removed == 0) continue;
-                Array.Clear(shard.Buckets);
-                shard.Count = 0;
-                shard.Blobs.Clear();
-                Interlocked.Add(ref _answerCount, -removed);
-            }
-            finally
-            {
-                shard.Lock.ExitWriteLock();
+                if (removed == 0 && shard.Buckets.Length == 0) continue;
+                shard.ClearAndRelease();
+                if (removed > 0) Interlocked.Add(ref _answerCount, -removed);
             }
         }
     }
@@ -209,30 +253,161 @@ public sealed class DnsEmergencyCache
             Clear();
             return;
         }
-        foreach (KeyValuePair<DnsName, DnsEmergencyDelegation> pair in _delegations)
-            if (!KeepsDepth(pair.Value.Depth)) _delegations.TryRemove(pair);
+        foreach (BlobShard shard in _delegationShards)
+        {
+            lock (shard.Lock)
+            {
+                int removed = 0;
+                int i = 0;
+                while (i < shard.Buckets.Length)
+                {
+                    if (shard.Buckets[i].Hash == 0) { i++; continue; }
+                    ChunkHandle handle = shard.Buckets[i].Handle;
+                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(handle);
+                    int depth = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref MemoryMarshal.GetReference(blob), 2));
+                    if (!KeepsDepth(depth))
+                    {
+                        shard.RemoveBucketAt(i);
+                        shard.Blobs.Remove(handle);
+                        removed++;
+                        continue;
+                    }
+                    i++;
+                }
+                if (removed > 0)
+                {
+                    Interlocked.Add(ref _delegationCount, -removed);
+                    shard.CompactIfNeeded();
+                }
+            }
+        }
         if (!KeepsAnswers) ClearAnswers();
+    }
+
+    private readonly ref struct DelegationParts(ReadOnlySpan<byte> key, int depth, DnsName[] nameServers, IPEndPoint[] addresses)
+    {
+        public readonly ReadOnlySpan<byte> Key = key;
+        public readonly int Depth = depth;
+        public readonly DnsName[] NameServers = nameServers;
+        public readonly IPEndPoint[] Addresses = addresses;
     }
 
     /// <summary>
     /// Keeps the name servers of a zone from a referral of <paramref name="parent"/>, if the delegation is within the
     /// level. A later call replaces them.
     /// </summary>
+    [SkipLocalsInit]
     public void StoreDelegation(DnsName zone, DnsName parent, DnsName[] nameServers, IPEndPoint[] addresses)
     {
         int depth = parent.LabelCount + 1;
         if (addresses.Length == 0 || zone.IsRoot || !KeepsDepth(depth)) return;
-        _delegations[zone.Clone()] = new DnsEmergencyDelegation([.. nameServers.Select(n => n.Clone())], [.. addresses], depth);
+
+        Span<byte> keyBuf = stackalloc byte[DnsName.MaxWireLength];
+        DnsNameWire.ToLower(zone.Wire, keyBuf);
+        ReadOnlySpan<byte> key = keyBuf[..zone.WireLength];
+
+        int blobSize = DelegationHeaderSize + key.Length;
+        for (int i = 0; i < nameServers.Length; i++) blobSize += 2 + nameServers[i].WireLength;
+        for (int i = 0; i < addresses.Length; i++)
+            blobSize += 3 + (addresses[i].AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? 16 : 4);
+
+        uint hash = HashKey(key);
+        BlobShard shard = _delegationShards[(int)(hash >> 24) & _shardMask];
+        var parts = new DelegationParts(key, depth, nameServers, addresses);
+
+        static void WriteDelegation(Span<byte> dst, DelegationParts state)
+        {
+            ref byte r = ref MemoryMarshal.GetReference(dst);
+            Unsafe.WriteUnaligned(ref r, (ushort)state.Key.Length);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, 2), state.Depth);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, 6), (ushort)state.NameServers.Length);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, 8), (ushort)state.Addresses.Length);
+            int pos = DelegationHeaderSize;
+            state.Key.CopyTo(dst[pos..]);
+            pos += state.Key.Length;
+            for (int i = 0; i < state.NameServers.Length; i++)
+            {
+                ReadOnlySpan<byte> wire = state.NameServers[i].Wire;
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, pos), (ushort)wire.Length);
+                pos += 2;
+                wire.CopyTo(dst[pos..]);
+                pos += wire.Length;
+            }
+            for (int i = 0; i < state.Addresses.Length; i++)
+            {
+                IPEndPoint ep = state.Addresses[i];
+                byte addrLen = (byte)(ep.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? 16 : 4);
+                Unsafe.Add(ref r, pos) = addrLen;
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, pos + 1), (ushort)ep.Port);
+                pos += 3;
+                ep.Address.TryWriteBytes(dst.Slice(pos, addrLen), out _);
+                pos += addrLen;
+            }
+        }
+
+        lock (shard.Lock)
+        {
+            int idx = shard.FindBucket(hash, key);
+            if (idx >= 0)
+            {
+                shard.Blobs.Set(shard.Buckets[idx].Handle, blobSize, parts, WriteDelegation);
+                shard.CompactIfNeeded();
+            }
+            else
+            {
+                ChunkHandle handle = shard.Blobs.Add(blobSize, parts, WriteDelegation);
+                shard.InsertBucket(hash, handle);
+                Interlocked.Increment(ref _delegationCount);
+            }
+        }
     }
 
     /// <summary>The kept name servers of one zone.</summary>
+    [SkipLocalsInit]
     public bool TryGetDelegation(DnsName zone, [NotNullWhen(true)] out DnsEmergencyDelegation? delegation)
     {
         delegation = null;
-        if (!Options.Enabled || !_delegations.TryGetValue(zone, out delegation)) return false;
-        if (KeepsDepth(delegation.Depth)) return true;
-        delegation = null;
-        return false;
+        if (!Options.Enabled || Volatile.Read(ref _delegationCount) == 0 || zone.IsRoot) return false;
+
+        Span<byte> keyBuf = stackalloc byte[DnsName.MaxWireLength];
+        DnsNameWire.ToLower(zone.Wire, keyBuf);
+        ReadOnlySpan<byte> key = keyBuf[..zone.WireLength];
+
+        uint hash = HashKey(key);
+        BlobShard shard = _delegationShards[(int)(hash >> 24) & _shardMask];
+        lock (shard.Lock)
+        {
+            int idx = shard.FindBucket(hash, key);
+            if (idx < 0) return false;
+            ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(shard.Buckets[idx].Handle);
+            ref byte r = ref MemoryMarshal.GetReference(blob);
+            int keyLen = Unsafe.ReadUnaligned<ushort>(ref r);
+            int depth = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref r, 2));
+            if (!KeepsDepth(depth)) return false;
+            int nsCount = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, 6));
+            int addrCount = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, 8));
+
+            int pos = DelegationHeaderSize + keyLen;
+            var nameServers = new DnsName[nsCount];
+            for (int i = 0; i < nsCount; i++)
+            {
+                int nsLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, pos));
+                pos += 2;
+                nameServers[i] = DnsName.FromWireUnchecked(blob.Slice(pos, nsLen).ToArray());
+                pos += nsLen;
+            }
+            var addresses = new IPEndPoint[addrCount];
+            for (int i = 0; i < addrCount; i++)
+            {
+                byte addrLen = Unsafe.Add(ref r, pos);
+                ushort port = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, pos + 1));
+                pos += 3;
+                addresses[i] = new IPEndPoint(new IPAddress(blob.Slice(pos, addrLen)), port);
+                pos += addrLen;
+            }
+            delegation = new DnsEmergencyDelegation(nameServers, addresses, depth);
+            return true;
+        }
     }
 
     /// <summary>
@@ -243,7 +418,7 @@ public sealed class DnsEmergencyCache
     {
         zone = default;
         delegation = null;
-        if (!Options.Enabled || _delegations.IsEmpty || !name.IsSubdomainOf(above)) return false;
+        if (!Options.Enabled || Volatile.Read(ref _delegationCount) == 0 || !name.IsSubdomainOf(above)) return false;
         for (DnsName candidate = name; !candidate.IsRoot && candidate != above; candidate = candidate.GetParent())
         {
             if (TryGetDelegation(candidate, out delegation))
@@ -305,12 +480,11 @@ public sealed class DnsEmergencyCache
         ReadOnlySpan<byte> key = keyBuf[..(keyLength + 1)];
 
         uint hash = HashKey(key);
-        AnswerShard shard = _answerShards[(int)(hash >> 24) & _shardMask];
-        int blobSize = BlobHeaderSize + key.Length + response.Length;
+        BlobShard shard = _answerShards[(int)(hash >> 24) & _shardMask];
+        int blobSize = AnswerHeaderSize + key.Length + response.Length;
         var parts = new AnswerParts(key, response);
 
-        shard.Lock.EnterWriteLock();
-        try
+        lock (shard.Lock)
         {
             int idx = shard.FindBucket(hash, key);
             if (idx >= 0)
@@ -318,8 +492,8 @@ public sealed class DnsEmergencyCache
                 shard.Blobs.Set(shard.Buckets[idx].Handle, blobSize, parts, static (dst, state) =>
                 {
                     Unsafe.WriteUnaligned(ref MemoryMarshal.GetReference(dst), (ushort)state.Key.Length);
-                    state.Key.CopyTo(dst[BlobHeaderSize..]);
-                    state.Response.CopyTo(dst[(BlobHeaderSize + state.Key.Length)..]);
+                    state.Key.CopyTo(dst[AnswerHeaderSize..]);
+                    state.Response.CopyTo(dst[(AnswerHeaderSize + state.Key.Length)..]);
                 });
                 shard.CompactIfNeeded();
             }
@@ -328,16 +502,12 @@ public sealed class DnsEmergencyCache
                 ChunkHandle handle = shard.Blobs.Add(blobSize, parts, static (dst, state) =>
                 {
                     Unsafe.WriteUnaligned(ref MemoryMarshal.GetReference(dst), (ushort)state.Key.Length);
-                    state.Key.CopyTo(dst[BlobHeaderSize..]);
-                    state.Response.CopyTo(dst[(BlobHeaderSize + state.Key.Length)..]);
+                    state.Key.CopyTo(dst[AnswerHeaderSize..]);
+                    state.Response.CopyTo(dst[(AnswerHeaderSize + state.Key.Length)..]);
                 });
                 shard.InsertBucket(hash, handle);
                 Interlocked.Increment(ref _answerCount);
             }
-        }
-        finally
-        {
-            shard.Lock.ExitWriteLock();
         }
     }
 
@@ -356,23 +526,18 @@ public sealed class DnsEmergencyCache
         ReadOnlySpan<byte> key = keyBuf[..(keyLength + 1)];
 
         uint hash = HashKey(key);
-        AnswerShard shard = _answerShards[(int)(hash >> 24) & _shardMask];
+        BlobShard shard = _answerShards[(int)(hash >> 24) & _shardMask];
         int respLen;
-        shard.Lock.EnterReadLock();
-        try
+        lock (shard.Lock)
         {
             int idx = shard.FindBucket(hash, key);
             if (idx < 0) return 0;
             ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(shard.Buckets[idx].Handle);
             int keyLen = Unsafe.ReadUnaligned<ushort>(ref MemoryMarshal.GetReference(blob));
-            ReadOnlySpan<byte> stored = blob[(BlobHeaderSize + keyLen)..];
+            ReadOnlySpan<byte> stored = blob[(AnswerHeaderSize + keyLen)..];
             if (stored.Length > responseBuffer.Length) return 0;
             stored.CopyTo(responseBuffer);
             respLen = stored.Length;
-        }
-        finally
-        {
-            shard.Lock.ExitReadLock();
         }
 
         Span<byte> response = responseBuffer[..respLen];
