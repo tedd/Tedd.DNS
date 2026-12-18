@@ -518,6 +518,195 @@ public sealed class ChunkedStoreTests
     }
 
     [TestMethod]
+    public void StructStore_SteadyStateChurnReusesSlotsWithoutCompaction()
+    {
+        var pool = new ByteChunkPool(chunkSize: 4096, maxPooled: 4);
+        using var store = new ChunkedStructStore<CacheMeta>(pool);
+
+        // Fill exactly 2 chunks
+        int total = store.ItemsPerChunk * 2;
+        var handles = new ChunkHandle<CacheMeta>[total];
+        for (int i = 0; i < handles.Length; i++)
+        {
+            var m = MakeConsistentMeta(i, 1);
+            handles[i] = store.Add(in m);
+        }
+        Assert.AreEqual(2, store.ChunkCount);
+        Assert.AreEqual(0L, store.DeadBytes);
+
+        // 20 rounds of batch-removing 32 distinct entries and adding 32 new entries without ever calling Compact()
+        var rng = new Random(99);
+        for (int round = 2; round <= 21; round++)
+        {
+            int removed = 0;
+            while (removed < 32)
+            {
+                int idx = rng.Next(handles.Length);
+                if (handles[idx].IsDefault) continue;
+                Assert.IsTrue(store.Remove(handles[idx]));
+                handles[idx] = default;
+                removed++;
+            }
+            for (int idx = 0; idx < handles.Length; idx++)
+            {
+                if (handles[idx].IsDefault)
+                {
+                    var m = MakeConsistentMeta(idx, round);
+                    handles[idx] = store.Add(in m);
+                }
+            }
+            // No new chunks allocated, zero dead bytes!
+            Assert.AreEqual(2, store.ChunkCount);
+            Assert.AreEqual(0L, store.DeadBytes);
+        }
+
+        for (int i = 0; i < handles.Length; i++)
+        {
+            CacheMeta m = store.Get(handles[i]);
+            VerifyConsistentMeta(in m);
+        }
+        store.Validate();
+    }
+
+    [TestMethod]
+    public void StructStore_FastFreeCacheReusesBatchExpiredEntries()
+    {
+        using var store = new ChunkedStructStore<CacheMeta>(chunkSize: 4096);
+        var handles = new ChunkHandle<CacheMeta>[64];
+        for (int i = 0; i < 64; i++)
+        {
+            var m = MakeConsistentMeta(i, 1);
+            handles[i] = store.Add(in m);
+        }
+        Assert.AreEqual(1, store.ChunkCount);
+
+        // Expire a batch of 16 domains (fills the 64-byte fast-free cache line)
+        for (int i = 10; i < 26; i++)
+            Assert.IsTrue(store.Remove(handles[i]));
+        Assert.AreEqual(16, store.FastFreeCachedCount);
+
+        // Next 16 adds drain the fast-free cache with zero new chunks
+        for (int i = 10; i < 26; i++)
+        {
+            var m = MakeConsistentMeta(i, 2);
+            handles[i] = store.Add(in m);
+        }
+        Assert.AreEqual(0, store.FastFreeCachedCount);
+        Assert.AreEqual(1, store.ChunkCount);
+        Assert.AreEqual(0L, store.DeadBytes);
+        store.Validate();
+    }
+
+    [TestMethod]
+    public void StructStore_SimdMultiWordBitmapAndNonMultipleOf64TailMask()
+    {
+        // Use a chunk size that produces a non-multiple-of-64 item count > 512 (exercises Vector256 + tail mask!)
+        // sizeof(long) = 8, chunkSize = 4600 -> 575 items/chunk (8 full ulongs + 1 partial ulong with 63 valid bits + 1 tail bit)
+        using var store = new ChunkedStructStore<long>(chunkSize: 4600);
+        Assert.AreEqual(575, store.ItemsPerChunk);
+
+        var handles = new ChunkHandle<long>[575];
+        for (int i = 0; i < 575; i++)
+        {
+            long v = i + 1;
+            handles[i] = store.Add(in v);
+        }
+        Assert.AreEqual(1, store.ChunkCount);
+        Assert.AreEqual(0L, store.DeadBytes);
+        store.Validate();
+
+        // Remove entries spread across word 0, word 4, word 8 (last partial word), and verify SIMD finds all of them
+        int[] freed = [0, 63, 256, 300, 512, 574];
+        foreach (int idx in freed) Assert.IsTrue(store.Remove(handles[idx]));
+
+        // Also remove 20 more so fast-free cache (16) overflows and forces SIMD bitmap scan!
+        var extraFreed = new List<int>(freed);
+        for (int i = 100; i < 120; i++)
+        {
+            Assert.IsTrue(store.Remove(handles[i]));
+            extraFreed.Add(i);
+        }
+
+        // Re-add exact same number: must stay in 1 chunk and fill all 575 slots cleanly
+        foreach (int idx in extraFreed)
+        {
+            long v = 10_000 + idx;
+            handles[idx] = store.Add(in v);
+        }
+        Assert.AreEqual(1, store.ChunkCount);
+        Assert.AreEqual(575, store.Count);
+        Assert.AreEqual(0L, store.DeadBytes);
+
+        // One more add MUST spill into chunk 2 (tail mask prevents allocating index 575 in chunk 1!)
+        long extra = 99_999;
+        ChunkHandle<long> hExtra = store.Add(in extra);
+        Assert.AreEqual(2, store.ChunkCount);
+        Assert.AreEqual(99_999L, store.Get(hExtra));
+        store.Validate();
+    }
+
+    [TestMethod]
+    public void StructStore_RandomizedModelFuzz()
+    {
+        var pool = new ByteChunkPool(chunkSize: 1024, maxPooled: 4);
+        using var store = new ChunkedStructStore<CacheMeta>(pool);
+        var model = new Dictionary<ChunkHandle<CacheMeta>, CacheMeta>();
+        var list = new List<ChunkHandle<CacheMeta>>();
+        var rng = new Random(54321);
+
+        for (int step = 0; step < 4000; step++)
+        {
+            int op = rng.Next(100);
+            if (op < 42 || list.Count == 0)
+            {
+                var m = MakeConsistentMeta(step & 0xFFFF, step + 1);
+                ChunkHandle<CacheMeta> h = store.Add(in m);
+                model[h] = m;
+                list.Add(h);
+            }
+            else if (op < 65)
+            {
+                int idx = rng.Next(list.Count);
+                ChunkHandle<CacheMeta> h = list[idx];
+                var m = MakeConsistentMeta(idx, step + 1);
+                store.Set(h, in m);
+                model[h] = m;
+            }
+            else if (op < 88)
+            {
+                int idx = rng.Next(list.Count);
+                ChunkHandle<CacheMeta> h = list[idx];
+                list[idx] = list[^1];
+                list.RemoveAt(list.Count - 1);
+                Assert.IsTrue(store.Remove(h));
+                model.Remove(h);
+            }
+            else if (op < 95)
+            {
+                store.Compact(rng.NextDouble());
+                store.Validate();
+            }
+            else if (op < 99)
+            {
+                store.TrimExcess();
+                store.Validate();
+            }
+            else
+            {
+                store.Clear();
+                model.Clear();
+                list.Clear();
+                store.Validate();
+            }
+        }
+
+        Assert.AreEqual(model.Count, store.Count);
+        foreach (var (h, expected) in model)
+            Assert.AreEqual(expected, store.Get(h));
+        store.Validate();
+    }
+
+    [TestMethod]
     public void SharedPool_PiggybackedByStructStoreByteStoreAndUtf8StringStore()
     {
         var sharedPool = new ByteChunkPool(chunkSize: 512, maxPooled: 6);

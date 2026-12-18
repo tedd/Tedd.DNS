@@ -205,9 +205,11 @@ public sealed class CachingDnsClient : IDnsClient
             long blobAlloc = Blobs.AllocatedBytes;
             if (blobAlloc > 0 && Blobs.DeadBytes * 4 >= blobAlloc)
                 Blobs.Compact(0.25);
+            // Fixed-size structs reuse freed slots via bitmap + fast-free cache in steady state;
+            // only compact structs to shed empty chunks after a substantial shrink across multiple chunks.
             long structAlloc = Structs.AllocatedBytes;
-            if (structAlloc > 0 && Structs.DeadBytes * 4 >= structAlloc)
-                Structs.Compact(0.25);
+            if (Structs.ChunkCount > 1 && structAlloc > 0 && Structs.DeadBytes * 2 >= structAlloc)
+                Structs.Compact(0.5);
         }
 
         private void GrowBuckets()
