@@ -4,7 +4,7 @@
 @using System.Globalization
 
 @inject DnsData Data
-@inject GravityService Gravity
+@inject SubscribedListService ListService
 @inject StoreWatcher Watcher
 @inject BrowserClock Clock
 @inject ToastService Toasts
@@ -154,7 +154,7 @@
                 </table>
             </div>
             <div class="card-foot">
-                <span><strong>@lists.Where(l => l.Enabled).Sum(l => (long)l.EntryCount).ToString("N0")</strong> entries on @lists.Count(l => l.Enabled).ToString("N0") active lists. Each list has its own update interval. This server is <strong>@Gravity.NodeName</strong>.</span>
+                <span><strong>@lists.Where(l => l.Enabled).Sum(l => (long)l.EntryCount).ToString("N0")</strong> entries on @lists.Count(l => l.Enabled).ToString("N0") active lists. Each list has its own update interval. This server is <strong>@ListService.NodeName</strong>.</span>
             </div>
         }
     </section>
@@ -327,7 +327,7 @@
                     {
                         <span class="field-error" role="alert">@everyError</span>
                     }
-                    <p class="field-hint">0: the server does not download the list by itself; you start each update. In a cluster, one server takes the download of a list, and the other servers leave the list alone for @GravityService.ClaimDuration.TotalMinutes.ToString("N0") minutes. If the download has not ended then, another server can start it.</p>
+                    <p class="field-hint">0: the server does not download the list by itself; you start each update. In a cluster, one server takes the download of a list, and the other servers leave the list alone for @SubscribedListService.ClaimDuration.TotalMinutes.ToString("N0") minutes. If the download has not ended then, another server can start it.</p>
                 </div>
                 <div class="field-row">
                     <div class="field">
@@ -380,7 +380,7 @@
                Message="@(deleting is null ? null : $"Delete the list {deleting.Address}? The server removes its {(deleting.Enabled ? deleting.EntryCount.ToString("N0") + " " : "")}entries.")" />
 
 @code {
-    private static readonly string[] Tokens = [DnsSyncTokens.ForKeyValue("ui.groups"), DnsSyncTokens.ForKeyValue("ui.lists"), DnsSyncTokens.ForKeyValue(GravityService.ClaimStore)];
+    private static readonly string[] Tokens = [DnsSyncTokens.ForKeyValue("ui.groups"), DnsSyncTokens.ForKeyValue("ui.lists"), DnsSyncTokens.ForKeyValue(SubscribedListService.ClaimStore)];
 
     private List<SubscribedList>? lists;
     private IReadOnlyList<DnsGroup> groups = [];
@@ -418,7 +418,7 @@
     {
         Watcher.Changed += OnStoreChanged;
         Clock.Changed += OnClockChanged;
-        running = Gravity.IsRunning;
+        running = ListService.IsRunning;
         // The update service has no event, so its state is read each second.
         timer = new Timer(_ => ReadRunning(), null, 1000, 1000);
         await LoadAsync();
@@ -444,7 +444,7 @@
         {
             groups = await Data.GetGroupsAsync();
             lists = [.. (await Data.Lists.GetAllAsync()).OrderBy(l => l.Address, StringComparer.OrdinalIgnoreCase)];
-            claims = await Gravity.GetClaimsAsync();
+            claims = await ListService.GetClaimsAsync();
             loadError = null;
         }
         catch (Exception e)
@@ -455,7 +455,7 @@
 
     private void ReadRunning()
     {
-        bool now = Gravity.IsRunning;
+        bool now = ListService.IsRunning;
         if (now == running) return;
         _ = InvokeAsync(async () =>
         {
@@ -567,7 +567,7 @@
         preview = null;
         try
         {
-            ListParseResult result = await Gravity.PreviewAsync(address, editFormat, editKind, EditSyntax, editPattern, cancellationToken: cancel.Token);
+            ListParseResult result = await ListService.PreviewAsync(address, editFormat, editKind, EditSyntax, editPattern, cancellationToken: cancel.Token);
             if (!cancel.IsCancellationRequested) preview = result;
         }
         catch (Exception e) when (!cancel.IsCancellationRequested)
@@ -635,7 +635,7 @@
 
     private async Task OnUpdateCompletedAsync()
     {
-        running = Gravity.IsRunning;
+        running = ListService.IsRunning;
         await LoadAsync();
     }
 
@@ -775,7 +775,7 @@
                     return;
                 }
                 // The stored entries were read in the old format. They must not be used in the new one.
-                if (formatChanged) await Gravity.ClearAsync(list.Id);
+                if (formatChanged) await ListService.ClearAsync(list.Id);
                 await Data.RebuildRuntimeAsync();
                 if (download && list.Enabled) updateIds.Add(list.Id);
                 if (updateIds.Count == 0) Toasts.Show("The list was saved.");

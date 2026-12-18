@@ -85,7 +85,7 @@ builder.Services.AddSingleton<DataUpgradeService>();
 builder.Services.AddSingleton<DnsServerHost>();
 builder.Services.AddSingleton<DnsData>();
 builder.Services.AddSingleton<ScriptService>();
-builder.Services.AddSingleton<GravityService>();
+builder.Services.AddSingleton<SubscribedListService>();
 builder.Services.AddSingleton<QueryLogIndex>();
 builder.Services.AddSingleton<ExternalSignIn>();
 builder.Services.AddSingleton<CertificateService>();
@@ -109,7 +109,7 @@ builder.Services.AddHostedService(services => services.GetRequiredService<StoreW
 builder.Services.AddHostedService(services => services.GetRequiredService<SetupService>());
 builder.Services.AddHostedService(services => services.GetRequiredService<DataUpgradeService>());
 builder.Services.AddHostedService(services => services.GetRequiredService<DnsServerHost>());
-builder.Services.AddHostedService(services => services.GetRequiredService<GravityService>());
+builder.Services.AddHostedService(services => services.GetRequiredService<SubscribedListService>());
 builder.Services.AddHostedService(services => services.GetRequiredService<QueryLogIndex>());
 builder.Services.AddHostedService(services => services.GetRequiredService<UpdateCheckService>());
 builder.Services.AddHttpClient(UpdateCheckService.HttpClientName, client =>
@@ -127,7 +127,7 @@ builder.Services.AddHttpClient(UpdateCheckService.HttpClientName, client =>
         ConnectTimeout = TimeSpan.FromSeconds(10),
         PooledConnectionLifetime = TimeSpan.FromMinutes(10),
     });
-builder.Services.AddHttpClient("gravity", client =>
+builder.Services.AddHttpClient("lists", client =>
     {
         client.Timeout = TimeSpan.FromMinutes(5);
         client.DefaultRequestHeaders.UserAgent.ParseAdd("Tedd.DNS/1.0");

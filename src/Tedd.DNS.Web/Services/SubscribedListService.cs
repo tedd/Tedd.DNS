@@ -4,10 +4,10 @@ using Tedd.DNS.Modular;
 namespace Tedd.DNS.Web.Services;
 
 /// <summary>The progress of a list update, for the page that shows it.</summary>
-public sealed record GravityProgress(string ListId, string Address, string Message, bool IsError, bool IsDone);
+public sealed record SubscribedListProgress(string ListId, string Address, string Message, bool IsError, bool IsDone);
 
 /// <summary>
-/// Downloads the subscribed lists and stores their entries in the value lists "gravity.&lt;list id&gt;". A list holds plain
+/// Downloads the subscribed lists and stores their entries in the value lists "list.&lt;list id&gt;". A list holds plain
 /// domains, wildcard patterns, or regular expressions (<see cref="ListFormat"/>), in a syntax (<see cref="ListSyntax"/>):
 /// a hosts file, a filter list, one entry for each line, or a custom expression. <see cref="ListParser"/> reads the lines.
 /// </summary>
@@ -21,11 +21,15 @@ public sealed record GravityProgress(string ListId, string Address, string Messa
 /// <para>A good download is compared with the stored entries. The entries to remove and to add go to the store in one
 /// operation that also changes the synchronization token of the list, so the other servers read a complete list.</para>
 /// </remarks>
-public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsService settings, IHttpClientFactory httpClients, ILogger<GravityService> logger,
+public sealed class SubscribedListService(IDnsIoModule io, DnsData data, SettingsService settings, IHttpClientFactory httpClients, ILogger<SubscribedListService> logger,
     IConfiguration? configuration = null, TimeProvider? timeProvider = null) : BackgroundService
 {
     /// <summary>The largest download in octets. A list beyond this size is refused, so a wrong URL cannot fill the memory.</summary>
     public const long MaxDownloadBytes = 256L * 1024 * 1024;
+    /// <summary>The start of the names of the value lists that hold the entries: "list.&lt;list id&gt;".</summary>
+    public const string StorePrefix = "list.";
+    /// <summary>The start of the store names before version 0.4.1: "gravity.&lt;list id&gt;". <see cref="MoveLegacyStoresAsync"/> renames them.</summary>
+    public const string LegacyStorePrefix = "gravity.";
     /// <summary>The key-value store of the claims: list identifier → <see cref="ListClaim"/>.</summary>
     public const string ClaimStore = "ui.listclaims";
     /// <summary>The longest wildcard pattern or regular expression of a list.</summary>
@@ -117,7 +121,7 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
     {
         if (Uri.TryCreate(address, UriKind.Absolute, out Uri? uri) && uri.Scheme is "http" or "https")
         {
-            HttpClient client = httpClients.CreateClient("gravity");
+            HttpClient client = httpClients.CreateClient("lists");
             HttpResponseMessage response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             response.EnsureSuccessStatusCode();
             if (response.Content.Headers.ContentLength > MaxDownloadBytes) throw new InvalidOperationException($"The list is larger than {MaxDownloadBytes / (1024 * 1024)} MB.");
@@ -216,13 +220,13 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
 
     /// <summary>Downloads one list under its claim, and stores the entries and the new state of the list.</summary>
     /// <param name="manual">True: a person started the update. That also ends the state "gave up".</param>
-    private async Task<Outcome> UpdateListAsync(SubscribedList list, bool manual, IProgress<GravityProgress>? progress, CancellationToken cancellationToken)
+    private async Task<Outcome> UpdateListAsync(SubscribedList list, bool manual, IProgress<SubscribedListProgress>? progress, CancellationToken cancellationToken)
     {
         string? claim = await TryClaimAsync(list.Id, cancellationToken);
         if (claim is null)
         {
             string node = (await GetClaimsAsync(cancellationToken)).GetValueOrDefault(list.Id)?.Node ?? "Another server";
-            progress?.Report(new GravityProgress(list.Id, list.Address, $"{node} downloads this list at this time.", false, true));
+            progress?.Report(new SubscribedListProgress(list.Id, list.Address, $"{node} downloads this list at this time.", false, true));
             return Outcome.Skipped;
         }
 
@@ -231,7 +235,7 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
             // Another server can have done the download between the look at the schedule and the claim. With the claim
             // in hand, the stored object tells the truth.
             if (!manual && (await data.Lists.GetAsync(list.Id, cancellationToken) is not { } current || !ListSchedule.IsDue(current, _time.GetUtcNow()))) return Outcome.Skipped;
-            progress?.Report(new GravityProgress(list.Id, list.Address, "Downloading…", false, false));
+            progress?.Report(new SubscribedListProgress(list.Id, list.Address, "Downloading…", false, false));
             string? error = null;
             int entries = 0, invalid = 0;
             ListSyntax syntax = list.Syntax;
@@ -282,7 +286,7 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
 
             if (error is null)
             {
-                progress?.Report(new GravityProgress(list.Id, list.Address, $"{entries:N0} {(entries == 1 ? "entry" : "entries")}{(invalid > 0 ? $", {invalid:N0} {(invalid == 1 ? "line" : "lines")} ignored" : "")}", false, true));
+                progress?.Report(new SubscribedListProgress(list.Id, list.Address, $"{entries:N0} {(entries == 1 ? "entry" : "entries")}{(invalid > 0 ? $", {invalid:N0} {(invalid == 1 ? "line" : "lines")} ignored" : "")}", false, true));
                 return Outcome.Updated;
             }
             // The entries of the last good download stay in use.
@@ -290,7 +294,7 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
                 logger.LogWarning("The list {Address} was not updated for {Days} days. The server stops its attempts. Last reason: {Reason}", list.Address, stored.GiveUpDays, error);
             else
                 logger.LogWarning("The list {Address} was not updated (failure {Count}); the next attempt is at {Next:u}: {Reason}", list.Address, stored?.FailureCount, stored?.NextAttempt, error);
-            progress?.Report(new GravityProgress(list.Id, list.Address, error, true, true));
+            progress?.Report(new SubscribedListProgress(list.Id, list.Address, error, true, true));
             return Outcome.Failed;
         }
         finally
@@ -310,13 +314,13 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
     /// <param name="listId">Null: all enabled lists.</param>
     /// <param name="progress">Receives one message at the start and one at the end of each list.</param>
     /// <returns>False if another update runs in this process; nothing is done in that case.</returns>
-    public Task<bool> UpdateAsync(string? listId = null, IProgress<GravityProgress>? progress = null, CancellationToken cancellationToken = default) =>
+    public Task<bool> UpdateAsync(string? listId = null, IProgress<SubscribedListProgress>? progress = null, CancellationToken cancellationToken = default) =>
         UpdateListsAsync(listId is null ? null : [listId], progress, cancellationToken);
 
     /// <summary>Updates the enabled lists of a set, or all enabled lists, without a look at their schedule.</summary>
     /// <param name="listIds">Null: all enabled lists.</param>
     /// <returns>False if another update runs in this process; nothing is done in that case.</returns>
-    public async Task<bool> UpdateListsAsync(IReadOnlyCollection<string>? listIds, IProgress<GravityProgress>? progress = null, CancellationToken cancellationToken = default)
+    public async Task<bool> UpdateListsAsync(IReadOnlyCollection<string>? listIds, IProgress<SubscribedListProgress>? progress = null, CancellationToken cancellationToken = default)
     {
         if (!await _lock.WaitAsync(0, cancellationToken)) return false;
         _running = true;
@@ -410,6 +414,29 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
     {
         if (await data.Lists.UpdateAsync(listId, current => current.ResetState(), cancellationToken) is { } list)
             await io.DeleteListAsync(list.StoreName, cancellationToken);
+    }
+
+    /// <summary>
+    /// Moves the entries of each store "gravity.&lt;list id&gt;" of a version before 0.4.1 to "list.&lt;list id&gt;" and
+    /// removes the old store. A new store that exists already (a download after the change) is kept. The program runs
+    /// this at each start, before it installs the built-in scripts, which read the new names. A second run changes nothing.
+    /// </summary>
+    /// <returns>The number of old stores that were removed.</returns>
+    public static async Task<int> MoveLegacyStoresAsync(IDnsIoModule io, CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<string> stores = await io.GetListStoresAsync(cancellationToken);
+        var existing = new HashSet<string>(stores, StringComparer.Ordinal);
+        int moved = 0;
+        foreach (string store in stores)
+        {
+            if (!store.StartsWith(LegacyStorePrefix, StringComparison.Ordinal)) continue;
+            string target = StorePrefix + store[LegacyStorePrefix.Length..];
+            if (!existing.Contains(target))
+                await io.ReplaceListAsync(target, (await io.GetListAsync(store, cancellationToken)).Select(e => e.Value), cancellationToken);
+            await io.DeleteListAsync(store, cancellationToken);
+            moved++;
+        }
+        return moved;
     }
 
     // ----- Search -----

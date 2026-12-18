@@ -4,7 +4,7 @@
 
 @inject DnsServerHost Host
 @inject DnsData Data
-@inject GravityService Gravity
+@inject SubscribedListService ListService
 @inject SettingsService Settings
 @inject QueryLogIndex Log
 @inject StoreWatcher Watcher
@@ -251,7 +251,7 @@
             <h2>Update lists</h2>
             <span class="spacer"></span>
             <a class="btn btn-sm" href="lists"><Icon Name="file" /> Lists</a>
-            <button type="button" class="btn btn-sm btn-primary" disabled="@(Gravity.IsRunning || activeLists == 0)" @onclick="UpdateListsAsync"><Icon Name="refresh" /> Update all lists</button>
+            <button type="button" class="btn btn-sm btn-primary" disabled="@(ListService.IsRunning || activeLists == 0)" @onclick="UpdateListsAsync"><Icon Name="refresh" /> Update all lists</button>
         </div>
         <div class="card-body">
             <dl class="facts facts-tight">
@@ -273,7 +273,7 @@
                 <dt>Oldest download</dt>
                 <dd>@(oldestUpdate is { } oldest ? $"{BrowserClock.Relative(oldest)} ({Clock.Format(oldest)})" : "never")</dd>
                 <dt>Last full update</dt>
-                <dd>@(Gravity.IsRunning ? "runs at this time" : Gravity.LastRun is { } last ? $"{BrowserClock.Relative(last)} ({Clock.Format(last)})" : "not since the start of the web interface")</dd>
+                <dd>@(ListService.IsRunning ? "runs at this time" : ListService.LastRun is { } last ? $"{BrowserClock.Relative(last)} ({Clock.Format(last)})" : "not since the start of the web interface")</dd>
                 <dt>Automatic update</dt>
                 <dd>each list has its own interval; see <a href="lists">Lists</a></dd>
             </dl>

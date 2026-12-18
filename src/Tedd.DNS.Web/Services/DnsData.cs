@@ -115,7 +115,7 @@ public sealed class SubscribedList : IEntity
 
     /// <summary>
     /// The number of <see cref="UpdateUnit"/> between two downloads. 0: the server does not download the list by itself.
-    /// Null in a list from before this setting existed; <see cref="GravityService"/> then stores the old global interval.
+    /// Null in a list from before this setting existed; <see cref="SubscribedListService"/> then stores the old global interval.
     /// </summary>
     public int? UpdateEvery { get; set; }
     public ListIntervalUnit UpdateUnit { get; set; } = DefaultUpdateUnit;
@@ -146,7 +146,7 @@ public sealed class SubscribedList : IEntity
 
     /// <summary>The value list that holds the entries of this subscription. The name links each entry to its list.</summary>
     [JsonIgnore]
-    public string StoreName => "gravity." + Id;
+    public string StoreName => SubscribedListService.StorePrefix + Id;
 
     /// <summary>Removes the result of the downloads, for a list whose entries are not in the store (after an import, or a change of the format).</summary>
     public void ResetState()
@@ -398,7 +398,7 @@ public sealed class EntityStore<T>(IDnsIoModule io, string store) where T : clas
 /// <item>lists "rt.g.&lt;group&gt;.deny", ".allow" (exact domains) and ".denyrx", ".allowrx" (regular expressions);</item>
 /// <item>list "rt.records": local records as zone file lines;</item>
 /// <item>key-value "rt.zones": zone name → zone file, for each zone that is on;</item>
-/// <item>lists "gravity.&lt;list id&gt;": the entries of each subscribed list (written by <see cref="GravityService"/>).</item>
+/// <item>lists "list.&lt;list id&gt;": the entries of each subscribed list (written by <see cref="SubscribedListService"/>).</item>
 /// </list>
 /// </remarks>
 public sealed class DnsData(IDnsIoModule io, DnsServerHost host)
@@ -804,7 +804,7 @@ public sealed class DnsData(IDnsIoModule io, DnsServerHost host)
                 int end = store.LastIndexOf('.');
                 if (end > 5 && !known.Contains(store[5..end])) await io.DeleteListAsync(store, cancellationToken);
             }
-            else if (store.StartsWith("gravity.", StringComparison.Ordinal) && !lists.Any(l => l.Enabled && l.StoreName == store))
+            else if (store.StartsWith(SubscribedListService.StorePrefix, StringComparison.Ordinal) && !lists.Any(l => l.Enabled && l.StoreName == store))
                 await io.DeleteListAsync(store, cancellationToken);
         }
 

@@ -261,7 +261,7 @@ public sealed class ListSyntaxTests
 
     // ----- Download -----
 
-    private static GravityService Service(WebTestHost host) => new(host.Io, host.Data, host.Settings, null!, NullLogger<GravityService>.Instance,
+    private static SubscribedListService Service(WebTestHost host) => new(host.Io, host.Data, host.Settings, null!, NullLogger<SubscribedListService>.Instance,
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Dns:NodeName"] = "node-a" }).Build());
 
     [TestMethod]
@@ -271,8 +271,8 @@ public sealed class ListSyntaxTests
         await using WebTestHost host = await WebTestHost.StartAsync();
         var list = new SubscribedList { Address = directory.Write("hosts.txt", "# hosts\n0.0.0.0 first.example second.example\n127.0.0.1 localhost\n"), UpdateEvery = 1 };
         await host.Data.Lists.SaveAsync(list);
-        GravityService gravity = Service(host);
-        Assert.IsTrue(await gravity.UpdateAsync(list.Id));
+        SubscribedListService listService = Service(host);
+        Assert.IsTrue(await listService.UpdateAsync(list.Id));
 
         SubscribedList stored = (await host.Data.Lists.GetAsync(list.Id))!;
         Assert.AreEqual((ListSyntax.Auto, ListSyntax.Hosts, 2, 0), (stored.Syntax, stored.DetectedSyntax, stored.EntryCount, stored.InvalidCount));
@@ -282,14 +282,14 @@ public sealed class ListSyntaxTests
 
         // A custom expression that finds nothing fails the download, and the entries of the last good download stay.
         await host.Data.Lists.UpdateAsync(list.Id, l => (l.Syntax, l.Pattern) = (ListSyntax.Custom, @"^nothing (\S+)"));
-        Assert.IsTrue(await gravity.UpdateAsync(list.Id));
+        Assert.IsTrue(await listService.UpdateAsync(list.Id));
         stored = (await host.Data.Lists.GetAsync(list.Id))!;
         Assert.AreEqual(1, stored.FailureCount);
         StringAssert.Contains(stored.Status, "custom expression");
         Assert.AreEqual(Blocked, await host.AddressAsync("first.example"));
 
         // A preview reads the list without a change of the store.
-        ListParseResult preview = await gravity.PreviewAsync(list.Address, ListFormat.Domains, ListKind.Block, ListSyntax.Auto, null);
+        ListParseResult preview = await listService.PreviewAsync(list.Address, ListFormat.Domains, ListKind.Block, ListSyntax.Auto, null);
         Assert.AreEqual((ListSyntax.Hosts, 2), (preview.Syntax, preview.Entries.Count));
         Assert.AreEqual(1, (await host.Data.Lists.GetAsync(list.Id))!.FailureCount);
     }
@@ -329,10 +329,10 @@ public sealed class ListSyntaxTests
 
     // ----- Database update -----
 
-    private static (DataUpgradeService Upgrade, GravityService Gravity) Upgrade(WebTestHost host)
+    private static (DataUpgradeService Upgrade, SubscribedListService ListService) Upgrade(WebTestHost host)
     {
-        GravityService gravity = Service(host);
-        return (new DataUpgradeService(host.Io, new UserDirectory(host.Io, host.Watcher), host.Watcher, gravity, NullLogger<DataUpgradeService>.Instance), gravity);
+        SubscribedListService listService = Service(host);
+        return (new DataUpgradeService(host.Io, new UserDirectory(host.Io, host.Watcher), host.Watcher, listService, NullLogger<DataUpgradeService>.Instance), listService);
     }
 
     [TestMethod]
@@ -356,7 +356,7 @@ public sealed class ListSyntaxTests
         await host.Io.SetValueAsync(UserDirectory.Store, "u1", """{"Id":"u1","UserName":"admin"}""");
         string file = directory.Write("hosts.txt", "0.0.0.0 one.example two.example\n");
         await host.Io.SetValueAsync(host.Data.Lists.StoreName, "old", $$"""{"Address":{{System.Text.Json.JsonSerializer.Serialize(file)}},"Kind":"Block","Enabled":true,"GroupIds":["default"],"EntryCount":1,"Status":""}""");
-        await host.Io.ReplaceListAsync("gravity.old", ["one.example"]);
+        await host.Io.ReplaceListAsync("list.old", ["one.example"]);
 
         (DataUpgradeService upgrade, _) = Upgrade(host);
         await upgrade.StartAsync(CancellationToken.None);

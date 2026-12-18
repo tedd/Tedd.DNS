@@ -5,7 +5,7 @@
 //   2. an exact deny rule, a deny regular expression, or a block list blocks the name.
 // A subscribed list holds plain domains (an entry matches the domain and its subdomains), wildcard patterns, or
 // regular expressions.
-// The web interface compiles its data into the stores "rt.clients", "rt.groups", "rt.g.<group>.*", and "gravity.<list>".
+// The web interface compiles its data into the stores "rt.clients", "rt.groups", "rt.g.<group>.*", and "list.<list>".
 //
 // The groups of a client: the groups of its exact address; else the groups of the most specific network (for example
 // 192.168.1.0/24) that holds the address; else the group "default". The pages Clients, Groups, Domains, and Lists of
@@ -16,7 +16,7 @@
 //   rt.groups           group id → "block=<list ids>;allow=<list ids>", and optional "blockwc", "allowwc", "blockrx", "allowrx".
 //   rt.g.<group>.deny   exact names to block.        rt.g.<group>.allow    exact names to permit.
 //   rt.g.<group>.denyrx regular expressions to block. rt.g.<group>.allowrx  regular expressions to permit.
-//   gravity.<list>      the entries of one subscribed list.
+//   list.<list>         the entries of one subscribed list.
 //
 // Settings (page Settings > Blocking of the web interface):
 //   blocking.enabled        "true" (default) or "false". Off: all names pass.
@@ -147,7 +147,7 @@ public sealed class Blocking : DnsScript
                     if (equals <= 0) continue;
                     var lists = new List<IValueList>();
                     foreach (string listId in part[(equals + 1)..].Split(',', StringSplitOptions.RemoveEmptyEntries))
-                        lists.Add(await Host.GetListAsync("gravity." + listId, cancellationToken));
+                        lists.Add(await Host.GetListAsync("list." + listId, cancellationToken));
                     switch (part[..equals])
                     {
                         case "block": group.BlockLists = [.. lists]; break;

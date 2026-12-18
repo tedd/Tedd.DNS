@@ -11,7 +11,7 @@ namespace Tedd.DNS.Web.Mcp;
 /// The objects of the web interface as JSON for the MCP tools, with the same validation and the same follow-up steps as
 /// the pages. The entity classes are serialized as they are, so a new property is available without a change here.
 /// </summary>
-public sealed class McpData(DnsData data, GravityService gravity, ILogger<McpData> logger)
+public sealed class McpData(DnsData data, SubscribedListService listService, ILogger<McpData> logger)
 {
     public static readonly JsonSerializerOptions Json = new()
     {
@@ -221,7 +221,7 @@ public sealed class McpData(DnsData data, GravityService gravity, ILogger<McpDat
             }, cancellationToken) ?? throw new McpException("The list does not exist any more. Another person deleted it.");
         }
         // The stored entries were read in the old format. They must not be used in the new one.
-        if (formatChanged) await gravity.ClearAsync(list.Id, cancellationToken);
+        if (formatChanged) await listService.ClearAsync(list.Id, cancellationToken);
         await data.RebuildRuntimeAsync(cancellationToken);
         if (download && list.Enabled) StartDownload(list.Id);
         return list;
@@ -232,7 +232,7 @@ public sealed class McpData(DnsData data, GravityService gravity, ILogger<McpDat
     {
         try
         {
-            await gravity.UpdateAsync(listId);
+            await listService.UpdateAsync(listId);
         }
         catch (Exception e)
         {

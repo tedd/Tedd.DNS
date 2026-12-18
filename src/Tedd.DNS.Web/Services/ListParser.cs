@@ -215,7 +215,7 @@ public sealed class ListParser
         if (_format == ListFormat.Regex)
         {
             if (line[0] == '#') return LineResult.None;
-            return Add(GravityService.ParseRegexLine(line, out _), entries);
+            return Add(SubscribedListService.ParseRegexLine(line, out _), entries);
         }
         if (line[0] is '#' or '!' or '[') return LineResult.None;
         line = WithoutComment(line, " #");
@@ -317,8 +317,8 @@ public sealed class ListParser
     /// <summary>Checks the text of one entry against the format of the list.</summary>
     private LineResult Check(ReadOnlySpan<char> text, bool hostsFile, List<string> entries) => _format switch
     {
-        ListFormat.Wildcard => Add(GravityService.ParseWildcardLine(text, out _), entries),
-        ListFormat.Regex => Add(GravityService.ParseRegexLine(text, out _), entries),
+        ListFormat.Wildcard => Add(SubscribedListService.ParseWildcardLine(text, out _), entries),
+        ListFormat.Regex => Add(SubscribedListService.ParseRegexLine(text, out _), entries),
         _ => NormalizeDomain(text, hostsFile, out bool invalid) is { } domain ? Add(domain, entries) : invalid ? LineResult.Ignored : LineResult.None,
     };
 

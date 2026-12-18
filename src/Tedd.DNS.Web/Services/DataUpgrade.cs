@@ -22,7 +22,7 @@ public sealed record DataUpgradeStep(int Version, string Title, string Descripti
 /// while steps are pending. Each step can run again without harm, and the version is written after each step, so an
 /// update that stops in the middle continues at the step that did not end.</para>
 /// </remarks>
-public sealed class DataUpgradeService(IDnsIoModule io, UserDirectory users, StoreWatcher watcher, GravityService gravity, ILogger<DataUpgradeService> logger) : IHostedService
+public sealed class DataUpgradeService(IDnsIoModule io, UserDirectory users, StoreWatcher watcher, SubscribedListService listService, ILogger<DataUpgradeService> logger) : IHostedService
 {
     /// <summary>The key-value store of the version.</summary>
     public const string Store = "ui.meta";
@@ -148,12 +148,12 @@ public sealed class DataUpgradeService(IDnsIoModule io, UserDirectory users, Sto
         switch (version)
         {
             case 1:
-                int changed = await gravity.ApplyLegacyIntervalAsync(cancellationToken);
+                int changed = await listService.ApplyLegacyIntervalAsync(cancellationToken);
                 progress?.Report(changed == 0 ? "No list needed an interval." : $"{changed:N0} {(changed == 1 ? "list got" : "lists got")} the former global interval.");
                 break;
             case 2:
                 // The update of the lists waits for an update that runs at this time (the automatic one, for example).
-                while (!await gravity.UpdateAsync(null, new SynchronousProgress<GravityProgress>(p =>
+                while (!await listService.UpdateAsync(null, new SynchronousProgress<SubscribedListProgress>(p =>
                        {
                            if (p.IsDone) progress?.Report($"{p.Address}: {p.Message}");
                        }), cancellationToken))

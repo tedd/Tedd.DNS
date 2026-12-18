@@ -2,7 +2,7 @@
 @attribute [Authorize(Policy = AppRoles.Admin)]
 
 @inject DnsData Data
-@inject GravityService Gravity
+@inject SubscribedListService ListService
 @inject SettingsService Settings
 @implements IDisposable
 
@@ -426,7 +426,7 @@
                 if (DataBlocking.Matches(rule, name, out string? error)) rules.Add(rule);
                 else if (error is not null) ruleErrors.Add((rule, error));
             }
-            List<(SubscribedList List, string Match)> lists = await Gravity.SearchAsync(name);
+            List<(SubscribedList List, string Match)> lists = await ListService.SearchAsync(name);
             int listCount = (await Data.Lists.GetAllAsync()).Count;
             int localRecords = (await Data.Records.GetAllAsync()).Count(record => string.Equals(record.Name.Trim().TrimEnd('.'), name, StringComparison.OrdinalIgnoreCase));
             result = new Result(name, groups, rules, ruleErrors, lists, listCount, DataBlocking.Evaluate(groups, rules, lists), localRecords);
@@ -467,7 +467,7 @@
                 .Where(rule => { DataBlocking.FormOf(rule, out string shown); return matches(shown); })
                 .OrderBy(r => r.Kind).ThenBy(r => r.Domain, StringComparer.OrdinalIgnoreCase)];
             // The scan of the lists runs on the thread pool, so the circuit stays responsive.
-            List<DataListEntries> lists = await Task.Run(() => Gravity.SearchEntriesAsync(matches, DataSearch.DefaultLimit, token), token);
+            List<DataListEntries> lists = await Task.Run(() => ListService.SearchEntriesAsync(matches, DataSearch.DefaultLimit, token), token);
             int listCount = (await Data.Lists.GetAllAsync(token)).Count;
             entryResult = new EntryResult(input, groups, rules, lists, listCount);
         }

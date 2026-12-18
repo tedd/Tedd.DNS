@@ -124,8 +124,8 @@ public static class McpReference
         - lists "rt.g.<group>.deny", "rt.g.<group>.allow" (exact names), "rt.g.<group>.denyrx", "rt.g.<group>.allowrx" (regular expressions).
         - list "rt.records": the local records as zone file lines.
         - key-value "rt.zones": zone name → zone file, for each zone that is on.
-        - lists "gravity.<list id>": the entries of each subscribed list.
-        Do not write to the "rt.*" and "gravity.*" stores from a script: the web interface writes them again at each change.
+        - lists "list.<list id>": the entries of each subscribed list.
+        Do not write to the "rt.*" and "list.*" stores from a script: the web interface writes them again at each change.
         Use your own store names, for example "my.<script>.<name>".
 
         Settings that the built-in scripts read: see the topic "settings".

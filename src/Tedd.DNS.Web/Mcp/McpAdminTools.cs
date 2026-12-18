@@ -12,7 +12,7 @@ namespace Tedd.DNS.Web.Mcp;
 /// <summary>The read tools of an administrator: all data, settings, and scripts, and the tools to check and test without a change.</summary>
 [McpServerToolType]
 [Authorize(Policy = McpAuth.AdminPolicy)]
-public sealed class McpAdminTools(McpData data, ScriptService scripts, McpScriptLab lab, DnsServerHost host, DnsData dnsData, GravityService gravity, SettingsService settings, McpCaller caller)
+public sealed class McpAdminTools(McpData data, ScriptService scripts, McpScriptLab lab, DnsServerHost host, DnsData dnsData, SubscribedListService listService, SettingsService settings, McpCaller caller)
 {
     [McpServerTool(Name = "get_guide", ReadOnly = true, Idempotent = true)]
     [Description("The guide of this server. Topics: overview (data model, rights), scripting (the script chain, the current run order, the rules for built-in scripts, the workflow), api (the full C# script API with documentation), stores (runtime stores and how scripts read data), settings (each setting key). Without a topic: the list of topics.")]
@@ -109,7 +109,7 @@ public sealed class McpAdminTools(McpData data, ScriptService scripts, McpScript
         List<DomainRule> matching = [];
         foreach (DomainRule rule in await dnsData.Domains.GetAllAsync(cancellationToken))
             if (DataBlocking.Matches(rule, name, out _)) matching.Add(rule);
-        List<(SubscribedList List, string Match)> lists = await gravity.SearchAsync(name, cancellationToken);
+        List<(SubscribedList List, string Match)> lists = await listService.SearchAsync(name, cancellationToken);
         return McpData.Serialize(new
         {
             Name = name,

@@ -39,7 +39,7 @@ public sealed class SubscribedListTests
     }
 
     /// <summary>The update service of one web server of a cluster on the store of the host.</summary>
-    private static GravityService Service(WebTestHost host, TestClock clock, string node = "node-a") => new(host.Io, host.Data, host.Settings, null!, NullLogger<GravityService>.Instance,
+    private static SubscribedListService Service(WebTestHost host, TestClock clock, string node = "node-a") => new(host.Io, host.Data, host.Settings, null!, NullLogger<SubscribedListService>.Instance,
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Dns:NodeName"] = node }).Build(), clock);
 
     private static async Task<SubscribedList> AddAsync(WebTestHost host, SubscribedList list)
@@ -159,7 +159,7 @@ public sealed class SubscribedListTests
     [DataRow("bücher.example", "xn--bcher-kva.example", false)]
     public void WildcardLinesAreRead(string line, string? expected, bool invalid)
     {
-        Assert.AreEqual(expected, GravityService.ParseWildcardLine(line, out bool bad), line);
+        Assert.AreEqual(expected, SubscribedListService.ParseWildcardLine(line, out bool bad), line);
         Assert.AreEqual(invalid, bad, line);
     }
 
@@ -176,7 +176,7 @@ public sealed class SubscribedListTests
     [DataRow(@"(a)\1", null, true)]
     public void RegexLinesAreRead(string line, string? expected, bool invalid)
     {
-        Assert.AreEqual(expected, GravityService.ParseRegexLine(line, out bool bad), line);
+        Assert.AreEqual(expected, SubscribedListService.ParseRegexLine(line, out bool bad), line);
         Assert.AreEqual(invalid, bad, line);
     }
 
@@ -186,7 +186,7 @@ public sealed class SubscribedListTests
         using var directory = new ListDirectory();
         await using WebTestHost host = await WebTestHost.StartAsync();
         var clock = new TestClock();
-        GravityService gravity = Service(host, clock);
+        SubscribedListService listService = Service(host, clock);
         SubscribedList wildcards = await AddAsync(host, new SubscribedList
         {
             Address = directory.Write("wild.txt", "# patterns\n*.Ads.example.net\n*.ads.example.net\ntrack?.example.org\n*\nnot a pattern\n"), Format = ListFormat.Wildcard,
@@ -196,7 +196,7 @@ public sealed class SubscribedListTests
             Address = directory.Write("regex.txt", "# expressions\n^ad[0-9]+\\.\n(unclosed\n(?=x)y\n\n^ad[0-9]+\\.\n"), Format = ListFormat.Regex,
         });
 
-        Assert.AreEqual(2, await gravity.UpdateDueAsync());
+        Assert.AreEqual(2, await listService.UpdateDueAsync());
         wildcards = (await host.Data.Lists.GetAsync(wildcards.Id))!;
         expressions = (await host.Data.Lists.GetAsync(expressions.Id))!;
         CollectionAssert.AreEqual(new[] { "*.ads.example.net", "track?.example.org" }, await EntriesAsync(host, wildcards));
@@ -210,17 +210,17 @@ public sealed class SubscribedListTests
         Assert.AreEqual(Blocked, await host.AddressAsync("ad7.example.com"));
         Assert.AreEqual(Upstream, await host.AddressAsync("www.example.com"));
 
-        List<(SubscribedList List, string Match)> found = await gravity.SearchAsync("X.Ads.Example.Net.");
+        List<(SubscribedList List, string Match)> found = await listService.SearchAsync("X.Ads.Example.Net.");
         Assert.HasCount(1, found);
         Assert.AreEqual(("*.ads.example.net", wildcards.Id), (found[0].Match, found[0].List.Id));
-        found = await gravity.SearchAsync("track9.example.org");
+        found = await listService.SearchAsync("track9.example.org");
         Assert.AreEqual("track?.example.org", found.Single().Match);
-        found = await gravity.SearchAsync("ad12.example.com");
+        found = await listService.SearchAsync("ad12.example.com");
         Assert.AreEqual((@"^ad[0-9]+\.", expressions.Id), (found.Single().Match, found.Single().List.Id));
-        Assert.IsEmpty(await gravity.SearchAsync("ads.example.net"));
+        Assert.IsEmpty(await listService.SearchAsync("ads.example.net"));
 
         // A change of the format removes the entries: they were read in the old format.
-        await gravity.ClearAsync(wildcards.Id);
+        await listService.ClearAsync(wildcards.Id);
         Assert.IsEmpty(await EntriesAsync(host, wildcards));
         wildcards = (await host.Data.Lists.GetAsync(wildcards.Id))!;
         Assert.IsNull(wildcards.LastUpdated);
@@ -277,7 +277,7 @@ public sealed class SubscribedListTests
     {
         using var directory = new ListDirectory();
         await using WebTestHost host = await WebTestHost.StartAsync();
-        GravityService gravity = Service(host, new TestClock());
+        SubscribedListService listService = Service(host, new TestClock());
         SubscribedList domains = await AddAsync(host, new SubscribedList
         {
             Address = directory.Write("domains.txt", "example.com\nads.example.com\nnotexample.com\nad1.example.com\nad2.example.com\nother.net\n"),
@@ -287,9 +287,9 @@ public sealed class SubscribedListTests
             Address = directory.Write("wild.txt", "*.ads.example.com\ntrack?.example.org\n"), Format = ListFormat.Wildcard,
         });
         SubscribedList none = await AddAsync(host, new SubscribedList { Address = directory.Write("none.txt", "unrelated.org\n") });
-        Assert.AreEqual(3, await gravity.UpdateDueAsync());
+        Assert.AreEqual(3, await listService.UpdateDueAsync());
 
-        List<DataListEntries> found = await gravity.SearchEntriesAsync(DataSearch.CreateMatcher(DataSearchMode.Subdomains, "example.com", out _)!);
+        List<DataListEntries> found = await listService.SearchEntriesAsync(DataSearch.CreateMatcher(DataSearchMode.Subdomains, "example.com", out _)!);
         Assert.HasCount(2, found);
         DataListEntries inDomains = found.Single(f => f.List.Id == domains.Id);
         Assert.AreEqual(4, inDomains.Count);
@@ -298,11 +298,28 @@ public sealed class SubscribedListTests
         Assert.IsFalse(found.Any(f => f.List.Id == none.Id));
 
         // The limit cuts the entries, not the count: ads, ad1, and ad2 match.
-        found = await gravity.SearchEntriesAsync(DataSearch.CreateMatcher(DataSearchMode.Wildcard, "ad?.example.com", out _)!, limit: 1);
+        found = await listService.SearchEntriesAsync(DataSearch.CreateMatcher(DataSearchMode.Wildcard, "ad?.example.com", out _)!, limit: 1);
         Assert.AreEqual((3, 1), (found.Single().Count, found.Single().Entries.Count));
 
-        found = await gravity.SearchEntriesAsync(DataSearch.CreateMatcher(DataSearchMode.Regex, @"^track\?", out _)!);
+        found = await listService.SearchEntriesAsync(DataSearch.CreateMatcher(DataSearchMode.Regex, @"^track\?", out _)!);
         Assert.AreEqual((wildcards.Id, "track?.example.org"), (found.Single().List.Id, found.Single().Entries.Single()));
+    }
+
+    // ----- The store names of an older version -----
+
+    [TestMethod]
+    public async Task TheStoresOfAnOlderVersionGetTheNewName()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        await host.Io.ReplaceListAsync("gravity.a", ["one.example", "two.example"]);
+        await host.Io.ReplaceListAsync("gravity.b", ["old.example"]);
+        await host.Io.ReplaceListAsync("list.b", ["new.example"]);
+
+        Assert.AreEqual(2, await SubscribedListService.MoveLegacyStoresAsync(host.Io));
+        CollectionAssert.AreEqual(new[] { "one.example", "two.example" }, (await host.Io.GetListAsync("list.a")).Select(e => e.Value).ToArray());
+        CollectionAssert.AreEqual(new[] { "new.example" }, (await host.Io.GetListAsync("list.b")).Select(e => e.Value).ToArray(), "A store with the new name is kept.");
+        Assert.IsFalse((await host.Io.GetListStoresAsync()).Any(store => store.StartsWith("gravity.", StringComparison.Ordinal)));
+        Assert.AreEqual(0, await SubscribedListService.MoveLegacyStoresAsync(host.Io), "A second run changes nothing.");
     }
 
     // ----- The difference -----
@@ -311,19 +328,19 @@ public sealed class SubscribedListTests
     public void TheDifferenceHasOnlyTheChangedEntries()
     {
         ListEntry[] stored = [new(1, "keep"), new(2, "remove"), new(3, "twice"), new(4, "twice"), new(5, "Keep")];
-        (List<string> remove, List<string> add) = GravityService.Delta(stored, ["keep", "twice", "new"]);
+        (List<string> remove, List<string> add) = SubscribedListService.Delta(stored, ["keep", "twice", "new"]);
         CollectionAssert.AreEquivalent(new[] { "remove", "twice", "Keep" }, remove);
         CollectionAssert.AreEquivalent(new[] { "twice", "new" }, add, "A value that the store has two times is written again one time.");
 
-        (remove, add) = GravityService.Delta(stored, []);
+        (remove, add) = SubscribedListService.Delta(stored, []);
         CollectionAssert.AreEquivalent(new[] { "keep", "remove", "twice", "Keep" }, remove);
         Assert.IsEmpty(add);
 
-        (remove, add) = GravityService.Delta([], ["a", "b"]);
+        (remove, add) = SubscribedListService.Delta([], ["a", "b"]);
         Assert.IsEmpty(remove);
         CollectionAssert.AreEquivalent(new[] { "a", "b" }, add);
 
-        (remove, add) = GravityService.Delta([new(1, "a"), new(2, "b")], ["b", "a"]);
+        (remove, add) = SubscribedListService.Delta([new(1, "a"), new(2, "b")], ["b", "a"]);
         Assert.IsEmpty(remove);
         Assert.IsEmpty(add);
     }
@@ -334,10 +351,10 @@ public sealed class SubscribedListTests
         using var directory = new ListDirectory();
         await using WebTestHost host = await WebTestHost.StartAsync();
         var clock = new TestClock();
-        GravityService gravity = Service(host, clock);
+        SubscribedListService listService = Service(host, clock);
         SubscribedList list = await AddAsync(host, new SubscribedList { Address = directory.Write("list.txt", "one.example\ntwo.example\nthree.example\n") });
         SubscribedList other = await AddAsync(host, new SubscribedList { Address = directory.Write("other.txt", "one.example\nother.example\n"), UpdateEvery = 0 });
-        Assert.IsTrue(await gravity.UpdateAsync());
+        Assert.IsTrue(await listService.UpdateAsync());
         CollectionAssert.AreEqual(new[] { "one.example", "two.example", "three.example" }, await EntriesAsync(host, list));
         long[] ids = [.. (await host.Io.GetListAsync(list.StoreName)).Select(e => e.Id)];
         long token = await ListTokenAsync(host, list);
@@ -346,7 +363,7 @@ public sealed class SubscribedListTests
 
         // The same content: nothing is written, so no other server reads the list again.
         clock.Now = clock.Now.AddDays(1);
-        Assert.AreEqual(1, await gravity.UpdateDueAsync());
+        Assert.AreEqual(1, await listService.UpdateDueAsync());
         Assert.AreEqual(token, await ListTokenAsync(host, list));
         Assert.AreEqual(clock.Now, (await host.Data.Lists.GetAsync(list.Id))!.LastUpdated);
 
@@ -354,7 +371,7 @@ public sealed class SubscribedListTests
         // list changes one time, so another server cannot read a list with a part of the change.
         File.WriteAllText(list.Address, "one.example\nthree.example\nfour.example\nfive.example\n");
         clock.Now = clock.Now.AddDays(1);
-        Assert.AreEqual(1, await gravity.UpdateDueAsync());
+        Assert.AreEqual(1, await listService.UpdateDueAsync());
         IReadOnlyList<ListEntry> entries = await host.Io.GetListAsync(list.StoreName);
         CollectionAssert.AreEqual(new[] { "one.example", "three.example", "four.example", "five.example" }, entries.Select(e => e.Value).ToArray());
         CollectionAssert.AreEqual(new[] { ids[0], ids[2] }, entries.Take(2).Select(e => e.Id).ToArray());
@@ -417,7 +434,7 @@ public sealed class SubscribedListTests
         using var directory = new ListDirectory();
         await using WebTestHost host = await WebTestHost.StartAsync();
         var clock = new TestClock();
-        GravityService gravity = Service(host, clock);
+        SubscribedListService listService = Service(host, clock);
         SubscribedList hourly = await AddAsync(host, new SubscribedList { Address = directory.Write("hourly.txt", "hourly.example\n"), UpdateEvery = 2, UpdateUnit = ListIntervalUnit.Hours });
         SubscribedList monthly = await AddAsync(host, new SubscribedList { Address = directory.Write("monthly.txt", "monthly.example\n"), UpdateEvery = 1, UpdateUnit = ListIntervalUnit.Months });
         SubscribedList byHand = await AddAsync(host, new SubscribedList { Address = directory.Write("hand.txt", "hand.example\n"), UpdateEvery = 0 });
@@ -426,27 +443,27 @@ public sealed class SubscribedListTests
         async Task<DateTimeOffset?> LastAsync(SubscribedList list) => (await host.Data.Lists.GetAsync(list.Id))!.LastUpdated;
 
         DateTimeOffset start = clock.Now;
-        Assert.AreEqual(2, await gravity.UpdateDueAsync(), "The lists without a download are due; the list for updates by hand and the list that is off are not.");
+        Assert.AreEqual(2, await listService.UpdateDueAsync(), "The lists without a download are due; the list for updates by hand and the list that is off are not.");
         Assert.IsNull(await LastAsync(byHand));
         Assert.IsNull(await LastAsync(off));
-        Assert.AreEqual(0, await gravity.UpdateDueAsync());
+        Assert.AreEqual(0, await listService.UpdateDueAsync());
 
         clock.Now = start.AddHours(1).AddMinutes(59);
-        Assert.AreEqual(0, await gravity.UpdateDueAsync());
+        Assert.AreEqual(0, await listService.UpdateDueAsync());
         clock.Now = start.AddHours(2);
-        Assert.AreEqual(1, await gravity.UpdateDueAsync());
+        Assert.AreEqual(1, await listService.UpdateDueAsync());
         Assert.AreEqual(clock.Now, await LastAsync(hourly));
         Assert.AreEqual(start, await LastAsync(monthly));
 
         clock.Now = start.AddMonths(1).AddMinutes(-1);
-        Assert.AreEqual(1, await gravity.UpdateDueAsync());
+        Assert.AreEqual(1, await listService.UpdateDueAsync());
         Assert.AreEqual(start, await LastAsync(monthly));
         clock.Now = start.AddMonths(1);
-        Assert.AreEqual(1, await gravity.UpdateDueAsync());
+        Assert.AreEqual(1, await listService.UpdateDueAsync());
         Assert.AreEqual(clock.Now, await LastAsync(monthly));
 
         // An update that a person starts does not look at the schedule.
-        Assert.IsTrue(await gravity.UpdateAsync(byHand.Id));
+        Assert.IsTrue(await listService.UpdateAsync(byHand.Id));
         Assert.AreEqual(clock.Now, await LastAsync(byHand));
         Assert.AreEqual(Blocked, await host.AddressAsync("hand.example"));
     }
@@ -462,11 +479,11 @@ public sealed class SubscribedListTests
         await host.Io.SetValueAsync(host.Data.Lists.StoreName, "old", $$"""{"Address":{{System.Text.Json.JsonSerializer.Serialize(file)}},"Kind":"Block","Enabled":true,"GroupIds":["default"],"LastUpdated":"{{clock.Now.AddHours(-47):o}}","EntryCount":1,"Status":""}""");
         await host.Io.SetValueAsync(host.Data.Lists.StoreName, "odd", $$"""{"Address":"{{file.Replace('\\', '/')}}2","Kind":"Allow","Enabled":false,"GroupIds":["default"]}""");
 
-        GravityService gravity = Service(host, clock);
+        SubscribedListService listService = Service(host, clock);
         // Until the database update, the list uses the default interval of 7 days: it is not due after 47 hours either way.
-        Assert.AreEqual(2, await gravity.ApplyLegacyIntervalAsync());
-        Assert.AreEqual(0, await gravity.ApplyLegacyIntervalAsync(), "The step can run again without a change.");
-        Assert.AreEqual(0, await gravity.UpdateDueAsync());
+        Assert.AreEqual(2, await listService.ApplyLegacyIntervalAsync());
+        Assert.AreEqual(0, await listService.ApplyLegacyIntervalAsync(), "The step can run again without a change.");
+        Assert.AreEqual(0, await listService.UpdateDueAsync());
         SubscribedList list = (await host.Data.Lists.GetAsync("old"))!;
         Assert.AreEqual((2, ListIntervalUnit.Days, ListFormat.Domains), (list.UpdateEvery, list.UpdateUnit, list.Format));
         Assert.AreEqual((SubscribedList.DefaultRetryMinutes, SubscribedList.DefaultGiveUpDays), (list.RetryMinutes, list.GiveUpDays));
@@ -484,24 +501,24 @@ public sealed class SubscribedListTests
         using var directory = new ListDirectory();
         await using WebTestHost host = await WebTestHost.StartAsync();
         var clock = new TestClock();
-        GravityService first = Service(host, clock, "node-a"), second = Service(host, clock, "node-b");
+        SubscribedListService first = Service(host, clock, "node-a"), second = Service(host, clock, "node-b");
         SubscribedList list = await AddAsync(host, new SubscribedList { Address = directory.Write("list.txt", "one.example\n") });
 
         // Another server has taken the download and has not ended it.
-        var claim = new ListClaim("node-c#12345678", clock.Now.Add(GravityService.ClaimDuration));
-        await host.Io.SetValueAsync(GravityService.ClaimStore, list.Id, claim.ToString());
+        var claim = new ListClaim("node-c#12345678", clock.Now.Add(SubscribedListService.ClaimDuration));
+        await host.Io.SetValueAsync(SubscribedListService.ClaimStore, list.Id, claim.ToString());
         Assert.AreEqual("node-c", (await first.GetClaimsAsync())[list.Id].Node);
 
         Assert.AreEqual(0, await first.UpdateDueAsync());
         Assert.AreEqual(0, await second.UpdateDueAsync());
-        var messages = new List<GravityProgress>();
+        var messages = new List<SubscribedListProgress>();
         Assert.IsTrue(await first.UpdateAsync(list.Id, new SynchronousProgress(messages.Add)), "An update by hand also leaves the list to the server that has it.");
         StringAssert.Contains(messages.Single().Message, "node-c");
         clock.Now = clock.Now.AddMinutes(9).AddSeconds(59);
         Assert.AreEqual(0, await second.UpdateDueAsync());
         Assert.IsNull((await host.Data.Lists.GetAsync(list.Id))!.LastUpdated);
         Assert.IsEmpty(await EntriesAsync(host, list));
-        Assert.AreEqual(claim.ToString(), await host.Io.GetValueAsync(GravityService.ClaimStore, list.Id));
+        Assert.AreEqual(claim.ToString(), await host.Io.GetValueAsync(SubscribedListService.ClaimStore, list.Id));
 
         // The download did not end in 10 minutes: another server is free to try.
         clock.Now = clock.Now.AddSeconds(1);
@@ -509,7 +526,7 @@ public sealed class SubscribedListTests
         Assert.AreEqual(1, await second.UpdateDueAsync());
         Assert.AreEqual(clock.Now, (await host.Data.Lists.GetAsync(list.Id))!.LastUpdated);
         CollectionAssert.AreEqual(new[] { "one.example" }, await EntriesAsync(host, list));
-        Assert.IsNull(await host.Io.GetValueAsync(GravityService.ClaimStore, list.Id), "The claim is released after the download.");
+        Assert.IsNull(await host.Io.GetValueAsync(SubscribedListService.ClaimStore, list.Id), "The claim is released after the download.");
         Assert.AreEqual(0, await first.UpdateDueAsync(), "The other server sees the result and does not download the list again.");
     }
 
@@ -525,7 +542,7 @@ public sealed class SubscribedListTests
 
         for (int round = 0; round < 5; round++)
         {
-            GravityService[] servers = [.. Enumerable.Range(0, 8).Select(i => Service(host, clock, "node-" + i))];
+            SubscribedListService[] servers = [.. Enumerable.Range(0, 8).Select(i => Service(host, clock, "node-" + i))];
             int[] attempts = await Task.WhenAll(servers.Select(server => Task.Run(() => server.UpdateDueAsync())));
             Assert.AreEqual(lists.Length, attempts.Sum(), $"Round {round}: each list is downloaded one time.");
             foreach (SubscribedList list in lists)
@@ -533,7 +550,7 @@ public sealed class SubscribedListTests
                 Assert.HasCount(200, await EntriesAsync(host, list));
                 Assert.AreEqual(clock.Now, (await host.Data.Lists.GetAsync(list.Id))!.LastUpdated);
             }
-            Assert.IsEmpty(await host.Io.GetKeyValuesAsync(GravityService.ClaimStore));
+            Assert.IsEmpty(await host.Io.GetKeyValuesAsync(SubscribedListService.ClaimStore));
             clock.Now = clock.Now.AddDays(1);
         }
     }
@@ -546,7 +563,7 @@ public sealed class SubscribedListTests
         using var directory = new ListDirectory();
         await using WebTestHost host = await WebTestHost.StartAsync();
         var clock = new TestClock();
-        GravityService first = Service(host, clock, "node-a"), second = Service(host, clock, "node-b");
+        SubscribedListService first = Service(host, clock, "node-a"), second = Service(host, clock, "node-b");
         string file = directory.Write("list.txt", "good.example\n");
         SubscribedList list = await AddAsync(host, new SubscribedList { Address = file, RetryMinutes = 15, GiveUpDays = 2 });
         Assert.AreEqual(1, await first.UpdateDueAsync());
@@ -612,11 +629,11 @@ public sealed class SubscribedListTests
     {
         await using WebTestHost host = await WebTestHost.StartAsync();
         var clock = new TestClock();
-        GravityService gravity = Service(host, clock);
+        SubscribedListService listService = Service(host, clock);
         SubscribedList list = await AddAsync(host, new SubscribedList { Address = Path.Combine(Path.GetTempPath(), "tedd-dns-no-such-directory", "missing.txt"), GiveUpDays = 0 });
         for (int i = 0; i < 40; i++)
         {
-            Assert.AreEqual(1, await gravity.UpdateDueAsync());
+            Assert.AreEqual(1, await listService.UpdateDueAsync());
             clock.Now = (await host.Data.Lists.GetAsync(list.Id))!.NextAttempt!.Value;
         }
         SubscribedList stored = (await host.Data.Lists.GetAsync(list.Id))!;
@@ -653,8 +670,8 @@ public sealed class SubscribedListTests
         Assert.IsNull(ListClaim.Parse("|5"));
     }
 
-    private sealed class SynchronousProgress(Action<GravityProgress> action) : IProgress<GravityProgress>
+    private sealed class SynchronousProgress(Action<SubscribedListProgress> action) : IProgress<SubscribedListProgress>
     {
-        public void Report(GravityProgress value) => action(value);
+        public void Report(SubscribedListProgress value) => action(value);
     }
 }

@@ -144,7 +144,7 @@ public sealed class McpTests
     // ----- Data -----
 
     private static McpData CreateData(WebTestHost host) =>
-        new(host.Data, new GravityService(host.Io, host.Data, host.Settings, null!, NullLogger<GravityService>.Instance), NullLogger<McpData>.Instance);
+        new(host.Data, new SubscribedListService(host.Io, host.Data, host.Settings, null!, NullLogger<SubscribedListService>.Instance), NullLogger<McpData>.Instance);
 
     [TestMethod]
     public async Task SaveDataValidatesLikeThePagesAndChangesOnlyTheGivenProperties()
@@ -253,8 +253,8 @@ public sealed class McpTests
             var identity = new System.Security.Claims.ClaimsIdentity(
                 [new(System.Security.Claims.ClaimTypes.Role, AppRoles.Admin), new(McpAuth.AccessClaim, access)], McpAuth.Scheme);
             var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext { User = new(identity) } };
-            var gravity = new GravityService(host.Io, host.Data, host.Settings, null!, NullLogger<GravityService>.Instance);
-            return new McpAdminTools(CreateData(host), host.Scripts, new McpScriptLab(host.Io, host.Host), host.Host, host.Data, gravity,
+            var listService = new SubscribedListService(host.Io, host.Data, host.Settings, null!, NullLogger<SubscribedListService>.Instance);
+            return new McpAdminTools(CreateData(host), host.Scripts, new McpScriptLab(host.Io, host.Host), host.Host, host.Data, listService,
                 host.Settings, new McpCaller(accessor, new UserDirectory(host.Io, host.Watcher)));
         }
 

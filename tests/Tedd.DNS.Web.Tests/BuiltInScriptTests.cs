@@ -445,14 +445,14 @@ public sealed class BuiltInScriptTests
             string file = Path.Combine(directory, "list.txt");
             await File.WriteAllTextAsync(file, "# a hosts file\n0.0.0.0 ads.filelist.example\n127.0.0.1 localhost\n||filter.example^\nplain.example\nplain.example\nhttp://not/a/domain\n");
             await using WebTestHost host = await WebTestHost.StartAsync();
-            var gravity = new GravityService(host.Io, host.Data, host.Settings, null!, Microsoft.Extensions.Logging.Abstractions.NullLogger<GravityService>.Instance);
+            var listService = new SubscribedListService(host.Io, host.Data, host.Settings, null!, Microsoft.Extensions.Logging.Abstractions.NullLogger<SubscribedListService>.Instance);
             var good = new SubscribedList { Address = file };
             var missing = new SubscribedList { Address = Path.Combine(directory, "missing.txt") };
             await host.Data.Lists.SaveAsync(good);
             await host.Data.Lists.SaveAsync(missing);
 
-            var messages = new List<GravityProgress>();
-            Assert.IsTrue(await gravity.UpdateAsync(null, new SynchronousProgress(messages.Add)));
+            var messages = new List<SubscribedListProgress>();
+            Assert.IsTrue(await listService.UpdateAsync(null, new SynchronousProgress(messages.Add)));
             SubscribedList updated = (await host.Data.Lists.GetAsync(good.Id))!;
             Assert.AreEqual(3, updated.EntryCount);
             Assert.AreEqual(1, updated.InvalidCount);
@@ -466,10 +466,10 @@ public sealed class BuiltInScriptTests
             Assert.AreEqual("0.0.0.0", await host.AddressAsync("www.filter.example"));
             Assert.AreEqual(Upstream, await host.AddressAsync("localhost.example"));
 
-            List<(SubscribedList List, string Match)> found = await gravity.SearchAsync("a.b.Plain.Example.");
+            List<(SubscribedList List, string Match)> found = await listService.SearchAsync("a.b.Plain.Example.");
             Assert.HasCount(1, found);
             Assert.AreEqual("plain.example", found[0].Match);
-            Assert.IsEmpty(await gravity.SearchAsync("example"));
+            Assert.IsEmpty(await listService.SearchAsync("example"));
         }
         finally
         {
@@ -477,9 +477,9 @@ public sealed class BuiltInScriptTests
         }
     }
 
-    private sealed class SynchronousProgress(Action<GravityProgress> action) : IProgress<GravityProgress>
+    private sealed class SynchronousProgress(Action<SubscribedListProgress> action) : IProgress<SubscribedListProgress>
     {
-        public void Report(GravityProgress value) => action(value);
+        public void Report(SubscribedListProgress value) => action(value);
     }
 
     [TestMethod]

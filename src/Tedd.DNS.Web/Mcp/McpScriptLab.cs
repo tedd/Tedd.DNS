@@ -104,7 +104,7 @@ public sealed class McpScriptLab(IDnsIoModule io, DnsServerHost host)
         }
         foreach (string store in await io.GetListStoresAsync(token))
         {
-            if (store.StartsWith("ui.", StringComparison.Ordinal) || (!includeLists && store.StartsWith("gravity.", StringComparison.Ordinal))) continue;
+            if (store.StartsWith("ui.", StringComparison.Ordinal) || (!includeLists && store.StartsWith(SubscribedListService.StorePrefix, StringComparison.Ordinal))) continue;
             await sandbox.ReplaceListAsync(store, (await io.GetListAsync(store, token)).Select(e => e.Value), token);
         }
 

@@ -1,6 +1,6 @@
 @using Tedd.DNS.Web.Services
 @implements IDisposable
-@inject GravityService Gravity
+@inject SubscribedListService ListService
 @inject ToastService Toasts
 
 @if (running || rows.Count > 0)
@@ -57,9 +57,9 @@
     }
 
     /// <summary>Passes the messages of the update, which come from other threads, to the component.</summary>
-    private sealed class Relay(DataListUpdater owner) : IProgress<GravityProgress>
+    private sealed class Relay(DataListUpdater owner) : IProgress<SubscribedListProgress>
     {
-        public void Report(GravityProgress value) => _ = owner.InvokeAsync(() => owner.Apply(value));
+        public void Report(SubscribedListProgress value) => _ = owner.InvokeAsync(() => owner.Apply(value));
     }
 
     private readonly List<Row> rows = [];
@@ -87,7 +87,7 @@
         StateHasChanged();
         try
         {
-            if (await Gravity.UpdateListsAsync(listIds, new Relay(this)))
+            if (await ListService.UpdateListsAsync(listIds, new Relay(this)))
             {
                 int failed = rows.Count(r => r.IsError);
                 summary = rows.Count == 0 ? "No list is turned on, so there was nothing to download."
@@ -116,7 +116,7 @@
         StateHasChanged();
     }
 
-    private void Apply(GravityProgress progress)
+    private void Apply(SubscribedListProgress progress)
     {
         if (disposed) return;
         Row? row = rows.FirstOrDefault(r => r.ListId == progress.ListId);

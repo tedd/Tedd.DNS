@@ -21,6 +21,9 @@ public sealed class DnsServerHost(IDnsIoModule io, StoreWatcher watcher, IConfig
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        // The built-in scripts of this version read the entries of the subscribed lists under their new store names.
+        int moved = await SubscribedListService.MoveLegacyStoresAsync(io, cancellationToken);
+        if (moved > 0) logger.LogInformation("Moved the entries of {Count} subscribed lists from the stores \"gravity.*\" to \"list.*\".", moved);
         int installed = await BuiltInScripts.InstallAsync(io, cancellationToken);
         if (installed > 0) logger.LogInformation("Stored {Count} new or changed built-in scripts.", installed);
         if (!IsEnabled)
