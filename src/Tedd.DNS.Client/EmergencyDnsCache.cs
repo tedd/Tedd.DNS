@@ -64,7 +64,7 @@ public sealed class DnsEmergencyCache
     private struct BlobBucket
     {
         public uint Hash; // 0 means empty.
-        public ChunkHandle Handle;
+        public int Slot;  // Direct slot index into Blobs (live while in Buckets).
     }
 
     private sealed class BlobShard(ByteChunkPool pool, int keyOffset)
@@ -88,7 +88,7 @@ public sealed class DnsEmergencyCache
                 if (bh == 0) return -1;
                 if (bh == hash)
                 {
-                    ReadOnlySpan<byte> blob = Blobs.GetSpan(buckets[idx].Handle);
+                    ReadOnlySpan<byte> blob = Blobs.GetSpanBySlot(buckets[idx].Slot);
                     int keyLen = Unsafe.ReadUnaligned<ushort>(ref MemoryMarshal.GetReference(blob));
                     if (keyLen == key.Length && blob.Slice(keyOffset, keyLen).SequenceEqual(key))
                         return idx;
@@ -97,14 +97,14 @@ public sealed class DnsEmergencyCache
             }
         }
 
-        public void InsertBucket(uint hash, ChunkHandle handle)
+        public void InsertBucket(uint hash, int slot)
         {
             if (Buckets.Length == 0 || (Count + 1) * 10 >= Buckets.Length * 7)
                 GrowBuckets();
             int mask = Buckets.Length - 1;
             int idx = (int)hash & mask;
             while (Buckets[idx].Hash != 0) idx = (idx + 1) & mask;
-            Buckets[idx] = new BlobBucket { Hash = hash, Handle = handle };
+            Buckets[idx] = new BlobBucket { Hash = hash, Slot = slot };
             Count++;
         }
 
@@ -262,13 +262,13 @@ public sealed class DnsEmergencyCache
                 while (i < shard.Buckets.Length)
                 {
                     if (shard.Buckets[i].Hash == 0) { i++; continue; }
-                    ChunkHandle handle = shard.Buckets[i].Handle;
-                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(handle);
+                    int slot = shard.Buckets[i].Slot;
+                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpanBySlot(slot);
                     int depth = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref MemoryMarshal.GetReference(blob), 2));
                     if (!KeepsDepth(depth))
                     {
                         shard.RemoveBucketAt(i);
-                        shard.Blobs.Remove(handle);
+                        shard.Blobs.RemoveBySlot(slot);
                         removed++;
                         continue;
                     }
@@ -348,15 +348,17 @@ public sealed class DnsEmergencyCache
         lock (shard.Lock)
         {
             int idx = shard.FindBucket(hash, key);
+            ChunkHandle newHandle = shard.Blobs.Add(blobSize, parts, WriteDelegation);
             if (idx >= 0)
             {
-                shard.Blobs.Set(shard.Buckets[idx].Handle, blobSize, parts, WriteDelegation);
+                int oldSlot = shard.Buckets[idx].Slot;
+                shard.Buckets[idx].Slot = newHandle.SlotIndex;
+                shard.Blobs.RemoveBySlot(oldSlot);
                 shard.CompactIfNeeded();
             }
             else
             {
-                ChunkHandle handle = shard.Blobs.Add(blobSize, parts, WriteDelegation);
-                shard.InsertBucket(hash, handle);
+                shard.InsertBucket(hash, newHandle.SlotIndex);
                 Interlocked.Increment(ref _delegationCount);
             }
         }
@@ -379,7 +381,7 @@ public sealed class DnsEmergencyCache
         {
             int idx = shard.FindBucket(hash, key);
             if (idx < 0) return false;
-            ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(shard.Buckets[idx].Handle);
+            ReadOnlySpan<byte> blob = shard.Blobs.GetSpanBySlot(shard.Buckets[idx].Slot);
             ref byte r = ref MemoryMarshal.GetReference(blob);
             int keyLen = Unsafe.ReadUnaligned<ushort>(ref r);
             int depth = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref r, 2));
@@ -487,25 +489,22 @@ public sealed class DnsEmergencyCache
         lock (shard.Lock)
         {
             int idx = shard.FindBucket(hash, key);
+            ChunkHandle newHandle = shard.Blobs.Add(blobSize, parts, static (dst, state) =>
+            {
+                Unsafe.WriteUnaligned(ref MemoryMarshal.GetReference(dst), (ushort)state.Key.Length);
+                state.Key.CopyTo(dst[AnswerHeaderSize..]);
+                state.Response.CopyTo(dst[(AnswerHeaderSize + state.Key.Length)..]);
+            });
             if (idx >= 0)
             {
-                shard.Blobs.Set(shard.Buckets[idx].Handle, blobSize, parts, static (dst, state) =>
-                {
-                    Unsafe.WriteUnaligned(ref MemoryMarshal.GetReference(dst), (ushort)state.Key.Length);
-                    state.Key.CopyTo(dst[AnswerHeaderSize..]);
-                    state.Response.CopyTo(dst[(AnswerHeaderSize + state.Key.Length)..]);
-                });
+                int oldSlot = shard.Buckets[idx].Slot;
+                shard.Buckets[idx].Slot = newHandle.SlotIndex;
+                shard.Blobs.RemoveBySlot(oldSlot);
                 shard.CompactIfNeeded();
             }
             else
             {
-                ChunkHandle handle = shard.Blobs.Add(blobSize, parts, static (dst, state) =>
-                {
-                    Unsafe.WriteUnaligned(ref MemoryMarshal.GetReference(dst), (ushort)state.Key.Length);
-                    state.Key.CopyTo(dst[AnswerHeaderSize..]);
-                    state.Response.CopyTo(dst[(AnswerHeaderSize + state.Key.Length)..]);
-                });
-                shard.InsertBucket(hash, handle);
+                shard.InsertBucket(hash, newHandle.SlotIndex);
                 Interlocked.Increment(ref _answerCount);
             }
         }
@@ -532,7 +531,7 @@ public sealed class DnsEmergencyCache
         {
             int idx = shard.FindBucket(hash, key);
             if (idx < 0) return 0;
-            ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(shard.Buckets[idx].Handle);
+            ReadOnlySpan<byte> blob = shard.Blobs.GetSpanBySlot(shard.Buckets[idx].Slot);
             int keyLen = Unsafe.ReadUnaligned<ushort>(ref MemoryMarshal.GetReference(blob));
             ReadOnlySpan<byte> stored = blob[(AnswerHeaderSize + keyLen)..];
             if (stored.Length > responseBuffer.Length) return 0;

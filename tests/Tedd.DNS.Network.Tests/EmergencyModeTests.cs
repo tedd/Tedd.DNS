@@ -270,4 +270,60 @@ public sealed class EmergencyModeTests
         }
         else await Assert.ThrowsExactlyAsync<DnsTimeoutException>(() => client.QueryAsync(query).AsTask());
     }
+
+    [TestMethod]
+    public void EmergencyCache_BlobBucketIs8Bytes_AndStoreReplaceApplyOptionsWork()
+    {
+        Type? bucketType = typeof(DnsEmergencyCache).GetNestedType("BlobBucket", System.Reflection.BindingFlags.NonPublic);
+        Assert.IsNotNull(bucketType);
+        Assert.AreEqual(8, System.Runtime.InteropServices.Marshal.SizeOf(bucketType), "Expected 8-byte BlobBucket (Hash + Slot).");
+
+        var cache = new DnsEmergencyCache(new DnsEmergencyOptions { Enabled = true, Level = DnsEmergencyOptions.AllLevels });
+        DnsName root = DnsName.Root;
+        DnsName tld = DnsName.Parse("com");
+        DnsName[] ns1 = [DnsName.Parse("ns1.example.com")];
+        DnsName[] ns2 = [DnsName.Parse("ns1.example.com"), DnsName.Parse("ns2.example.com")];
+        IPEndPoint[] ep1 = [new IPEndPoint(IPAddress.Parse("192.0.2.10"), 53)];
+        IPEndPoint[] ep2 = [new IPEndPoint(IPAddress.Parse("192.0.2.20"), 53), new IPEndPoint(IPAddress.Parse("2001:db8::20"), 53)];
+
+        for (int i = 0; i < 500; i++)
+        {
+            DnsName zone1 = DnsName.Parse($"tld{i}");
+            DnsName zone2 = DnsName.Parse($"d{i}.com");
+            cache.StoreDelegation(zone1, root, ns1, ep1);
+            cache.StoreDelegation(zone2, tld, ns1, ep1);
+
+            DnsMessage q = DnsMessage.CreateQuery(DnsName.Parse($"h{i}.example.com"), DnsRecordType.A);
+            DnsMessage r = DnsMessage.CreateResponse(q).AddAnswer(IPAddress.Parse("192.0.2.1"), 300);
+            cache.StoreAnswer(1, q.ToArray(), r.ToArray());
+        }
+        Assert.AreEqual(1000, cache.DelegationCount);
+        Assert.AreEqual(500, cache.AnswerCount);
+
+        // Overwrite with larger payloads and verify updated values.
+        for (int i = 0; i < 250; i++)
+        {
+            cache.StoreDelegation(DnsName.Parse($"tld{i}"), root, ns2, ep2);
+            DnsMessage q = DnsMessage.CreateQuery(DnsName.Parse($"h{i}.example.com"), DnsRecordType.A);
+            DnsMessage r = DnsMessage.CreateResponse(q).AddAnswer(IPAddress.Parse("192.0.2.2"), 300).AddAnswer(IPAddress.Parse("192.0.2.3"), 300);
+            cache.StoreAnswer(1, q.ToArray(), r.ToArray());
+        }
+        Assert.AreEqual(1000, cache.DelegationCount);
+        Assert.AreEqual(500, cache.AnswerCount);
+
+        Assert.IsTrue(cache.TryGetDelegation(DnsName.Parse("tld0"), out DnsEmergencyDelegation? updated));
+        Assert.HasCount(2, updated.Addresses);
+        byte[] buf = new byte[512];
+        int len = cache.TryGetAnswer(1, DnsMessage.CreateQuery(DnsName.Parse("h0.example.com"), DnsRecordType.A).ToArray(), buf);
+        Assert.IsGreaterThan(0, len);
+        Assert.HasCount(2, DnsMessage.Parse(buf.AsSpan(0, len)).Answers);
+
+        // Drop to level 1: depth-2 delegations and all answers must be removed, depth-1 kept.
+        cache.Options.Level = 1;
+        cache.ApplyOptions();
+        Assert.AreEqual(500, cache.DelegationCount);
+        Assert.AreEqual(0, cache.AnswerCount);
+        Assert.IsTrue(cache.TryGetDelegation(DnsName.Parse("tld0"), out _));
+        Assert.IsFalse(cache.TryGetDelegation(DnsName.Parse("d0.com"), out _));
+    }
 }

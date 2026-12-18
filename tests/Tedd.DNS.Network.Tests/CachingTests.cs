@@ -412,4 +412,32 @@ public sealed class CachingTests
         Assert.AreEqual(0, cache.Count);
         Assert.AreEqual(1, cache.Misses);
     }
+
+    [TestMethod]
+    public async Task TakeChanges_TrimsExcessChangeListCapacityAfterBurst()
+    {
+        await using var cache = new CachingDnsClient(new DisposeProbe(), new DnsCacheOptions { MaxEntries = 10_000 });
+        cache.TrackChanges = true;
+
+        for (int i = 0; i < 4_000; i++)
+        {
+            byte[] query = TestNet.BuildQuery($"burst{i}.changes.test", DnsRecordType.A, (ushort)i);
+            DnsMessage response = DnsMessage.CreateResponse(DnsMessage.Parse(query)).AddAnswer(IPAddress.Parse("192.0.2.5"), ttl: 300);
+            cache.Store(query, response.ToArray());
+        }
+
+        int delivered = cache.TakeChanges(0, static (_, _, _, _, _) => { });
+        Assert.AreEqual(4_000, delivered);
+
+        // Inspect Shard.Changes capacities to ensure large transient buffers are trimmed after drain.
+        object[] shards = (object[])typeof(CachingDnsClient).GetField("_shards", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(cache)!;
+        System.Reflection.FieldInfo changesField = shards[0].GetType().GetField("Changes")!;
+        int totalCapacity = 0;
+        foreach (object shard in shards)
+        {
+            if (changesField.GetValue(shard) is List<ChunkHandle> list)
+                totalCapacity += list.Capacity;
+        }
+        Assert.AreEqual(0, totalCapacity, "Expected Shard.Changes backing arrays to be trimmed after TakeChanges.");
+    }
 }

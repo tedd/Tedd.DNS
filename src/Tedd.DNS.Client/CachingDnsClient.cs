@@ -388,7 +388,11 @@ public sealed class CachingDnsClient : IDnsClient
                 {
                     lock (shard.Lock)
                     {
-                        shard.Changes?.Clear();
+                        if (shard.Changes is not null)
+                        {
+                            shard.Changes.Clear();
+                            shard.Changes.TrimExcess();
+                        }
                     }
                 }
             }
@@ -482,6 +486,7 @@ public sealed class CachingDnsClient : IDnsClient
                     added++;
                 }
                 changes.Clear();
+                changes.TrimExcess();
             }
         }
         return added;
