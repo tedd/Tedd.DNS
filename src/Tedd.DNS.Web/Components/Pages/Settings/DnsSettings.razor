@@ -367,7 +367,7 @@
             </span>
         </div>
         <SettingsRow Name="Enable Emergency Mode" Key="@DnsConfigKeys.EmergencyEnabled"
-                     Help="On: the DNS server fills the emergency cache from the answers that it gets, and uses it when the servers do not answer. Off: the emergency cache is not used and is emptied. The emergency cache is in memory only: a restart empties it, and it fills again from new answers.">
+                     Help="Emergency mode keeps data from expiring: the name servers of the top-level domains (com, net, org), of the domains (example.com), or all answers. Level 1: if the root servers cannot be reached, the server still knows the name servers of each top-level domain. Level 2: if the servers of a top-level domain cannot be reached, the server still knows the name servers of each domain that it has seen. All: if the name servers of a domain go offline, the server still has the last answer. The emergency cache is in memory only: a restart empties it, and it fills again from new answers.">
             <Toggle Value="emergencyEnabled.IsOn" ValueChanged="value => emergencyEnabled.IsOn = value" Label="Enable Emergency Mode">@(emergencyEnabled.IsOn ? "On" : "Off")</Toggle>
         </SettingsRow>
         @if (emergencyEnabled.IsOn)
@@ -394,8 +394,8 @@
                 @if (Forwarding && emergencyLevel.Value != DnsConfigKeys.EmergencyLevelAll)
                 {
                     <div class="alert alert-warn" style="margin:.5rem 0 0"><Icon Name="alert" /><span>
-                        Emergency mode has no effect now. The resolution mode is &quot;upstream servers&quot; (forwarding), and levels 1 and 2 need the resolution from the root servers.
-                        Turn off forwarding (card Resolution: &quot;From the root servers&quot;) to use levels 1 and 2, or select All.
+                        With forwarding on, this server never learns the name servers of top-level domains (level 1) or of domains (level 2), so it keeps none.
+                        Emergency mode can then only answer from kept answers: select All, or turn off forwarding (card Resolution: &quot;From the root servers&quot;).
                     </span></div>
                 }
                 @if (emergencyLevel.Value != "1")
