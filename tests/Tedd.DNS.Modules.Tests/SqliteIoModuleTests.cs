@@ -184,4 +184,29 @@ public sealed class SqliteIoModuleTests : IoModuleContractTests
         Assert.AreEqual(0L, freelistAfter);
         Assert.AreEqual("v1", await module.GetValueAsync("keep", "k1", Cancellation));
     }
+
+    [TestMethod]
+    public async Task Cache_ReadCacheAsync_ReusesCacheNameStringInstances()
+    {
+        IDnsIoModule module = await OpenAsync();
+        IDnsCacheStore cache = (IDnsCacheStore)module;
+        DnsCacheRow[] rows =
+        [
+            .. Enumerable.Range(0, 20).Select(i => new DnsCacheRow("forward", BitConverter.GetBytes(i), 1000, 61_000, [0x01, 0x02])),
+            .. Enumerable.Range(0, 20).Select(i => new DnsCacheRow("root", BitConverter.GetBytes(i), 1000, 61_000, [0x03, 0x04])),
+        ];
+        await cache.WriteCacheAsync(rows, Cancellation);
+
+        IReadOnlyList<DnsCacheRow> read = await cache.ReadCacheAsync(0, Cancellation);
+        Assert.HasCount(40, read);
+
+        string[] forwardNames = [.. read.Where(r => r.Cache == "forward").Select(r => r.Cache)];
+        string[] rootNames = [.. read.Where(r => r.Cache == "root").Select(r => r.Cache)];
+        Assert.HasCount(20, forwardNames);
+        Assert.HasCount(20, rootNames);
+        for (int i = 1; i < forwardNames.Length; i++)
+            Assert.IsTrue(ReferenceEquals(forwardNames[0], forwardNames[i]), "Expected ReadCacheAsync to reuse the same cache name string instance.");
+        for (int i = 1; i < rootNames.Length; i++)
+            Assert.IsTrue(ReferenceEquals(rootNames[0], rootNames[i]), "Expected ReadCacheAsync to reuse the same cache name string instance.");
+    }
 }

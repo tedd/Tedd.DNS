@@ -29,6 +29,9 @@ internal sealed class CacheSharing : IAsyncDisposable
     /// <summary>The most rows that wait for a write after failed writes. More are dropped: the store is down too long.</summary>
     private const int MaxPending = 1_000_000;
 
+    /// <summary>The most rows materialized into one <see cref="IDnsCacheStore.WriteCacheAsync"/> call, bounding transient byte[] allocations.</summary>
+    private const int WriteBatchSize = 2_000;
+
     /// <summary>The interval of the deletion of rows past their grace period, in milliseconds.</summary>
     private const long PurgeIntervalMilliseconds = 600_000;
 
@@ -169,12 +172,12 @@ internal sealed class CacheSharing : IAsyncDisposable
                 _logger.LogWarning("{Count} cached responses could not be written to the storage module and are dropped.", _pending.Count);
                 _pending.Clear();
             }
-            if (_pending.Count != 0)
+            while (_pending.Count != 0)
             {
-                DnsCacheRow[] rows = _pending.ToRows();
-                // A failure keeps the rows for the next write.
+                DnsCacheRow[] rows = _pending.PeekBatch(WriteBatchSize, out (uint Hash, int Slot)[] taken);
+                // A failure keeps the remaining rows for the next write.
                 long version = await _store.WriteCacheAsync(rows, cancellationToken).ConfigureAwait(false);
-                _pending.Clear();
+                _pending.RemoveWritten(taken);
                 Interlocked.Add(ref _written, rows.Length);
                 // No other server wrote between the last read and this write: the delta of this write is known.
                 Interlocked.CompareExchange(ref _readVersion, version, version - 1);
@@ -279,7 +282,7 @@ internal sealed class CacheSharing : IAsyncDisposable
         private struct Bucket
         {
             public uint Hash; // 0 means empty.
-            public ChunkHandle Handle;
+            public int Slot;  // Direct slot index into _blobs (live while in _buckets).
         }
 
         private readonly ref struct BlobParts(ushort cacheId, long storedAt, long expiresAt, ReadOnlySpan<byte> key, ReadOnlySpan<byte> response)
@@ -308,13 +311,16 @@ internal sealed class CacheSharing : IAsyncDisposable
             int idx = FindBucket(hash, cacheId, key);
             if (idx >= 0)
             {
-                _blobs.Set(_buckets[idx].Handle, blobSize, parts, WriteBlob);
+                ChunkHandle newHandle = _blobs.Add(blobSize, parts, WriteBlob);
+                int oldSlot = _buckets[idx].Slot;
+                _buckets[idx].Slot = newHandle.SlotIndex;
+                _blobs.RemoveBySlot(oldSlot);
                 CompactIfNeeded();
             }
             else
             {
                 ChunkHandle handle = _blobs.Add(blobSize, parts, WriteBlob);
-                InsertBucket(hash, handle);
+                InsertBucket(hash, handle.SlotIndex);
             }
         }
 
@@ -324,9 +330,9 @@ internal sealed class CacheSharing : IAsyncDisposable
             uint hash = HashKey(cacheId, key);
             int idx = FindBucket(hash, cacheId, key);
             if (idx < 0) return;
-            ChunkHandle handle = _buckets[idx].Handle;
+            int slot = _buckets[idx].Slot;
             RemoveBucketAt(idx);
-            _blobs.Remove(handle);
+            _blobs.RemoveBySlot(slot);
             CompactIfNeeded();
         }
 
@@ -338,13 +344,13 @@ internal sealed class CacheSharing : IAsyncDisposable
             while (i < _buckets.Length)
             {
                 if (_buckets[i].Hash == 0) { i++; continue; }
-                ChunkHandle handle = _buckets[i].Handle;
-                ReadOnlySpan<byte> blob = _blobs.GetSpan(handle);
+                int slot = _buckets[i].Slot;
+                ReadOnlySpan<byte> blob = _blobs.GetSpanBySlot(slot);
                 ushort storedCacheId = Unsafe.ReadUnaligned<ushort>(ref MemoryMarshal.GetReference(blob));
                 if (storedCacheId == cacheId)
                 {
                     RemoveBucketAt(i);
-                    _blobs.Remove(handle);
+                    _blobs.RemoveBySlot(slot);
                     removed++;
                     continue;
                 }
@@ -353,15 +359,23 @@ internal sealed class CacheSharing : IAsyncDisposable
             if (removed > 0) CompactIfNeeded();
         }
 
-        public DnsCacheRow[] ToRows()
+        public DnsCacheRow[] PeekBatch(int maxCount, out (uint Hash, int Slot)[] taken)
         {
-            if (_count == 0) return [];
-            var rows = new DnsCacheRow[_count];
-            int n = 0;
-            for (int i = 0; i < _buckets.Length; i++)
+            int take = Math.Min(_count, maxCount);
+            if (take == 0)
             {
-                if (_buckets[i].Hash == 0) continue;
-                ReadOnlySpan<byte> blob = _blobs.GetSpan(_buckets[i].Handle);
+                taken = [];
+                return [];
+            }
+            var rows = new DnsCacheRow[take];
+            taken = new (uint Hash, int Slot)[take];
+            int n = 0;
+            for (int i = 0; i < _buckets.Length && n < take; i++)
+            {
+                uint h = _buckets[i].Hash;
+                if (h == 0) continue;
+                int slot = _buckets[i].Slot;
+                ReadOnlySpan<byte> blob = _blobs.GetSpanBySlot(slot);
                 ref byte r = ref MemoryMarshal.GetReference(blob);
                 ushort cacheId = Unsafe.ReadUnaligned<ushort>(ref r);
                 int keyLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, 2));
@@ -369,9 +383,43 @@ internal sealed class CacheSharing : IAsyncDisposable
                 long expiresAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref r, 12));
                 byte[] key = blob.Slice(HeaderSize, keyLen).ToArray();
                 byte[] response = blob[(HeaderSize + keyLen)..].ToArray();
-                rows[n++] = new DnsCacheRow(_cacheNames[cacheId], key, storedAt, expiresAt, response);
+                rows[n] = new DnsCacheRow(_cacheNames[cacheId], key, storedAt, expiresAt, response);
+                taken[n] = (h, slot);
+                n++;
             }
             return rows;
+        }
+
+        public void RemoveWritten(ReadOnlySpan<(uint Hash, int Slot)> taken)
+        {
+            if (taken.IsEmpty) return;
+            if (taken.Length >= _count)
+            {
+                Clear();
+                return;
+            }
+            Bucket[] buckets = _buckets;
+            int mask = buckets.Length - 1;
+            for (int t = 0; t < taken.Length; t++)
+            {
+                uint hash = taken[t].Hash;
+                int slot = taken[t].Slot;
+                int idx = (int)hash & mask;
+                while (true)
+                {
+                    uint bh = buckets[idx].Hash;
+                    if (bh == 0) break;
+                    if (bh == hash && buckets[idx].Slot == slot)
+                    {
+                        RemoveBucketAt(idx);
+                        _blobs.RemoveBySlot(slot);
+                        break;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+            }
+            if (_count == 0) Clear();
+            else CompactIfNeeded();
         }
 
         public void Clear()
@@ -436,7 +484,7 @@ internal sealed class CacheSharing : IAsyncDisposable
                 if (bh == 0) return -1;
                 if (bh == hash)
                 {
-                    ReadOnlySpan<byte> blob = _blobs.GetSpan(buckets[idx].Handle);
+                    ReadOnlySpan<byte> blob = _blobs.GetSpanBySlot(buckets[idx].Slot);
                     ref byte r = ref MemoryMarshal.GetReference(blob);
                     ushort storedCacheId = Unsafe.ReadUnaligned<ushort>(ref r);
                     int keyLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, 2));
@@ -447,14 +495,14 @@ internal sealed class CacheSharing : IAsyncDisposable
             }
         }
 
-        private void InsertBucket(uint hash, ChunkHandle handle)
+        private void InsertBucket(uint hash, int slot)
         {
             if (_buckets.Length == 0 || (_count + 1) * 10 >= _buckets.Length * 7)
                 GrowBuckets();
             int mask = _buckets.Length - 1;
             int idx = (int)hash & mask;
             while (_buckets[idx].Hash != 0) idx = (idx + 1) & mask;
-            _buckets[idx] = new Bucket { Hash = hash, Handle = handle };
+            _buckets[idx] = new Bucket { Hash = hash, Slot = slot };
             _count++;
         }
 

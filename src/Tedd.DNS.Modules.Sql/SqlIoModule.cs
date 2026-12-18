@@ -639,7 +639,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
         }
         if (unique.Count == 0) return 0;
 
-        Dictionary<string, long> storeIds = new(StringComparer.Ordinal);
+        Dictionary<string, object> storeIds = new(StringComparer.Ordinal);
         foreach (DnsCacheRow row in unique)
             if (!storeIds.ContainsKey(row.Cache))
                 storeIds[row.Cache] = await GetOrCreateStoreIdAsync(row.Cache, cancellationToken).ConfigureAwait(false);
@@ -647,6 +647,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
         return await WriteAsync(DnsSyncTokens.Cache, async session =>
         {
             long version = Convert.ToInt64(await session.ScalarAsync(session.Sql.SyncGet, [new("name", SqlColumnType.Name, DnsSyncTokens.Cache)]).ConfigureAwait(false), CultureInfo.InvariantCulture);
+            object boxedVersion = version;
             SqlDialect dialect = session.State.Dialect;
             int maxRows = Math.Max(1, Math.Min(dialect.MaxRowsPerStatement, (dialect.MaxParameters - 1) / CacheRowColumns.Length));
             string[][] names = new string[CacheRowColumns.Length][];
@@ -672,13 +673,15 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
                 DbCommand command = session.CreateCommand(sql, BulkCommandTimeoutSeconds);
                 await using (command.ConfigureAwait(false))
                 {
-                    session.AddParameter(command, new("version", SqlColumnType.Int64, version));
+                    session.AddParameter(command, new("version", SqlColumnType.Int64, boxedVersion));
                     for (int row = 0; row < count; row++)
                     {
                         DnsCacheRow value = unique[start + row];
-                        object[] values = [storeIds[value.Cache], value.Key, value.StoredAt, value.ExpiresAt, value.Response];
-                        for (int column = 0; column < values.Length; column++)
-                            session.AddParameter(command, new(names[column][row], CacheRowTypes[column], values[column]));
+                        session.AddParameter(command, new(names[0][row], CacheRowTypes[0], storeIds[value.Cache]));
+                        session.AddParameter(command, new(names[1][row], CacheRowTypes[1], value.Key));
+                        session.AddParameter(command, new(names[2][row], CacheRowTypes[2], value.StoredAt));
+                        session.AddParameter(command, new(names[3][row], CacheRowTypes[3], value.ExpiresAt));
+                        session.AddParameter(command, new(names[4][row], CacheRowTypes[4], value.Response));
                     }
                     await command.ExecuteNonQueryAsync(session.CancellationToken).ConfigureAwait(false);
                 }
@@ -692,7 +695,17 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
     public ValueTask<IReadOnlyList<DnsCacheRow>> ReadCacheAsync(long afterVersion, CancellationToken cancellationToken = default) =>
         RunAsync<IReadOnlyList<DnsCacheRow>>(async session =>
         {
-            static DnsCacheRow Map(DbDataReader r) => new(r.GetString(0), (byte[])r.GetValue(1), r.GetInt64(2), r.GetInt64(3), (byte[])r.GetValue(4), r.GetInt64(5));
+            Dictionary<long, string> storeNames = [];
+            DnsCacheRow Map(DbDataReader r)
+            {
+                long storeId = r.GetInt64(0);
+                if (!storeNames.TryGetValue(storeId, out string? cacheName))
+                {
+                    cacheName = r.GetString(6);
+                    storeNames[storeId] = cacheName;
+                }
+                return new(cacheName, (byte[])r.GetValue(1), r.GetInt64(2), r.GetInt64(3), (byte[])r.GetValue(4), r.GetInt64(5));
+            }
             List<DnsCacheRow> rows = await session.QueryAsync(session.Sql.CachePage, [new("after", SqlColumnType.Int64, afterVersion)], Map).ConfigureAwait(false);
             if (rows.Count < CachePageSize) return rows;
             long last = rows[^1].Version;
@@ -1110,8 +1123,8 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
             "SELECT [id], [written_at], [records], [data] FROM [dns_querylog] WHERE [written_at] >= @after AND ([written_at] > @after OR [id] > @id) ORDER BY [written_at], [id]"), QueryLogPageSize);
         public readonly string QueryLogPurge = dialect.Format("DELETE FROM [dns_querylog] WHERE [written_at] < @before");
 
-        public readonly string CachePage = dialect.Limit(dialect.Format("SELECT s.[name], c.[k], c.[stored_at], c.[expires_at], c.[v], c.[version] FROM [dns_cache] c JOIN [dns_store] s ON s.[id] = c.[store_id] WHERE c.[version] > @after ORDER BY c.[version]"), CachePageSize);
-        public readonly string CacheVersion = dialect.Format("SELECT s.[name], c.[k], c.[stored_at], c.[expires_at], c.[v], c.[version] FROM [dns_cache] c JOIN [dns_store] s ON s.[id] = c.[store_id] WHERE c.[version] = @version");
+        public readonly string CachePage = dialect.Limit(dialect.Format("SELECT c.[store_id], c.[k], c.[stored_at], c.[expires_at], c.[v], c.[version], s.[name] FROM [dns_cache] c JOIN [dns_store] s ON s.[id] = c.[store_id] WHERE c.[version] > @after ORDER BY c.[version]"), CachePageSize);
+        public readonly string CacheVersion = dialect.Format("SELECT c.[store_id], c.[k], c.[stored_at], c.[expires_at], c.[v], c.[version], s.[name] FROM [dns_cache] c JOIN [dns_store] s ON s.[id] = c.[store_id] WHERE c.[version] = @version");
         public readonly string CacheDeleteStore = dialect.Format("DELETE FROM [dns_cache] WHERE [store_id] = @store_id");
         public readonly string CachePurge = dialect.Format("DELETE FROM [dns_cache] WHERE [expires_at] < @before");
     }
