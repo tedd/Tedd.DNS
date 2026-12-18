@@ -721,6 +721,15 @@ public static class DnsConfigKeys
     public const string CacheRefreshAgeSeconds = "cache.refreshAgeSeconds";
     /// <summary>The default of <see cref="CacheRefreshAgeSeconds"/>: one hour.</summary>
     public const long DefaultCacheRefreshAgeSeconds = 3_600;
+    /// <summary>
+    /// "true" (default) or "false": prefetch. A cached response that is asked for in the last
+    /// <see cref="CachePrefetchPercent"/> % of its time to live is the answer and gets a refresh in the background.
+    /// </summary>
+    public const string CachePrefetch = "cache.prefetch";
+    /// <summary>The default of <see cref="CachePrefetch"/>: on.</summary>
+    public const bool DefaultCachePrefetch = true;
+    /// <summary>The part of the time to live, in percent, in which <see cref="CachePrefetch"/> refreshes an answer.</summary>
+    public const int CachePrefetchPercent = 10;
     /// <summary>The interval in seconds of the removal of responses past their grace period. Default 60.</summary>
     public const string CacheCleanupSeconds = "cache.cleanupSeconds";
     /// <summary>

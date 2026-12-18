@@ -49,6 +49,13 @@ public sealed class DnsCacheOptions
     /// </summary>
     public long RefreshAgeSeconds { get; set; }
 
+    /// <summary>
+    /// Prefetch, in percent of the time to live (0 to 99). A response that is asked for in the last part of its time to
+    /// live (for example the last 10 %) is the answer, and a refresh from the upstream servers starts in the background,
+    /// so that a name that is in use does not expire. The default is 0: off.
+    /// </summary>
+    public int PrefetchPercent { get; set; }
+
     /// <summary>The TTL of the records in a stale answer, in seconds. The default is 30 (RFC 8767).</summary>
     public uint StaleTtl { get; set; } = 30;
 
@@ -482,6 +489,10 @@ public sealed class CachingDnsClient : IDnsClient
         {
             long refreshAge = ToMilliseconds(_options.RefreshAgeSeconds);
             refresh = refreshAge > 0 && now - entry.StoredAt >= refreshAge;
+            int prefetch = _options.PrefetchPercent;
+            // Prefetch: the remaining time to live is at most the given part of the full time to live.
+            if (!refresh && prefetch > 0)
+                refresh = (entry.ExpiresAt - now) * 100 <= (entry.ExpiresAt - entry.StoredAt) * Math.Min(prefetch, 99);
         }
 
         byte[] stored = entry.Response;

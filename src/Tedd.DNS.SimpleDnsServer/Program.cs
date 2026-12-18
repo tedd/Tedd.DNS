@@ -53,6 +53,7 @@ if (configuration.GetValue("Cache:Enabled", true))
         StaleSeconds = configuration.GetValue("Cache:StaleSeconds", 86_400L),
         QuickReplyStaleSeconds = configuration.GetValue("Cache:QuickReply", false) ? configuration.GetValue("Cache:QuickReplySeconds", 3_600L) : 0,
         RefreshAgeSeconds = configuration.GetValue("Cache:RefreshAgeSeconds", 3_600L),
+        PrefetchPercent = configuration.GetValue("Cache:Prefetch", true) ? 10 : 0,
     });
     upstreamClient = cache;
 }

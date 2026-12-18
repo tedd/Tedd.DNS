@@ -210,6 +210,42 @@ public sealed class CacheStaleTests
     }
 
     [TestMethod]
+    public async Task Prefetch_AnEntryInTheLastPartOfItsTtl_IsAnsweredAndRefreshed()
+    {
+        var clock = new ManualClock();
+        var upstream = new FakeUpstream { Ttl = 300 };
+        await using var cache = new CachingDnsClient(upstream, new DnsCacheOptions { PrefetchPercent = 10 }, true, clock);
+
+        await QueryAsync(cache);
+        clock.Advance(TimeSpan.FromSeconds(260));
+        await QueryAsync(cache);
+        Assert.AreEqual(1, upstream.Calls, "40 of 300 seconds left: more than 10 %, no prefetch.");
+
+        clock.Advance(TimeSpan.FromSeconds(15));
+        DnsMessage late = await QueryAsync(cache);
+        Assert.AreEqual(1, LastOctet(late), "25 of 300 seconds left: the cached answer, and a refresh in the background.");
+        Assert.AreEqual(25u, late.Answers[0].Ttl);
+        await WaitForAsync(() => cache.Refreshes == 1);
+        Assert.AreEqual(2, LastOctet(await QueryAsync(cache)));
+        Assert.AreEqual(2, upstream.Calls);
+    }
+
+    [TestMethod]
+    public async Task WithoutPrefetch_AnEntryNearExpiryIsNotRefreshed()
+    {
+        var clock = new ManualClock();
+        var upstream = new FakeUpstream { Ttl = 300 };
+        await using var cache = new CachingDnsClient(upstream, new DnsCacheOptions(), true, clock);
+
+        await QueryAsync(cache);
+        clock.Advance(TimeSpan.FromSeconds(295));
+        Assert.AreEqual(1, LastOctet(await QueryAsync(cache)));
+        await Task.Delay(50);
+        Assert.AreEqual(1, upstream.Calls);
+        Assert.AreEqual(0, cache.Refreshes);
+    }
+
+    [TestMethod]
     public async Task AFailedRefresh_KeepsTheEntry_AndWaitsBeforeTheNextTry()
     {
         var clock = new ManualClock();
