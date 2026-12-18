@@ -469,6 +469,53 @@ public sealed class RecursiveResolverTests
         Assert.ThrowsExactly<ArgumentException>(() => new RecursiveDnsClient(options));
     }
 
+    [TestMethod]
+    public async Task DnssecValidator_KeyCache_BackedByChunkedByteStore_AndCachesValidatedKeys()
+    {
+        (FakeAuthorities internet, DsRecordData anchor) = CreateSignedInternet(wrongExampleKey: false);
+        await using RecursiveDnsClient resolver = CreateResolver(internet);
+        var validator = new DnssecValidator(resolver, [anchor]);
+
+        // Verify _keyCache is backed by ChunkedByteStore rather than ConcurrentDictionary<DnsName, KeySet>.
+        object? keyCache = typeof(DnssecValidator).GetField("_keyCache", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(validator);
+        Assert.IsNotNull(keyCache);
+        bool usesChunkedStore = keyCache.GetType().GetFields(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+            .Any(f => f.FieldType == typeof(ChunkedByteStore));
+        Assert.IsTrue(usesChunkedStore, $"Expected DnssecValidator._keyCache to be backed by ChunkedByteStore, got {keyCache.GetType().Name}.");
+
+        DnssecResult first = await validator.QueryAsync("www.example.com", DnsRecordType.A);
+        Assert.AreEqual(DnssecStatus.Secure, first.Status);
+        Assert.IsGreaterThanOrEqualTo(3, validator.CachedKeyCount);
+
+        // Second validation should reuse cached DNSKEYs without new DNSKEY queries.
+        int dnskeyQueriesBefore = internet.Log.Count(q => q.Type == DnsRecordType.DNSKEY);
+        DnssecResult second = await validator.QueryAsync("mail.example.com", DnsRecordType.A);
+        Assert.AreEqual(DnssecStatus.Secure, second.Status);
+        Assert.AreEqual(dnskeyQueriesBefore, internet.Log.Count(q => q.Type == DnsRecordType.DNSKEY));
+
+        validator.ClearCache();
+        Assert.AreEqual(0, validator.CachedKeyCount);
+    }
+
+    [TestMethod]
+    public async Task MultiServerZone_FailsOverAcrossServers_AndPrefersWorkingServer()
+    {
+        FakeAuthorities internet = CreateInternet();
+        internet.Down.Add(IPAddress.Parse(Com));
+        await using RecursiveDnsClient resolver = CreateResolver(internet, o => o.StepCache = null);
+
+        // First query fails over from Com (down) to Com2 (healthy).
+        DnsMessage first = await QueryAsync(resolver, "www.example.com", DnsRecordType.A);
+        CollectionAssert.AreEqual(new[] { IPAddress.Parse("192.0.2.1") }, Addresses(first));
+        Assert.IsGreaterThanOrEqualTo(1, internet.Count(Com2, "example.com", DnsRecordType.NS));
+
+        // Subsequent queries should prefer Com2 (much lower recorded RTT than Com's penalty).
+        int comBefore = internet.Log.Count(q => q.Server.Equals(IPAddress.Parse(Com)));
+        DnsMessage second = await QueryAsync(resolver, "mail.example.com", DnsRecordType.A);
+        CollectionAssert.AreEqual(new[] { IPAddress.Parse("192.0.2.2") }, Addresses(second));
+        Assert.AreEqual(comBefore, internet.Log.Count(q => q.Server.Equals(IPAddress.Parse(Com))), "Expected resolver to prefer the faster server without retrying the failed one.");
+    }
+
     /// <summary>A clock that moves only when the test moves it.</summary>
     private sealed class ManualTime : TimeProvider
     {

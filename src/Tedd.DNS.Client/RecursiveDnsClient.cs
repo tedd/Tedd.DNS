@@ -571,13 +571,26 @@ public sealed class RecursiveDnsClient : IDnsClient
     private async ValueTask<int> QueryZoneServersAsync(Zone zone, ReadOnlyMemory<byte> query, Memory<byte> responseBuffer, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref _serverQueries);
-        IPEndPoint[] addresses = Order(zone.Addresses);
+        IPEndPoint[] addresses = zone.Addresses;
         if (addresses.Length == 0) throw new DnsClientException($"No address of a name server of {Display(zone.Name)} is known.");
         int tries = Math.Min(addresses.Length, Math.Max(1, _options.MaxServersPerStep));
+        bool useBitmask = addresses.Length <= 64;
+        IPEndPoint[]? ordered = useBitmask ? null : Order(addresses);
+        ulong tried = 0;
         DnsClientException? failure = null;
         for (int i = 0; i < tries; i++)
         {
-            IPEndPoint server = addresses[i];
+            IPEndPoint server;
+            if (useBitmask)
+            {
+                int idx = PickFastestUntried(addresses, tried);
+                tried |= 1UL << idx;
+                server = addresses[idx];
+            }
+            else
+            {
+                server = ordered![i];
+            }
             long start = Stopwatch.GetTimestamp();
             try
             {
@@ -598,6 +611,23 @@ public sealed class RecursiveDnsClient : IDnsClient
             }
         }
         throw failure ?? new DnsClientException($"No name server of {Display(zone.Name)} answered.");
+    }
+
+    private int PickFastestUntried(IPEndPoint[] servers, ulong tried)
+    {
+        int bestIdx = -1;
+        double bestTime = double.PositiveInfinity;
+        for (int i = 0; i < servers.Length; i++)
+        {
+            if ((tried & (1UL << i)) != 0) continue;
+            double time = _serverTimes.TryGetValue(servers[i], out double known) ? known : Random.Shared.NextDouble() * 5;
+            if (time < bestTime || bestIdx < 0)
+            {
+                bestTime = time;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
     }
 
     /// <summary>Removes older zones when there are too many, using a sampled timestamp cutoff to avoid sorting the whole table.</summary>
