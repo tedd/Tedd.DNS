@@ -150,6 +150,18 @@ public sealed class LatencySnapshot
     }
 }
 
+/// <summary>Why the answer cache refreshed an entry in the background.</summary>
+public enum CacheRefreshReason : byte
+{
+    None = 0,
+    /// <summary>Keep often used domains fresh: a popular entry shortly before its expiry, without a request.</summary>
+    KeepFresh = 1,
+    /// <summary>Refresh ahead of time: a request for an entry older than the refresh age, before its expiry.</summary>
+    Ahead = 2,
+    /// <summary>Serve from the grace cache: a request for an entry that expired a short time ago.</summary>
+    Grace = 3,
+}
+
 /// <summary>
 /// Counters and latencies of the DNS traffic of a server, which the answer caches and the upstream clients fill. A
 /// sampler calls <see cref="TakeInterval"/> at a fixed interval to keep a history.
@@ -162,7 +174,8 @@ public sealed class DnsTrafficMetrics
     [ThreadStatic] private static int t_lookupTick;
 
     private LatencyRecorder _upstream = new(), _lookup = new();
-    private long _upstreamFailures, _lookups, _hits, _staleAnswers, _inserted, _replaced, _expired, _evicted, _refreshes;
+    private long _upstreamFailures, _lookups, _hits, _staleAnswers, _inserted, _replaced, _expired, _evicted;
+    private readonly long[] _refreshes = new long[4], _saved = new long[4];
 
     /// <summary>True for the lookups that are timed (one in <see cref="LookupSampleRate"/> on each thread).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -185,7 +198,13 @@ public sealed class DnsTrafficMetrics
     public void CountStore(bool newKey) => Interlocked.Increment(ref newKey ? ref _inserted : ref _replaced);
     public void CountExpired() => Interlocked.Increment(ref _expired);
     public void CountEvicted() => Interlocked.Increment(ref _evicted);
-    public void CountRefresh() => Interlocked.Increment(ref _refreshes);
+    public void CountRefresh(CacheRefreshReason reason) => Interlocked.Increment(ref _refreshes[(int)reason & 3]);
+
+    /// <summary>
+    /// Counts a request saved: an answer from the cache that without the feature would have waited for the upstream
+    /// servers (a grace answer, or the first answer after the old entry's expiry from an entry that a refresh stored).
+    /// </summary>
+    public void CountSaved(CacheRefreshReason reason) => Interlocked.Increment(ref _saved[(int)reason & 3]);
 
     /// <summary>Ends the current interval: returns its values and starts a new one.</summary>
     public DnsTrafficInterval TakeInterval()
@@ -195,7 +214,9 @@ public sealed class DnsTrafficMetrics
         return new DnsTrafficInterval(upstream.ToSnapshot(), lookup.ToSnapshot(),
             Interlocked.Exchange(ref _upstreamFailures, 0), Interlocked.Exchange(ref _lookups, 0), Interlocked.Exchange(ref _hits, 0),
             Interlocked.Exchange(ref _staleAnswers, 0), Interlocked.Exchange(ref _inserted, 0), Interlocked.Exchange(ref _replaced, 0),
-            Interlocked.Exchange(ref _expired, 0), Interlocked.Exchange(ref _evicted, 0), Interlocked.Exchange(ref _refreshes, 0));
+            Interlocked.Exchange(ref _expired, 0), Interlocked.Exchange(ref _evicted, 0),
+            new CacheFeatureCounts(Interlocked.Exchange(ref _refreshes[1], 0), Interlocked.Exchange(ref _refreshes[2], 0), Interlocked.Exchange(ref _refreshes[3], 0)),
+            new CacheFeatureCounts(Interlocked.Exchange(ref _saved[1], 0), Interlocked.Exchange(ref _saved[2], 0), Interlocked.Exchange(ref _saved[3], 0)));
     }
 }
 
@@ -210,9 +231,17 @@ public sealed class DnsTrafficMetrics
 /// <param name="Replaced">Answers that replaced an answer in the cache (a refresh or a new query after expiry).</param>
 /// <param name="Expired">Answers removed after their time to live and grace period.</param>
 /// <param name="Evicted">Answers removed because the cache was full.</param>
-/// <param name="Refreshes">Background refreshes that started (early refresh and quick reply).</param>
+/// <param name="Refreshes">Background refreshes that started, for each feature.</param>
+/// <param name="Saved">Requests saved for each feature: answers from the cache that without it would have waited for the upstream servers.</param>
 public sealed record DnsTrafficInterval(LatencySnapshot Upstream, LatencySnapshot Lookup, long UpstreamFailures, long Lookups, long Hits,
-    long StaleAnswers, long Inserted, long Replaced, long Expired, long Evicted, long Refreshes);
+    long StaleAnswers, long Inserted, long Replaced, long Expired, long Evicted, CacheFeatureCounts Refreshes, CacheFeatureCounts Saved);
+
+/// <summary>A count for each background refresh feature of the answer cache.</summary>
+public readonly record struct CacheFeatureCounts(long KeepFresh, long Ahead, long Grace)
+{
+    public long Total => KeepFresh + Ahead + Grace;
+    public static CacheFeatureCounts operator +(CacheFeatureCounts a, CacheFeatureCounts b) => new(a.KeepFresh + b.KeepFresh, a.Ahead + b.Ahead, a.Grace + b.Grace);
+}
 
 /// <summary>Times the queries of an inner client into <see cref="DnsTrafficMetrics"/>.</summary>
 public sealed class MeasuredDnsClient(IDnsClient inner, DnsTrafficMetrics metrics, bool ownsInner = true) : IDnsClient

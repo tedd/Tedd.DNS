@@ -210,39 +210,109 @@ public sealed class CacheStaleTests
     }
 
     [TestMethod]
-    public async Task Prefetch_AnEntryInTheLastPartOfItsTtl_IsAnsweredAndRefreshed()
+    public async Task KeepFresh_APopularEntryNearExpiry_IsRefreshedWithoutARequest_AndTheNextAnswerCountsAsSaved()
     {
         var clock = new ManualClock();
         var upstream = new FakeUpstream { Ttl = 300 };
-        await using var cache = new CachingDnsClient(upstream, new DnsCacheOptions { PrefetchPercent = 10 }, true, clock);
+        var metrics = new DnsTrafficMetrics();
+        await using var cache = new CachingDnsClient(upstream, new DnsCacheOptions { KeepFreshCount = 10 }, true, clock) { Metrics = metrics };
 
         await QueryAsync(cache);
-        clock.Advance(TimeSpan.FromSeconds(260));
         await QueryAsync(cache);
-        Assert.AreEqual(1, upstream.Calls, "40 of 300 seconds left: more than 10 %, no prefetch.");
+        await QueryAsync(cache);
+        clock.Advance(TimeSpan.FromSeconds(200));
+        Assert.AreEqual(0, cache.RefreshPopular(), "100 of 300 seconds left: not near expiry.");
 
-        clock.Advance(TimeSpan.FromSeconds(15));
-        DnsMessage late = await QueryAsync(cache);
-        Assert.AreEqual(1, LastOctet(late), "25 of 300 seconds left: the cached answer, and a refresh in the background.");
-        Assert.AreEqual(25u, late.Answers[0].Ttl);
+        clock.Advance(TimeSpan.FromSeconds(75));
+        Assert.AreEqual(1, cache.RefreshPopular(), "25 of 300 seconds left: in the last 10 %.");
         await WaitForAsync(() => cache.Refreshes == 1);
+        Assert.AreEqual(2, upstream.Calls);
+
+        // Before the old answer's expiry, the new answer saves nothing; after it, the first answer is a request saved.
         Assert.AreEqual(2, LastOctet(await QueryAsync(cache)));
+        clock.Advance(TimeSpan.FromSeconds(30));
+        Assert.AreEqual(2, LastOctet(await QueryAsync(cache)));
+        Assert.AreEqual(2, LastOctet(await QueryAsync(cache)));
+        Assert.AreEqual(2, upstream.Calls);
+        DnsTrafficInterval interval = metrics.TakeInterval();
+        Assert.AreEqual(1, interval.Refreshes.KeepFresh);
+        Assert.AreEqual(1, interval.Saved.KeepFresh);
+        Assert.AreEqual(0, interval.Saved.Ahead + interval.Saved.Grace);
+    }
+
+    [TestMethod]
+    public async Task KeepFresh_AnEntryAskedForOnce_IsNotPopular_AndOnlyTheTopCountIsKept()
+    {
+        var clock = new ManualClock();
+        var upstream = new FakeUpstream { Ttl = 300 };
+        await using var cache = new CachingDnsClient(upstream, new DnsCacheOptions { KeepFreshCount = 1 }, true, clock);
+
+        await QueryAsync(cache); // stored, no answer from the cache yet
+        clock.Advance(TimeSpan.FromSeconds(280));
+        Assert.AreEqual(0, cache.RefreshPopular(), "An entry that the cache never answered is not popular.");
+
+        await using var off = new CachingDnsClient(upstream, new DnsCacheOptions(), true, clock);
+        await QueryAsync(off);
+        await QueryAsync(off);
+        await QueryAsync(off);
+        clock.Advance(TimeSpan.FromSeconds(290));
+        Assert.AreEqual(0, off.RefreshPopular(), "Off by default.");
+    }
+
+    [TestMethod]
+    public async Task KeepFresh_RefreshesTheEntryOfAnEdnsQuery_UnderTheSameKey()
+    {
+        var clock = new ManualClock();
+        var upstream = new FakeUpstream { Ttl = 300 };
+        await using var cache = new CachingDnsClient(upstream, new DnsCacheOptions { KeepFreshCount = 10 }, true, clock);
+        // A query with an OPT record and the DO bit: the key has the EDNS and DO flags.
+        byte[] plain = TestNet.BuildQuery("stale.test", DnsRecordType.A, 1);
+        byte[] query = [.. plain, 0, 0, (byte)DnsRecordType.OPT, 0x04, 0xD0, 0, 0, 0x80, 0, 0, 0];
+        query[11] = 1;
+        byte[] buffer = new byte[DnsMessage.MaxLength];
+        for (int i = 0; i < 3; i++) await cache.QueryAsync(query, buffer);
+        clock.Advance(TimeSpan.FromSeconds(280));
+        Assert.AreEqual(1, cache.RefreshPopular());
+        await WaitForAsync(() => cache.Refreshes == 1);
+        int length = await cache.QueryAsync(query, buffer);
+        Assert.AreEqual(2, LastOctet(DnsMessage.Parse(buffer.AsSpan(0, length))), "The refresh replaced the entry of the EDNS query.");
         Assert.AreEqual(2, upstream.Calls);
     }
 
     [TestMethod]
-    public async Task WithoutPrefetch_AnEntryNearExpiryIsNotRefreshed()
+    public async Task RefreshAhead_TheFirstAnswerAfterTheOldExpiry_CountsAsSaved()
     {
         var clock = new ManualClock();
         var upstream = new FakeUpstream { Ttl = 300 };
-        await using var cache = new CachingDnsClient(upstream, new DnsCacheOptions(), true, clock);
+        var metrics = new DnsTrafficMetrics();
+        await using var cache = new CachingDnsClient(upstream, new DnsCacheOptions { RefreshAgeSeconds = 200 }, true, clock) { Metrics = metrics };
 
         await QueryAsync(cache);
-        clock.Advance(TimeSpan.FromSeconds(295));
+        clock.Advance(TimeSpan.FromSeconds(250));
         Assert.AreEqual(1, LastOctet(await QueryAsync(cache)));
-        await Task.Delay(50);
-        Assert.AreEqual(1, upstream.Calls);
-        Assert.AreEqual(0, cache.Refreshes);
+        await WaitForAsync(() => cache.Refreshes == 1);
+        clock.Advance(TimeSpan.FromSeconds(60)); // the first answer expired at 300 s; the refreshed one lives to 550 s
+        Assert.AreEqual(2, LastOctet(await QueryAsync(cache)));
+        DnsTrafficInterval interval = metrics.TakeInterval();
+        Assert.AreEqual(1, interval.Refreshes.Ahead);
+        Assert.AreEqual(1, interval.Saved.Ahead);
+    }
+
+    [TestMethod]
+    public async Task GraceCache_AnAnswerAfterExpiry_CountsAsSaved()
+    {
+        var clock = new ManualClock();
+        var upstream = new FakeUpstream { Ttl = 60 };
+        var metrics = new DnsTrafficMetrics();
+        await using var cache = new CachingDnsClient(upstream, new DnsCacheOptions { StaleSeconds = 3_600, QuickReplyStaleSeconds = 3_600 }, true, clock) { Metrics = metrics };
+
+        await QueryAsync(cache);
+        clock.Advance(TimeSpan.FromSeconds(90));
+        Assert.AreEqual(1, LastOctet(await QueryAsync(cache)));
+        await WaitForAsync(() => cache.Refreshes == 1);
+        DnsTrafficInterval interval = metrics.TakeInterval();
+        Assert.AreEqual(1, interval.Refreshes.Grace);
+        Assert.AreEqual(1, interval.Saved.Grace);
     }
 
     [TestMethod]

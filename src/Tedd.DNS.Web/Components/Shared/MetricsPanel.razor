@@ -104,6 +104,48 @@ else
         </section>
     </div>
 
+    <div class="grid grid-2-1">
+        <section class="card">
+            <div class="card-head">
+                <h2>Benefit of the cache features</h2>
+                <span class="card-sub">a request saved did not wait for the upstream servers</span>
+            </div>
+            <div class="table-wrap">
+                <table class="table metrics-table">
+                    <thead><tr><th>Feature</th><th>Background refreshes</th><th>Requests saved</th><th>Time saved</th></tr></thead>
+                    <tbody>
+                        @foreach ((string name, long refreshCount, long savedCount) in FeatureRows())
+                        {
+                            <tr>
+                                <td>@name</td>
+                                <td>@refreshCount.ToString("N0")</td>
+                                <td>@savedCount.ToString("N0")</td>
+                                <td>@Saved(savedCount)</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+            <div class="card-body">
+                <p class="muted" style="margin:0">
+                    Time saved is the requests saved × the average outgoing request time in this range
+                    (@(totalUpstream.Count == 0 ? "no outgoing requests yet" : Time(totalUpstream.AverageNanoseconds, totalUpstream.Count))).
+                    A request counts as saved when the grace cache answers it, or when it is the first request after the old answer would have expired
+                    and finds the answer that a background refresh stored.
+                </p>
+            </div>
+        </section>
+        <section class="card">
+            <div class="card-head">
+                <h2>Requests saved</h2>
+                <span class="card-sub">@BucketText for each point</span>
+            </div>
+            <div class="card-body">
+                <LineChart Times="times" Series="savedSeries" Format="Count" Label="Requests saved by the cache features" Width="370" />
+            </div>
+        </section>
+    </div>
+
     <section class="card">
         <div class="card-head"><h2>Cache in this time range</h2></div>
         <div class="card-body">
@@ -132,9 +174,10 @@ else
 
     private IReadOnlyList<DnsMetricsSample> samples = [];
     private List<DateTimeOffset> times = [];
-    private List<LineSeries> upstreamSeries = [], lookupSeries = [], sizeSeries = [], changeSeries = [], lookupCountSeries = [];
+    private List<LineSeries> savedSeries = [], upstreamSeries = [], lookupSeries = [], sizeSeries = [], changeSeries = [], lookupCountSeries = [];
     private LatencySnapshot totalUpstream = LatencySnapshot.Empty, totalLookup = LatencySnapshot.Empty;
     private long upstreamFailures, lookups, hits, inserted, replaced, expired, evicted, refreshes, staleAnswers;
+    private CacheFeatureCounts refreshesBy, savedBy;
     private int lastEntries, lastEmergency;
 
     private string BucketText => BucketMinutes == 1 ? "1 minute" : $"{BucketMinutes} minutes";
@@ -155,7 +198,9 @@ else
         replaced = samples.Sum(s => s.Traffic.Replaced);
         expired = samples.Sum(s => s.Traffic.Expired);
         evicted = samples.Sum(s => s.Traffic.Evicted);
-        refreshes = samples.Sum(s => s.Traffic.Refreshes);
+        refreshesBy = samples.Aggregate(default(CacheFeatureCounts), (sum, s) => sum + s.Traffic.Refreshes);
+        savedBy = samples.Aggregate(default(CacheFeatureCounts), (sum, s) => sum + s.Traffic.Saved);
+        refreshes = refreshesBy.Total;
         staleAnswers = samples.Sum(s => s.Traffic.StaleAnswers);
         lastEntries = samples[^1].CacheEntries;
         lastEmergency = samples[^1].EmergencyEntries;
@@ -202,6 +247,12 @@ else
             new("Expired", "var(--local)", Sum(groups, t => t.Expired)),
             new("Evicted", "var(--blocked)", Sum(groups, t => t.Evicted)),
         ];
+        savedSeries =
+        [
+            new("Keep fresh", "var(--ok)", Sum(groups, t => t.Saved.KeepFresh)),
+            new("Ahead of time", "var(--cached)", Sum(groups, t => t.Saved.Ahead)),
+            new("Grace cache", "var(--local)", Sum(groups, t => t.Saved.Grace)),
+        ];
         lookupCountSeries =
         [
             new("From the cache", "var(--cached)", Sum(groups, t => t.Hits)),
@@ -214,6 +265,24 @@ else
 
     private static List<double?> Sum(List<DnsMetricsSample>[] groups, Func<DnsTrafficInterval, long> value) =>
         [.. groups.Select(g => g.Count == 0 ? (double?)null : g.Sum(s => value(s.Traffic)))];
+
+    private IEnumerable<(string Name, long Refreshes, long Saved)> FeatureRows()
+    {
+        yield return ("Keep often used domains fresh", refreshesBy.KeepFresh, savedBy.KeepFresh);
+        yield return ("Refresh ahead of time", refreshesBy.Ahead, savedBy.Ahead);
+        yield return ("Serve from grace cache", refreshesBy.Grace, savedBy.Grace);
+        yield return ("Total", refreshesBy.Total, savedBy.Total);
+    }
+
+    /// <summary>The time that the saved requests would have waited: the count times the average outgoing request time.</summary>
+    private string Saved(long count)
+    {
+        if (count == 0 || totalUpstream.Count == 0) return "–";
+        double seconds = count * totalUpstream.AverageNanoseconds / 1e9;
+        return seconds < 1 ? (seconds * 1000).ToString("0", CultureInfo.InvariantCulture) + " ms"
+            : seconds < 120 ? seconds.ToString("0.0", CultureInfo.InvariantCulture) + " s"
+            : DnsDuration.Format((long)Math.Round(seconds));
+    }
 
     /// <summary>A time in nanoseconds as µs or ms.</summary>
     private static string Time(double nanoseconds, long count)

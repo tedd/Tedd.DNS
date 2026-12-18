@@ -547,7 +547,7 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         options.QuickReplyStaleSeconds = quickReply ? Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheQuickReplySeconds, 3_600)) : 0;
         // Early refresh sends only answers that are not expired, so it does not need quick reply.
         options.RefreshAgeSeconds = Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheRefreshAgeSeconds, DnsConfigKeys.DefaultCacheRefreshAgeSeconds));
-        options.PrefetchPercent = _config.GetBoolean(DnsConfigKeys.CachePrefetch, DnsConfigKeys.DefaultCachePrefetch) ? DnsConfigKeys.CachePrefetchPercent : 0;
+        options.KeepFreshCount = Math.Clamp(_config.GetInt32(DnsConfigKeys.CacheKeepFreshCount, DnsConfigKeys.DefaultCacheKeepFreshCount), 0, 1_000_000);
         options.CleanupSeconds = Math.Max(1, _config.GetInt64(DnsConfigKeys.CacheCleanupSeconds, 60));
     }
 
@@ -980,14 +980,41 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     /// <summary>Takes a sample of the traffic metrics each <see cref="DnsMetricsHistory.Interval"/> until the server stops.</summary>
     private async Task MetricsLoopAsync()
     {
-        using var timer = new PeriodicTimer(Metrics.Interval);
+        using var timer = new PeriodicTimer(Metrics.Interval / MetricsSampleBeats);
         try
         {
-            while (await timer.WaitForNextTickAsync(_stop.Token).ConfigureAwait(false)) TakeMetricsSample();
+            int tick = 0;
+            while (await timer.WaitForNextTickAsync(_stop.Token).ConfigureAwait(false))
+            {
+                RefreshPopularAnswers();
+                // The timer runs at the keep-fresh beat; a metrics sample is due every few beats.
+                if (++tick % MetricsSampleBeats == 0) TakeMetricsSample();
+            }
         }
         catch (OperationCanceledException)
         {
         }
+    }
+
+    /// <summary>The beats of the keep-fresh refresh in one metrics interval: 2 beats of 5 seconds in 10 seconds.</summary>
+    private const int MetricsSampleBeats = 2;
+
+    /// <summary>Keep often used domains fresh: starts the background refreshes of the popular answers that expire soon.</summary>
+    public int RefreshPopularAnswers()
+    {
+        int started = 0;
+        foreach (CachingDnsClient cache in ActiveCaches())
+        {
+            try
+            {
+                started += cache.RefreshPopular();
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning(e, "The refresh of the often used answers failed.");
+            }
+        }
+        return started;
     }
 
     /// <summary>Ends the current metrics interval now. The sampler calls it; tests call it to get a sample at once.</summary>

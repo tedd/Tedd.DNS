@@ -37,24 +37,23 @@ public sealed class DnsCacheOptions
     public long StaleSeconds { get; set; }
 
     /// <summary>
-    /// Quick reply for expired responses, in seconds. A response that expired less than this long ago is the answer at
-    /// once, and a refresh from the upstream servers starts in the background. The default is 0: off.
+    /// Serve from the grace cache (quick reply for expired responses), in seconds. A response that expired less than this
+    /// long ago is the answer at once, and a refresh from the upstream servers starts in the background. The default is 0: off.
     /// An expired response stays in the cache for the longer of <see cref="StaleSeconds"/> and this value.
     /// </summary>
     public long QuickReplyStaleSeconds { get; set; }
 
     /// <summary>
-    /// Quick reply for aged responses, in seconds. A response that is not expired but was stored longer ago than this is
-    /// the answer, and a refresh from the upstream servers starts in the background. The default is 0: off.
+    /// Refresh ahead of time, in seconds. A response that is not expired but was stored longer ago than this is the
+    /// answer, and a refresh from the upstream servers starts in the background. The default is 0: off.
     /// </summary>
     public long RefreshAgeSeconds { get; set; }
 
     /// <summary>
-    /// Prefetch, in percent of the time to live (0 to 99). A response that is asked for in the last part of its time to
-    /// live (for example the last 10 %) is the answer, and a refresh from the upstream servers starts in the background,
-    /// so that a name that is in use does not expire. The default is 0: off.
+    /// Keep often used domains fresh: the number of most used responses that <see cref="CachingDnsClient.RefreshPopular"/>
+    /// refreshes in the background shortly before they expire, without a request. The default is 0: off.
     /// </summary>
-    public int PrefetchPercent { get; set; }
+    public int KeepFreshCount { get; set; }
 
     /// <summary>The TTL of the records in a stale answer, in seconds. The default is 30 (RFC 8767).</summary>
     public uint StaleTtl { get; set; } = 30;
@@ -91,6 +90,14 @@ public sealed class CachingDnsClient : IDnsClient
         public long ExpiresAt;
         /// <summary>The earliest time for the next background refresh; a refresh moves it forward.</summary>
         public long NextRefreshAt;
+        /// <summary>The answers from this entry, plus half of those of the entry it replaced: the use of the name, decaying.</summary>
+        public long Uses;
+        /// <summary>The background refresh that stored this entry, or <see cref="CacheRefreshReason.None"/>.</summary>
+        public CacheRefreshReason Origin;
+        /// <summary>For an entry from a background refresh: the expiry of the entry that it replaced.</summary>
+        public long ReplacedExpiresAt;
+        /// <summary>1 after the first answer that the entry it replaced could not have given (a request saved).</summary>
+        public int SavedCounted;
     }
 
     /// <summary>The upstream path of the cache: a miss query without the stale fallback.</summary>
@@ -489,10 +496,6 @@ public sealed class CachingDnsClient : IDnsClient
         {
             long refreshAge = ToMilliseconds(_options.RefreshAgeSeconds);
             refresh = refreshAge > 0 && now - entry.StoredAt >= refreshAge;
-            int prefetch = _options.PrefetchPercent;
-            // Prefetch: the remaining time to live is at most the given part of the full time to live.
-            if (!refresh && prefetch > 0)
-                refresh = (entry.ExpiresAt - now) * 100 <= (entry.ExpiresAt - entry.StoredAt) * Math.Min(prefetch, 99);
         }
 
         byte[] stored = entry.Response;
@@ -513,8 +516,19 @@ public sealed class CachingDnsClient : IDnsClient
         }
 
         // A normal lookup that gives an answer is a hit, whichever caller made it (QueryAsync or a script through TryGetCached).
-        if (mode == LookupMode.Normal) Interlocked.Increment(ref _hits);
-        if (refresh) StartRefresh(entry, query, now);
+        if (mode == LookupMode.Normal)
+        {
+            Interlocked.Increment(ref _hits);
+            Interlocked.Increment(ref entry.Uses);
+            if (Metrics is { } metrics)
+            {
+                // A request saved: without the feature, this answer would have waited for the upstream servers.
+                if (staleTtl is not null) metrics.CountSaved(CacheRefreshReason.Grace);
+                else if (entry.Origin != CacheRefreshReason.None && now >= entry.ReplacedExpiresAt && Interlocked.Exchange(ref entry.SavedCounted, 1) == 0)
+                    metrics.CountSaved(entry.Origin);
+            }
+        }
+        if (refresh) StartRefresh(entry, query, now, staleTtl is null ? CacheRefreshReason.Ahead : CacheRefreshReason.Grace);
         else if (staleTtl is not null)
         {
             Interlocked.Increment(ref _staleHits);
@@ -589,19 +603,20 @@ public sealed class CachingDnsClient : IDnsClient
     }
 
     /// <summary>Starts a background query that replaces the entry, unless a refresh of the entry already runs.</summary>
-    private void StartRefresh(Entry entry, ReadOnlySpan<byte> query, long now)
+    private bool StartRefresh(Entry entry, ReadOnlySpan<byte> query, long now, CacheRefreshReason reason)
     {
         long next = Volatile.Read(ref entry.NextRefreshAt);
-        if (now < next || Interlocked.CompareExchange(ref entry.NextRefreshAt, long.MaxValue, next) != next) return;
-        if (_lifetime.IsCancellationRequested) return;
+        if (now < next || Interlocked.CompareExchange(ref entry.NextRefreshAt, long.MaxValue, next) != next) return false;
+        if (_lifetime.IsCancellationRequested) return false;
         // The caller's buffer is reused after this call: the refresh needs its own copy.
         byte[] copy = query.ToArray();
         Interlocked.Increment(ref _activeRefreshes);
-        Metrics?.CountRefresh();
-        _ = RefreshAsync(entry, copy);
+        Metrics?.CountRefresh(reason);
+        _ = RefreshAsync(entry, copy, reason);
+        return true;
     }
 
-    private async Task RefreshAsync(Entry entry, byte[] query)
+    private async Task RefreshAsync(Entry entry, byte[] query, CacheRefreshReason reason)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(DnsMessage.MaxLength);
         try
@@ -611,7 +626,8 @@ public sealed class CachingDnsClient : IDnsClient
             ReadOnlySpan<byte> response = buffer.AsSpan(0, length);
             if (DnsHeader.TryRead(response, out _) && DnsMessageInfo.GetResponseCode(response) is DnsResponseCode.NoError or DnsResponseCode.NameError)
             {
-                Store(query, response);
+                // After the grace cache, the old entry had expired: a later answer saves nothing more than the grace answer did.
+                Store(query, response, reason == CacheRefreshReason.Grace ? CacheRefreshReason.None : reason, entry.ExpiresAt);
                 Interlocked.Increment(ref _refreshes);
                 return;
             }
@@ -675,7 +691,9 @@ public sealed class CachingDnsClient : IDnsClient
 
     /// <summary>Stores a response if it is cacheable: a complete NOERROR or NXDOMAIN answer to a standard query.</summary>
     [SkipLocalsInit]
-    public void Store(ReadOnlySpan<byte> query, ReadOnlySpan<byte> response)
+    public void Store(ReadOnlySpan<byte> query, ReadOnlySpan<byte> response) => Store(query, response, CacheRefreshReason.None, 0);
+
+    private void Store(ReadOnlySpan<byte> query, ReadOnlySpan<byte> response, CacheRefreshReason origin, long replacedExpiresAt)
     {
         if (!DnsHeader.TryRead(response, out DnsHeader header) || header.IsTruncated) return;
         DnsResponseCode code = DnsMessageInfo.GetResponseCode(response);
@@ -693,16 +711,98 @@ public sealed class CachingDnsClient : IDnsClient
         if (_entries.Count >= _options.MaxEntries) Evict();
         else Cleanup(now);
         byte[] stored = key[..keyLength].ToArray();
-        var entry = new Entry { Response = response.ToArray(), TtlOffsets = ExtractTtlOffsets(response), StoredAt = now, ExpiresAt = now + ttl * 1000L };
+        var entry = new Entry
+        {
+            Response = response.ToArray(), TtlOffsets = ExtractTtlOffsets(response), StoredAt = now, ExpiresAt = now + ttl * 1000L,
+            Origin = origin, ReplacedExpiresAt = replacedExpiresAt,
+        };
         if (_entries.TryAdd(stored, entry)) Metrics?.CountStore(newKey: true);
         else
         {
+            // The use of the name carries over to the new answer, halved, so that a name that is no longer asked for fades.
+            if (_entries.TryGetValue(stored, out Entry? previous)) entry.Uses = Volatile.Read(ref previous.Uses) / 2;
             _entries[stored] = entry;
             Metrics?.CountStore(newKey: false);
         }
         // The writer of a shared store takes the change later: the answer to the client does not wait for the store.
         // A newer response of the same key replaces the older one, which then is not written.
         if (_changes is { } changes) changes[stored] = entry;
+    }
+
+    /// <summary>The window before expiry in which <see cref="RefreshPopular"/> refreshes an entry, at least: two of its calls at 5 s.</summary>
+    public const long KeepFreshWindowMilliseconds = 10_000;
+
+    /// <summary>An entry is popular only after this many answers (with the decayed answers of the entries before it).</summary>
+    public const long KeepFreshMinimumUses = 2;
+
+    /// <summary>
+    /// Keep often used domains fresh: refreshes in the background the entries that are among the
+    /// <see cref="DnsCacheOptions.KeepFreshCount"/> most used and expire soon (in the last 10 % of their time to live, or
+    /// in <see cref="KeepFreshWindowMilliseconds"/>), so that the next request finds a fresh answer. Call it every few seconds.
+    /// </summary>
+    /// <returns>The number of refreshes started.</returns>
+    public int RefreshPopular()
+    {
+        int top = _options.KeepFreshCount;
+        if (top <= 0 || _entries.IsEmpty || _lifetime.IsCancellationRequested) return 0;
+        long now = Now;
+        // The use count of the last of the most used entries: a heap of the top counts.
+        long threshold = KeepFreshMinimumUses;
+        if (_entries.Count > top)
+        {
+            var heap = new PriorityQueue<long, long>(top + 1);
+            foreach (KeyValuePair<byte[], Entry> pair in _entries)
+            {
+                long uses = Volatile.Read(ref pair.Value.Uses);
+                if (uses < KeepFreshMinimumUses) continue;
+                if (heap.Count < top) heap.Enqueue(uses, uses);
+                else if (uses > heap.Peek()) heap.EnqueueDequeue(uses, uses);
+            }
+            if (heap.Count == top) threshold = Math.Max(threshold, heap.Peek());
+        }
+        int started = 0;
+        Span<byte> query = stackalloc byte[MaxKeyLength + DnsHeader.Size + 11];
+        foreach (KeyValuePair<byte[], Entry> pair in _entries)
+        {
+            Entry entry = pair.Value;
+            if (Volatile.Read(ref entry.Uses) < threshold || now >= entry.ExpiresAt) continue;
+            long left = entry.ExpiresAt - now;
+            if (left > Math.Max(KeepFreshWindowMilliseconds, (entry.ExpiresAt - entry.StoredAt) / 10)) continue;
+            int length = WriteQueryFromKey(pair.Key, query);
+            if (length > 0 && StartRefresh(entry, query[..length], now, CacheRefreshReason.KeepFresh)) started++;
+            if (started >= top) break;
+        }
+        return started;
+    }
+
+    /// <summary>
+    /// Writes a query whose cache key is <paramref name="key"/>: the name, type and class, the CD bit, and an OPT record
+    /// with the DO bit when the key has EDNS. Returns 0 if the buffer is too small.
+    /// </summary>
+    internal static int WriteQueryFromKey(ReadOnlySpan<byte> key, Span<byte> query)
+    {
+        if (key.Length < 5) return 0;
+        int nameAndQuestion = key.Length - 1;
+        byte flags = key[^1];
+        bool edns = (flags & 4) != 0;
+        int length = DnsHeader.Size + nameAndQuestion + (edns ? 11 : 0);
+        if (length > query.Length) return 0;
+        query[..DnsHeader.Size].Clear();
+        BinaryPrimitives.WriteUInt16BigEndian(query, (ushort)Random.Shared.Next(ushort.MaxValue + 1));
+        query[2] = 0x01; // RD
+        query[3] = (byte)((flags & 1) != 0 ? 0x10 : 0); // CD
+        query[5] = 1; // QDCOUNT
+        query[11] = (byte)(edns ? 1 : 0); // ARCOUNT
+        key[..nameAndQuestion].CopyTo(query[DnsHeader.Size..]);
+        if (edns)
+        {
+            Span<byte> opt = query.Slice(DnsHeader.Size + nameAndQuestion, 11);
+            opt.Clear();
+            opt[2] = (byte)DnsRecordType.OPT;
+            BinaryPrimitives.WriteUInt16BigEndian(opt[3..], 1232);
+            if ((flags & 2) != 0) opt[7] = 0x80; // DO
+        }
+        return length;
     }
 
     /// <summary>At most once per <see cref="DnsCacheOptions.CleanupSeconds"/>, removes the entries past their grace period.</summary>

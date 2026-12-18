@@ -53,9 +53,16 @@ if (configuration.GetValue("Cache:Enabled", true))
         StaleSeconds = configuration.GetValue("Cache:StaleSeconds", 86_400L),
         QuickReplyStaleSeconds = configuration.GetValue("Cache:QuickReply", false) ? configuration.GetValue("Cache:QuickReplySeconds", 3_600L) : 0,
         RefreshAgeSeconds = configuration.GetValue("Cache:RefreshAgeSeconds", 3_600L),
-        PrefetchPercent = configuration.GetValue("Cache:Prefetch", true) ? 10 : 0,
+        KeepFreshCount = configuration.GetValue("Cache:KeepFreshCount", 1_000),
     });
     upstreamClient = cache;
+    // Keep often used domains fresh: every 5 seconds, refresh the popular answers that expire soon.
+    CachingDnsClient keepFresh = cache;
+    _ = Task.Run(async () =>
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        while (await timer.WaitForNextTickAsync()) keepFresh.RefreshPopular();
+    });
 }
 
 // ---- Local records. ----

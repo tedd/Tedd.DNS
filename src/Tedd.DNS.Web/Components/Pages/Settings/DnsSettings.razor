@@ -300,25 +300,28 @@
                 </div>
             </SettingsRow>
         }
-        <SettingsRow Name="Prefetch answers before they expire" Key="@DnsConfigKeys.CachePrefetch"
-                     Help="@($"An answer that is asked for in the last {DnsConfigKeys.CachePrefetchPercent} % of its time to live is sent from the cache at once, and a new answer is fetched in the background. Names that are in use then do not expire, and their next questions need no wait for the upstream servers.")">
-            <Toggle Value="cachePrefetch.IsOn" ValueChanged="value => cachePrefetch.IsOn = value" Label="Prefetch answers before they expire">@(cachePrefetch.IsOn ? "On" : "Off")</Toggle>
+        <SettingsRow Name="Keep often used domains fresh" For="cache-keep-fresh" Key="@DnsConfigKeys.CacheKeepFreshCount" Error="@cacheKeepFresh.Error"
+                     Help="The server refreshes the answers of this many most used domains in the background shortly before they expire (in the last 10 % of their time to live), without a request. The next question for them then finds a fresh answer and does not wait for the upstream servers. A domain that is no longer asked for drops out after a few refreshes. 0 turns this off.">
+            <div class="settings-inline">
+                <input id="cache-keep-fresh" class="input @(cacheKeepFresh.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheKeepFresh.Value" @bind:event="oninput" />
+                <span class="settings-unit">most used domains (0 to 1000000)</span>
+            </div>
         </SettingsRow>
-        <SettingsRow Name="Early refresh of answers older than" For="cache-refresh-age" Key="@DnsConfigKeys.CacheRefreshAgeSeconds" Error="@cacheRefreshAge.Error"
-                     Help="Early refresh: an answer that is not expired but was stored longer ago than this is sent from the cache at once, and a new answer is fetched in the background, so that often used names stay fresh. Works with and without quick reply. 0 turns this off.">
+        <SettingsRow Name="Refresh ahead of time" For="cache-refresh-age" Key="@DnsConfigKeys.CacheRefreshAgeSeconds" Error="@cacheRefreshAge.Error"
+                     Help="An answer that was stored longer ago than this is still sent from the cache while it has not expired, and a new answer is fetched in the background at the same time, whatever its time to live. 0 turns this off.">
             <div class="settings-inline">
                 <input id="cache-refresh-age" class="input @(cacheRefreshAge.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="cacheRefreshAge.Value" @bind:event="oninput" />
                 <span class="settings-unit">@DnsDuration.Hint(0, MaxCacheSeconds)</span>
             </div>
         </SettingsRow>
-        <SettingsRow Name="Quick reply" Key="@DnsConfigKeys.CacheQuickReply"
-                     Help="Send the answer from the cache at once, and ask the upstream servers for a new answer in the background for the next question. This applies to an answer that expired a short time ago.">
-            <Toggle Value="cacheQuickReply.IsOn" ValueChanged="value => cacheQuickReply.IsOn = value" Label="Quick reply">@(cacheQuickReply.IsOn ? "On" : "Off")</Toggle>
+        <SettingsRow Name="Serve from grace cache" Key="@DnsConfigKeys.CacheQuickReply"
+                     Help="An answer that expired a short time ago is sent from the cache at once, and a new answer is fetched in the background for the next question. The device gets an answer with a time to live of 30 seconds.">
+            <Toggle Value="cacheQuickReply.IsOn" ValueChanged="value => cacheQuickReply.IsOn = value" Label="Serve from grace cache">@(cacheQuickReply.IsOn ? "On" : "Off")</Toggle>
         </SettingsRow>
         @if (cacheQuickReply.IsOn)
         {
-            <SettingsRow Name="Quick reply after expiry for" For="cache-quick" Key="@DnsConfigKeys.CacheQuickReplySeconds" Error="@cacheQuick.Error"
-                         Help="The longest time since expiry for a quick reply. An answer that expired longer ago goes to the upstream servers first, as without quick reply.">
+            <SettingsRow Name="Serve answers that expired less than" For="cache-quick" Key="@DnsConfigKeys.CacheQuickReplySeconds" Error="@cacheQuick.Error"
+                         Help="The longest time since expiry for an answer from the grace cache. An answer that expired longer ago goes to the upstream servers first.">
                 <div class="settings-inline">
                     <input id="cache-quick" class="input @(cacheQuick.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="cacheQuick.Value" @bind:event="oninput" />
                     <span class="settings-unit">@DnsDuration.Hint(1, MaxCacheSeconds)</span>
@@ -586,7 +589,7 @@
     private string newRoot = "";
     private string? newRootError;
     private SettingsDraft upstreamDraft = default!, forwardDraft = default!, limitDraft = default!, engineDraft = default!;
-    private SettingsField upstreams = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, cacheStale = default!, cacheQuickReply = default!, cacheQuick = default!, cacheRefreshAge = default!, cachePrefetch = default!, cacheShare = default!, cacheShareWrite = default!, unhandled = default!, syncSeconds = default!;
+    private SettingsField upstreams = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, cacheStale = default!, cacheQuickReply = default!, cacheQuick = default!, cacheRefreshAge = default!, cacheKeepFresh = default!, cacheShare = default!, cacheShareWrite = default!, unhandled = default!, syncSeconds = default!;
     private SettingsDraft dohDraft = default!;
     private SettingsDraft emergencyDraft = default!;
     private SettingsField emergencyEnabled = default!, emergencyLevel = default!, emergencyForce = default!;
@@ -630,7 +633,7 @@
         cacheStale = engineDraft.Duration(DnsConfigKeys.CacheStaleSeconds, DnsConfigKeys.DefaultCacheStaleSeconds);
         cacheQuickReply = engineDraft.ServerSwitch(DnsConfigKeys.CacheQuickReply, false);
         cacheQuick = engineDraft.Duration(DnsConfigKeys.CacheQuickReplySeconds, 3_600);
-        cachePrefetch = engineDraft.ServerSwitch(DnsConfigKeys.CachePrefetch, DnsConfigKeys.DefaultCachePrefetch);
+        cacheKeepFresh = engineDraft.Number(DnsConfigKeys.CacheKeepFreshCount, DnsConfigKeys.DefaultCacheKeepFreshCount);
         cacheRefreshAge = engineDraft.Duration(DnsConfigKeys.CacheRefreshAgeSeconds, DnsConfigKeys.DefaultCacheRefreshAgeSeconds);
         cacheShare = engineDraft.ServerSwitch(DnsConfigKeys.CacheShare, true);
         cacheShareWrite = engineDraft.Duration(DnsConfigKeys.CacheShareWriteSeconds, 10);
@@ -916,6 +919,7 @@
         cacheStale.RequireDuration(0, MaxCacheSeconds);
         if (cacheQuickReply.IsOn) cacheQuick.RequireDuration(1, MaxCacheSeconds);
         cacheRefreshAge.RequireDuration(0, MaxCacheSeconds);
+        cacheKeepFresh.RequireNumber(0, 1_000_000);
         if (cacheShare.IsOn) cacheShareWrite.RequireDuration(1, 86_400);
         syncSeconds.RequireDuration(1, 86_400);
         if (engineDraft.HasErrors) return;
