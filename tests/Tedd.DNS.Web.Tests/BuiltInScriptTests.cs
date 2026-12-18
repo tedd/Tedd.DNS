@@ -255,6 +255,72 @@ public sealed class BuiltInScriptTests
     }
 
     [TestMethod]
+    public async Task RateLimitTracksManyClientsIndependentlyAndSupportsIPv6()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync((UiConfigKeys.RateLimitCount, "2"), (UiConfigKeys.RateLimitSeconds, "3600"));
+        for (int i = 1; i <= 100; i++)
+        {
+            string v4 = $"10.20.{i / 250}.{i % 250 + 1}";
+            string v6 = $"fd00:20::{i:x}";
+            Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("a.example.org", client: v4))!.ResponseCode);
+            Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("b.example.org", client: v4))!.ResponseCode);
+            Assert.AreEqual(DnsResponseCode.Refused, (await host.AskAsync("c.example.org", client: v4))!.ResponseCode);
+
+            Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("a.example.org", client: v6))!.ResponseCode);
+            Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("b.example.org", client: v6))!.ResponseCode);
+            Assert.AreEqual(DnsResponseCode.Refused, (await host.AskAsync("c.example.org", client: v6))!.ResponseCode);
+        }
+    }
+
+    [TestMethod]
+    public async Task RateLimitResetsCountInNextWindow()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync((UiConfigKeys.RateLimitCount, "2"), (UiConfigKeys.RateLimitSeconds, "1"));
+        // Align to a fresh 1-second window so the first 3 requests fall in the same window.
+        long startWindow = Environment.TickCount64 / 1000;
+        while (Environment.TickCount64 / 1000 == startWindow) await Task.Delay(10);
+
+        Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("w1.example.org", client: "10.9.9.1"))!.ResponseCode);
+        Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("w2.example.org", client: "10.9.9.1"))!.ResponseCode);
+        Assert.AreEqual(DnsResponseCode.Refused, (await host.AskAsync("w3.example.org", client: "10.9.9.1"))!.ResponseCode);
+
+        await Task.Delay(1100);
+        Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("w4.example.org", client: "10.9.9.1"))!.ResponseCode);
+        Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("w5.example.org", client: "10.9.9.1"))!.ResponseCode);
+        Assert.AreEqual(DnsResponseCode.Refused, (await host.AskAsync("w6.example.org", client: "10.9.9.1"))!.ResponseCode);
+    }
+
+    [TestMethod]
+    public async Task RateLimitIsExactUnderConcurrentRequestsFromSameClient()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync((UiConfigKeys.RateLimitCount, "5"), (UiConfigKeys.RateLimitSeconds, "3600"));
+        Task<DnsMessage?>[] tasks = Enumerable.Range(0, 20)
+            .Select(i => host.AskAsync($"c{i}.example.org", client: "10.8.8.8"))
+            .ToArray();
+        DnsMessage?[] results = await Task.WhenAll(tasks);
+
+        int allowed = results.Count(r => r?.ResponseCode == DnsResponseCode.NoError);
+        int refused = results.Count(r => r?.ResponseCode == DnsResponseCode.Refused);
+        Assert.AreEqual(5, allowed);
+        Assert.AreEqual(15, refused);
+    }
+
+    [TestMethod]
+    public async Task RateLimitHandlesFloodOfUniqueClientsWithoutFailing()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync((UiConfigKeys.RateLimitCount, "2"), (UiConfigKeys.RateLimitSeconds, "3600"));
+        for (int i = 0; i < 2_000; i++)
+        {
+            string ip = $"10.{(i >> 8) & 0xFF}.{i & 0xFF}.1";
+            Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("flood.example.org", client: ip))!.ResponseCode);
+        }
+
+        Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("a.example.org", client: "10.200.0.1"))!.ResponseCode);
+        Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("b.example.org", client: "10.200.0.1"))!.ResponseCode);
+        Assert.AreEqual(DnsResponseCode.Refused, (await host.AskAsync("c.example.org", client: "10.200.0.1"))!.ResponseCode);
+    }
+
+    [TestMethod]
     public async Task QueryLogIndexShowsTheRequestsWithStatusAndScope()
     {
         await using WebTestHost host = await WebTestHost.StartAsync((UiConfigKeys.RateLimitCount, "100"));

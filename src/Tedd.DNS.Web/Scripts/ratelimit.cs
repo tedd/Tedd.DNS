@@ -12,19 +12,172 @@
 // request of a client. A client can therefore send up to two times the count in a short time across the end of a window.
 public sealed class RateLimit : DnsScript
 {
-    /// <summary>The count of one client address in the current window.</summary>
-    private sealed class Counter
+    /// <summary>Maximum number of distinct client addresses tracked across all shards (bounds memory under spoofed-IP floods).</summary>
+    private const int MaxEntries = 262_144;
+
+    /// <summary>Unmanaged per-client slot stored in open-addressed shard arrays (zero per-client heap objects or GC references).</summary>
+    private struct Slot
     {
-        /// <summary>The number of the window that Count belongs to.</summary>
+        public uint Hash; // 0 means empty.
+        public NetAddress Address;
         public long Window;
-        /// <summary>The number of requests in that window.</summary>
         public int Count;
     }
 
-    // One counter for each client address. Many requests run at the same time, so the table is a concurrent dictionary.
-    private readonly ConcurrentDictionary<NetAddress, Counter> _counters = new();
+    /// <summary>One lock-striped open-addressed partition of client counters.</summary>
+    private sealed class Shard(int maxEntries)
+    {
+        private readonly Lock _lock = new();
+        private readonly int _maxEntries = maxEntries;
+        private Slot[] _slots = [];
+        private int _count;
+        private int _evictCursor;
+
+        public int Increment(uint hash, NetAddress address, long window)
+        {
+            lock (_lock)
+            {
+                int len = _slots.Length;
+                if (len > 0)
+                {
+                    int mask = len - 1;
+                    int idx = (int)hash & mask;
+                    while (true)
+                    {
+                        ref Slot s = ref _slots[idx];
+                        if (s.Hash == 0) break;
+                        if (s.Hash == hash && s.Address == address)
+                        {
+                            if (s.Window != window)
+                            {
+                                s.Window = window;
+                                s.Count = 1;
+                            }
+                            else
+                            {
+                                s.Count++;
+                            }
+                            return s.Count;
+                        }
+                        idx = (idx + 1) & mask;
+                    }
+                }
+
+                if (_count >= _maxEntries)
+                {
+                    // First reclaim entries from previous windows; if still full (active flood), evict a small slice.
+                    RemoveOlderThanLocked(window);
+                    if (_count >= _maxEntries) EvictBatchLocked();
+                }
+
+                if (_slots.Length == 0 || (_count + 1) * 10 >= _slots.Length * 7)
+                    GrowLocked();
+
+                int insertMask = _slots.Length - 1;
+                int insertIdx = (int)hash & insertMask;
+                while (_slots[insertIdx].Hash != 0) insertIdx = (insertIdx + 1) & insertMask;
+                _slots[insertIdx] = new Slot { Hash = hash, Address = address, Window = window, Count = 1 };
+                _count++;
+                return 1;
+            }
+        }
+
+        public void Cleanup(long minWindow)
+        {
+            lock (_lock)
+            {
+                if (_count == 0) return;
+                RemoveOlderThanLocked(minWindow);
+                if (_count == 0 && _slots.Length > 64) _slots = [];
+            }
+        }
+
+        private void RemoveOlderThanLocked(long minWindow)
+        {
+            int i = 0;
+            while (i < _slots.Length)
+            {
+                if (_slots[i].Hash != 0 && _slots[i].Window < minWindow)
+                {
+                    RemoveAtLocked(i);
+                    continue;
+                }
+                i++;
+            }
+        }
+
+        private void EvictBatchLocked()
+        {
+            int target = _maxEntries - Math.Max(1, _maxEntries / 10);
+            int len = _slots.Length;
+            if (len == 0) return;
+            int mask = len - 1;
+            int idx = _evictCursor & mask;
+            int scanned = 0;
+            while (_count > target && scanned < len)
+            {
+                if (_slots[idx].Hash != 0)
+                {
+                    RemoveAtLocked(idx);
+                    continue;
+                }
+                idx = (idx + 1) & mask;
+                scanned++;
+            }
+            _evictCursor = idx;
+        }
+
+        /// <summary>Removes the slot at <paramref name="index"/> using Knuth Algorithm R backward-shift (no tombstones).</summary>
+        private void RemoveAtLocked(int index)
+        {
+            Slot[] slots = _slots;
+            int mask = slots.Length - 1;
+            int hole = index;
+            int scan = (hole + 1) & mask;
+            while (slots[scan].Hash != 0)
+            {
+                int home = (int)slots[scan].Hash & mask;
+                if (((hole - home) & mask) < ((scan - home) & mask))
+                {
+                    slots[hole] = slots[scan];
+                    hole = scan;
+                }
+                scan = (scan + 1) & mask;
+            }
+            slots[hole] = default;
+            _count--;
+        }
+
+        private void GrowLocked()
+        {
+            int newCap = _slots.Length == 0 ? 64 : _slots.Length * 2;
+            var next = new Slot[newCap];
+            int mask = newCap - 1;
+            for (int i = 0; i < _slots.Length; i++)
+            {
+                uint h = _slots[i].Hash;
+                if (h == 0) continue;
+                int idx = (int)h & mask;
+                while (next[idx].Hash != 0) idx = (idx + 1) & mask;
+                next[idx] = _slots[i];
+            }
+            _slots = next;
+        }
+    }
+
+    private readonly Shard[] _shards;
+    private readonly int _shardMask;
     private int _limit;
     private long _windowMilliseconds = 60_000;
+
+    public RateLimit()
+    {
+        int shardCount = Math.Clamp((int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)(Environment.ProcessorCount * 2)), 4, 64);
+        int maxPerShard = Math.Max(64, MaxEntries / shardCount);
+        _shards = new Shard[shardCount];
+        for (int i = 0; i < shardCount; i++) _shards[i] = new Shard(maxPerShard);
+        _shardMask = shardCount - 1;
+    }
 
     /// <summary>Runs one time when the script is loaded: reads the settings and starts the cleanup timer.</summary>
     public override ValueTask StartupAsync(CancellationToken cancellationToken)
@@ -58,18 +211,9 @@ public sealed class RateLimit : DnsScript
         if (limit <= 0) return default;
         // The number of the current window: the time since the start of the system, divided by the window length.
         long window = Environment.TickCount64 / _windowMilliseconds;
-        Counter counter = _counters.GetOrAdd(request.RemoteAddress, static _ => new Counter());
-        // Two requests of the same client can arrive at the same time; the lock makes the count exact.
-        lock (counter)
-        {
-            // A new window starts the count again at 0.
-            if (counter.Window != window)
-            {
-                counter.Window = window;
-                counter.Count = 0;
-            }
-            if (++counter.Count <= limit) return default;
-        }
+        NetAddress address = request.RemoteAddress;
+        uint hash = HashAddress(address);
+        if (_shards[(int)(hash >> 24) & _shardMask].Increment(hash, address, window) <= limit) return default;
         response.SetEmpty(DnsResponseCode.Refused, DnsQueryStatus.RateLimited);
         return default;
     }
@@ -77,10 +221,20 @@ public sealed class RateLimit : DnsScript
     /// <summary>Runs each minute (the timer "cleanup" that StartupAsync adds).</summary>
     public override ValueTask OnTimerAsync(IDnsScriptTimer timer, CancellationToken cancellationToken)
     {
-        // Counters of clients that sent nothing in the last two windows are removed, so the table does not grow without limit.
-        long window = Environment.TickCount64 / _windowMilliseconds;
-        foreach (KeyValuePair<NetAddress, Counter> pair in _counters)
-            if (pair.Value.Window < window - 1) _counters.TryRemove(pair);
+        // Counters of clients that sent nothing in the last two windows are removed.
+        long minWindow = Environment.TickCount64 / _windowMilliseconds - 1;
+        foreach (Shard shard in _shards) shard.Cleanup(minWindow);
         return default;
+    }
+
+    private static uint HashAddress(NetAddress address)
+    {
+        uint h = (uint)address.GetHashCode();
+        h ^= h >> 16;
+        h *= 0x7FEB352Du;
+        h ^= h >> 15;
+        h *= 0x846CA68Bu;
+        h ^= h >> 16;
+        return h == 0 ? 1u : h;
     }
 }
