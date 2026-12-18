@@ -301,4 +301,61 @@ public sealed class ZoneTests
         Assert.AreEqual("lan", DnsData.NormalizeZoneName("lan"));
         foreach (string bad in new[] { "", ".", "*.example.com", "two words", "a..b" }) Assert.IsNull(DnsData.NormalizeZoneName(bad), bad);
     }
+
+    [TestMethod]
+    public async Task LargeZone_WildcardsCnameLoopsDelegationsAndEdns_WorkCorrectly()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("$ORIGIN big.test.");
+        sb.AppendLine("$TTL 300");
+        sb.AppendLine("@ IN SOA ns1 admin 1 3600 600 86400 120");
+        sb.AppendLine("@ IN NS ns1");
+        sb.AppendLine("ns1 IN A 192.0.2.1");
+        sb.AppendLine("loop1 IN CNAME loop2");
+        sb.AppendLine("loop2 IN CNAME loop1");
+        sb.AppendLine("del1 IN NS ns.del1");
+        sb.AppendLine("ns.del1 IN A 192.0.2.11");
+        sb.AppendLine("ns.del1 IN AAAA 2001:db8::11");
+        sb.AppendLine("sub.del1 IN NS ns.sub.del1");
+        sb.AppendLine("ns.sub.del1 IN A 192.0.2.12");
+        sb.AppendLine("*.wild IN A 192.0.2.90");
+        sb.AppendLine("exact.wild IN A 192.0.2.91");
+        for (int i = 0; i < 2_000; i++)
+            sb.AppendLine($"host{i} IN A 10.{(i >> 8) & 0xFF}.{i & 0xFF}.1");
+
+        await AddZoneAsync(host, sb.ToString());
+
+        // Spot check start, middle, end of 2,000 hosts.
+        Assert.AreEqual("10.0.0.1", await host.AddressAsync("host0.big.test"));
+        Assert.AreEqual("10.3.232.1", await host.AddressAsync("host1000.big.test"));
+        Assert.AreEqual("10.7.207.1", await host.AddressAsync("HOST1999.BIG.TEST"));
+
+        // Exact record shadows wildcard; other labels under wild match wildcard.
+        Assert.AreEqual("192.0.2.91", await host.AddressAsync("exact.wild.big.test"));
+        Assert.AreEqual("192.0.2.90", await host.AddressAsync("other.wild.big.test"));
+
+        // Nested delegation: nearest-to-apex cut (del1) wins, with both A and AAAA glue.
+        DnsMessage? referral = await host.AskAsync("x.sub.del1.big.test");
+        Assert.IsFalse(referral!.IsAuthoritative);
+        Assert.AreEqual("ns.del1.big.test.", referral.Authorities.Single().Data.ToString());
+        Assert.HasCount(2, referral.Additionals);
+
+        // CNAME loop terminates at 8 hops without throwing or going upstream.
+        DnsMessage? loop = await host.AskAsync("loop1.big.test");
+        Assert.AreEqual(DnsResponseCode.NoError, loop!.ResponseCode);
+        Assert.HasCount(8, loop.Answers);
+        Assert.AreEqual(0, host.UpstreamRequests);
+
+        // EDNS0 DO bit is echoed on synchronous zone answers.
+        DnsMessage ednsQuery = DnsMessage.CreateQuery("host42.big.test", DnsRecordType.A, dnssecOk: true);
+        byte[] respBuf = new byte[4096];
+        int len = await host.Server.HandleAsync(
+            DnsRequestContext.Create(WebTestHost.DefaultClient, new NetEndPoint(System.Net.IPAddress.Loopback, 53), DnsTransportProtocol.Udp),
+            ednsQuery.ToArray(), respBuf, CancellationToken.None);
+        DnsMessage ednsResp = DnsMessage.Parse(respBuf.AsSpan(0, len));
+        Assert.IsNotNull(ednsResp.Edns);
+        Assert.IsTrue(ednsResp.Edns.DnssecOk);
+        Assert.AreEqual("10.0.42.1", ((ARecordData)ednsResp.Answers.Single().Data).Address.ToString());
+    }
 }
