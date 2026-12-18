@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace Tedd.DNS.Client;
 
@@ -11,8 +12,22 @@ namespace Tedd.DNS.Client;
 public sealed class LatencyRecorder
 {
     internal const int BucketCount = 256;
-    private long _count, _sum, _min = long.MaxValue, _max;
-    private readonly long[] _buckets = new long[BucketCount];
+    // One shard for each processor (at most 16): a record writes only to the shard of its processor, so that records on many
+    // cores do not move one cache line between them. A shard is one stride of a flat array: count, sum, min, max, padding,
+    // then the buckets. The stride is a multiple of 16 longs (128 bytes).
+    private const int CountIndex = 0, SumIndex = 1, MinIndex = 2, MaxIndex = 3, BucketsIndex = 16;
+    private const int Stride = BucketsIndex + BucketCount;
+    private const int MaxShards = 16;
+    private static readonly int s_shardMask = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Clamp(Environment.ProcessorCount, 1, MaxShards)) - 1;
+    // The first shard starts one stride into the array: away from the array header and the object before it.
+    private readonly long[] _data = CreateData();
+
+    private static long[] CreateData()
+    {
+        long[] data = new long[(s_shardMask + 2) * Stride];
+        for (int shard = 1; shard <= s_shardMask + 1; shard++) data[shard * Stride + MinIndex] = long.MaxValue;
+        return data;
+    }
 
     /// <summary>The bucket of a time: two bits below the highest set bit give four steps in each power of two.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -36,20 +51,24 @@ public sealed class LatencyRecorder
     public void Record(long nanoseconds)
     {
         if (nanoseconds < 0) nanoseconds = 0;
-        Interlocked.Increment(ref _count);
-        Interlocked.Add(ref _sum, nanoseconds);
-        Interlocked.Increment(ref _buckets[BucketOf(nanoseconds)]);
-        long min = Volatile.Read(ref _min);
+        ref long shard = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_data),
+            (nuint)(uint)((Thread.GetCurrentProcessorId() & s_shardMask) + 1) * Stride);
+        Interlocked.Increment(ref Unsafe.Add(ref shard, CountIndex));
+        Interlocked.Add(ref Unsafe.Add(ref shard, SumIndex), nanoseconds);
+        Interlocked.Increment(ref Unsafe.Add(ref shard, BucketsIndex + BucketOf(nanoseconds)));
+        ref long minRef = ref Unsafe.Add(ref shard, MinIndex);
+        long min = Volatile.Read(ref minRef);
         while (nanoseconds < min)
         {
-            long seen = Interlocked.CompareExchange(ref _min, nanoseconds, min);
+            long seen = Interlocked.CompareExchange(ref minRef, nanoseconds, min);
             if (seen == min) break;
             min = seen;
         }
-        long max = Volatile.Read(ref _max);
+        ref long maxRef = ref Unsafe.Add(ref shard, MaxIndex);
+        long max = Volatile.Read(ref maxRef);
         while (nanoseconds > max)
         {
-            long seen = Interlocked.CompareExchange(ref _max, nanoseconds, max);
+            long seen = Interlocked.CompareExchange(ref maxRef, nanoseconds, max);
             if (seen == max) break;
             max = seen;
         }
@@ -69,15 +88,24 @@ public sealed class LatencyRecorder
     /// <summary>The recorded values. Call it after the recorder is no longer current; a late write may be lost.</summary>
     public LatencySnapshot ToSnapshot()
     {
-        long count = Volatile.Read(ref _count);
+        long count = 0, sum = 0, min = long.MaxValue, max = 0;
+        long[] buckets = new long[BucketCount];
+        for (int shard = Stride; shard < _data.Length; shard += Stride)
+        {
+            count += Volatile.Read(ref _data[shard + CountIndex]);
+            sum += Volatile.Read(ref _data[shard + SumIndex]);
+            min = Math.Min(min, Volatile.Read(ref _data[shard + MinIndex]));
+            max = Math.Max(max, Volatile.Read(ref _data[shard + MaxIndex]));
+            for (int i = 0; i < BucketCount; i++) buckets[i] += Volatile.Read(ref _data[shard + BucketsIndex + i]);
+        }
         if (count == 0) return LatencySnapshot.Empty;
         int first = 0, last = BucketCount - 1;
-        while (first < BucketCount && Volatile.Read(ref _buckets[first]) == 0) first++;
-        while (last > first && Volatile.Read(ref _buckets[last]) == 0) last--;
+        while (first < BucketCount && buckets[first] == 0) first++;
+        while (last > first && buckets[last] == 0) last--;
         if (first == BucketCount) return LatencySnapshot.Empty;
         int[] counts = new int[last - first + 1];
-        for (int i = 0; i < counts.Length; i++) counts[i] = (int)Math.Min(int.MaxValue, Volatile.Read(ref _buckets[first + i]));
-        return new LatencySnapshot(count, Volatile.Read(ref _sum), Volatile.Read(ref _min), Volatile.Read(ref _max), first, counts);
+        for (int i = 0; i < counts.Length; i++) counts[i] = (int)Math.Min(int.MaxValue, buckets[first + i]);
+        return new LatencySnapshot(count, sum, min, max, first, counts);
     }
 }
 
@@ -174,7 +202,9 @@ public sealed class DnsTrafficMetrics
     [ThreadStatic] private static int t_lookupTick;
 
     private LatencyRecorder _upstream = new(), _lookup = new();
-    private long _upstreamFailures, _lookups, _hits, _staleAnswers, _inserted, _replaced, _expired, _evicted;
+    private long _upstreamFailures, _staleAnswers, _inserted, _replaced, _expired, _evicted;
+    // Each cache lookup counts: one counter for each processor, so that lookups on many cores do not share a cache line.
+    private readonly StripedCounter _lookups = new(), _hits = new();
     private readonly long[] _refreshes = new long[4], _saved = new long[4];
 
     /// <summary>True for the lookups that are timed (one in <see cref="LookupSampleRate"/> on each thread).</summary>
@@ -190,8 +220,8 @@ public sealed class DnsTrafficMetrics
     public void RecordLookupTime(long startTimestamp) => Volatile.Read(ref _lookup).RecordSince(startTimestamp);
     public void CountLookup(bool hit)
     {
-        Interlocked.Increment(ref _lookups);
-        if (hit) Interlocked.Increment(ref _hits);
+        _lookups.Increment();
+        if (hit) _hits.Increment();
     }
 
     public void CountStaleAnswer() => Interlocked.Increment(ref _staleAnswers);
@@ -212,7 +242,7 @@ public sealed class DnsTrafficMetrics
         LatencyRecorder upstream = Interlocked.Exchange(ref _upstream, new LatencyRecorder());
         LatencyRecorder lookup = Interlocked.Exchange(ref _lookup, new LatencyRecorder());
         return new DnsTrafficInterval(upstream.ToSnapshot(), lookup.ToSnapshot(),
-            Interlocked.Exchange(ref _upstreamFailures, 0), Interlocked.Exchange(ref _lookups, 0), Interlocked.Exchange(ref _hits, 0),
+            Interlocked.Exchange(ref _upstreamFailures, 0), _lookups.Exchange(), _hits.Exchange(),
             Interlocked.Exchange(ref _staleAnswers, 0), Interlocked.Exchange(ref _inserted, 0), Interlocked.Exchange(ref _replaced, 0),
             Interlocked.Exchange(ref _expired, 0), Interlocked.Exchange(ref _evicted, 0),
             new CacheFeatureCounts(Interlocked.Exchange(ref _refreshes[1], 0), Interlocked.Exchange(ref _refreshes[2], 0), Interlocked.Exchange(ref _refreshes[3], 0)),

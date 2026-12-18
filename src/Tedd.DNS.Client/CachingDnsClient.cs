@@ -176,9 +176,17 @@ public sealed class CachingDnsClient : IDnsClient
     private readonly CancellationTokenSource _lifetime = new();
     /// <summary>The entries stored since the last <see cref="TakeChanges"/>, or null if the changes are not tracked.</summary>
     private volatile ConcurrentDictionary<byte[], Entry>? _changes;
-    private long _hits, _misses, _staleHits, _refreshes, _refreshFailures;
+    private long _misses, _staleHits, _refreshes, _refreshFailures;
+    /// <summary>Hits, with one counter for each processor: each hit counts, and a shared counter would move one cache line between all cores.</summary>
+    private readonly StripedCounter _hits = new();
     private long _nextCleanupAt;
     private int _evicting, _activeRefreshes;
+    /// <summary>
+    /// The number of entries, kept by each add and remove. <see cref="ConcurrentDictionary{TKey,TValue}.Count"/> takes every
+    /// lock of the dictionary (up to 1024), which is too slow for each store. Every add and remove goes through
+    /// <see cref="Put"/>, <see cref="TryRemoveKey"/> or <see cref="TryRemovePair"/> (or the expiry in a lookup), so it stays exact.
+    /// </summary>
+    private int _entryCount;
 
     /// <param name="inner">The client that answers cache misses.</param>
     /// <param name="options">Cache limits, or null for the defaults.</param>
@@ -204,7 +212,7 @@ public sealed class CachingDnsClient : IDnsClient
     }
 
     /// <summary>Lookups (<see cref="QueryAsync"/> or <see cref="TryGetCached"/>) that the cache answered without a wait: fresh, aged, or quick reply.</summary>
-    public long Hits => Interlocked.Read(ref _hits);
+    public long Hits => _hits.Read();
     /// <summary>Queries that went to the inner client, through <see cref="QueryAsync"/> or <see cref="Upstream"/>.</summary>
     public long Misses => Interlocked.Read(ref _misses);
     /// <summary>Stale answers within the grace period after an upstream failure, from every lookup method.</summary>
@@ -215,7 +223,7 @@ public sealed class CachingDnsClient : IDnsClient
     public long RefreshFailures => Interlocked.Read(ref _refreshFailures);
     /// <summary>Background refreshes in progress.</summary>
     public int ActiveRefreshes => Volatile.Read(ref _activeRefreshes);
-    public int Count => _entries.Count;
+    public int Count => Volatile.Read(ref _entryCount);
 
     /// <summary>The options. A change applies to the next lookup.</summary>
     public DnsCacheOptions Options => _options;
@@ -282,13 +290,52 @@ public sealed class CachingDnsClient : IDnsClient
         long expiresAt = now + Math.Clamp(response.ExpiresAt - unixNow, -(long.MaxValue / 4), (long)_options.MaxTtl * 1000);
         if (now >= expiresAt && IsPastRetention(expiresAt, now, RetentionMilliseconds)) return false;
         if (_lookup.TryGetValue(key, out Entry? existing) && existing.StoredAt >= storedAt) return false;
-        if (_entries.Count >= _options.MaxEntries) Evict();
-        _entries[key] = new Entry { Response = message, TtlOffsets = ExtractTtlOffsets(message), StoredAt = storedAt, ExpiresAt = expiresAt };
+        if (Volatile.Read(ref _entryCount) >= _options.MaxEntries) Evict();
+        Put(key, new Entry { Response = message, TtlOffsets = ExtractTtlOffsets(message), StoredAt = storedAt, ExpiresAt = expiresAt }, false);
+        return true;
+    }
+
+    /// <summary>Adds or replaces an entry and keeps <see cref="_entryCount"/> exact.</summary>
+    /// <param name="carryUses">Give the new entry half of the uses of the entry it replaces.</param>
+    /// <returns>True if the key was new.</returns>
+    private bool Put(byte[] key, Entry entry, bool carryUses)
+    {
+        while (true)
+        {
+            if (_entries.TryAdd(key, entry))
+            {
+                Interlocked.Increment(ref _entryCount);
+                return true;
+            }
+            if (!_entries.TryGetValue(key, out Entry? previous)) continue;
+            // The use of the name carries over to the new answer, halved, so that a name that is no longer asked for fades.
+            if (carryUses) entry.Uses = Volatile.Read(ref previous.Uses) / 2;
+            if (_entries.TryUpdate(key, entry, previous)) return false;
+        }
+    }
+
+    /// <summary>Removes the key and keeps <see cref="_entryCount"/> exact.</summary>
+    private bool TryRemoveKey(byte[] key)
+    {
+        if (!_entries.TryRemove(key, out _)) return false;
+        Interlocked.Decrement(ref _entryCount);
+        return true;
+    }
+
+    /// <summary>Removes the pair if the key still has this entry, and keeps <see cref="_entryCount"/> exact.</summary>
+    private bool TryRemovePair(KeyValuePair<byte[], Entry> pair)
+    {
+        if (!_entries.TryRemove(pair)) return false;
+        Interlocked.Decrement(ref _entryCount);
         return true;
     }
 
     /// <summary>Removes all entries.</summary>
-    public void Clear() => _entries.Clear();
+    public void Clear()
+    {
+        // Not ConcurrentDictionary.Clear: an entry stored during the removal stays, and the kept count stays exact.
+        foreach (byte[] key in _entries.Keys) TryRemoveKey(key);
+    }
 
     /// <summary>Removes the entries of one name for all types.</summary>
     [SkipLocalsInit]
@@ -298,7 +345,7 @@ public sealed class CachingDnsClient : IDnsClient
         DnsNameWire.ToLower(name.Wire, lower);
         lower = lower[..name.WireLength];
         foreach (byte[] key in _entries.Keys)
-            if (key.AsSpan(0, key.Length - 5).SequenceEqual(lower)) _entries.TryRemove(key, out _);
+            if (key.AsSpan(0, key.Length - 5).SequenceEqual(lower)) TryRemoveKey(key);
     }
 
     /// <summary>Removes the entries of the names that match the pattern, for all types.</summary>
@@ -316,7 +363,7 @@ public sealed class CachingDnsClient : IDnsClient
         {
             // Not Clear: an entry stored during the removal stays, and the count is exact.
             foreach (byte[] key in _entries.Keys)
-                if (_entries.TryRemove(key, out _))
+                if (TryRemoveKey(key))
                 {
                     removed++;
                     removedKeys?.Add(key);
@@ -327,7 +374,7 @@ public sealed class CachingDnsClient : IDnsClient
         foreach (byte[] key in _entries.Keys)
         {
             if (!DnsNameWire.TryFormat(key.AsSpan(0, key.Length - 5), text, out int written, false)) continue;
-            if (pattern.IsMatch(text[..written]) && _entries.TryRemove(key, out _))
+            if (pattern.IsMatch(text[..written]) && TryRemoveKey(key))
             {
                 removed++;
                 removedKeys?.Add(key);
@@ -484,7 +531,11 @@ public sealed class CachingDnsClient : IDnsClient
             long expiredFor = now - entry.ExpiresAt;
             if (IsPastRetention(entry, now, RetentionMilliseconds))
             {
-                if (_lookup.TryRemove(key, out _)) Metrics?.CountExpired();
+                if (_lookup.TryRemove(key, out _))
+                {
+                    Interlocked.Decrement(ref _entryCount);
+                    Metrics?.CountExpired();
+                }
                 return 0;
             }
             // After an upstream failure, a stale answer starts no refresh: the upstream servers just failed.
@@ -518,13 +569,14 @@ public sealed class CachingDnsClient : IDnsClient
         // A normal lookup that gives an answer is a hit, whichever caller made it (QueryAsync or a script through TryGetCached).
         if (mode == LookupMode.Normal)
         {
-            Interlocked.Increment(ref _hits);
-            Interlocked.Increment(ref entry.Uses);
+            _hits.Increment();
+            CountUse(entry);
             if (Metrics is { } metrics)
             {
                 // A request saved: without the feature, this answer would have waited for the upstream servers.
                 if (staleTtl is not null) metrics.CountSaved(CacheRefreshReason.Grace);
-                else if (entry.Origin != CacheRefreshReason.None && now >= entry.ReplacedExpiresAt && Interlocked.Exchange(ref entry.SavedCounted, 1) == 0)
+                else if (entry.Origin != CacheRefreshReason.None && now >= entry.ReplacedExpiresAt
+                    && Volatile.Read(ref entry.SavedCounted) == 0 && Interlocked.Exchange(ref entry.SavedCounted, 1) == 0)
                     metrics.CountSaved(entry.Origin);
             }
         }
@@ -535,6 +587,24 @@ public sealed class CachingDnsClient : IDnsClient
             Metrics?.CountStaleAnswer();
         }
         return stored.Length;
+    }
+
+    /// <summary>Below this many uses an entry counts each use; above it a sample of the uses.</summary>
+    private const long ExactUses = 64;
+    /// <summary>Above <see cref="ExactUses"/>, one use in this many counts, with this weight.</summary>
+    private const int UseSampleRate = 16;
+    [ThreadStatic] private static int t_useTick;
+
+    /// <summary>
+    /// Counts an answer from the entry. A popular entry is read by every core: a write for each answer would move its
+    /// cache line between them. Above <see cref="ExactUses"/>, one answer in <see cref="UseSampleRate"/> adds
+    /// <see cref="UseSampleRate"/>, which keeps the expected count.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CountUse(Entry entry)
+    {
+        if (Volatile.Read(ref entry.Uses) < ExactUses) Interlocked.Increment(ref entry.Uses);
+        else if ((++t_useTick & (UseSampleRate - 1)) == 0) Interlocked.Add(ref entry.Uses, UseSampleRate);
     }
 
     private static ushort[]? ExtractTtlOffsets(ReadOnlySpan<byte> response)
@@ -708,7 +778,7 @@ public sealed class CachingDnsClient : IDnsClient
         if (ttl == 0) return;
 
         long now = Now;
-        if (_entries.Count >= _options.MaxEntries) Evict();
+        if (Volatile.Read(ref _entryCount) >= _options.MaxEntries) Evict();
         else Cleanup(now);
         byte[] stored = key[..keyLength].ToArray();
         var entry = new Entry
@@ -716,14 +786,8 @@ public sealed class CachingDnsClient : IDnsClient
             Response = response.ToArray(), TtlOffsets = ExtractTtlOffsets(response), StoredAt = now, ExpiresAt = now + ttl * 1000L,
             Origin = origin, ReplacedExpiresAt = replacedExpiresAt,
         };
-        if (_entries.TryAdd(stored, entry)) Metrics?.CountStore(newKey: true);
-        else
-        {
-            // The use of the name carries over to the new answer, halved, so that a name that is no longer asked for fades.
-            if (_entries.TryGetValue(stored, out Entry? previous)) entry.Uses = Volatile.Read(ref previous.Uses) / 2;
-            _entries[stored] = entry;
-            Metrics?.CountStore(newKey: false);
-        }
+        bool newKey = Put(stored, entry, true);
+        Metrics?.CountStore(newKey);
         // The writer of a shared store takes the change later: the answer to the client does not wait for the store.
         // A newer response of the same key replaces the older one, which then is not written.
         if (_changes is { } changes) changes[stored] = entry;
@@ -752,7 +816,7 @@ public sealed class CachingDnsClient : IDnsClient
         long now = Now;
         // The use count of the last of the most used entries: a heap of the top counts.
         long threshold = KeepFreshMinimumUses;
-        if (_entries.Count > top)
+        if (Volatile.Read(ref _entryCount) > top)
         {
             var heap = new PriorityQueue<long, long>(top + 1);
             foreach (KeyValuePair<byte[], Entry> pair in _entries)
@@ -833,7 +897,7 @@ public sealed class CachingDnsClient : IDnsClient
         long retention = RetentionMilliseconds;
         DnsTrafficMetrics? metrics = Metrics;
         foreach (KeyValuePair<byte[], Entry> pair in _entries)
-            if (IsPastRetention(pair.Value, now, retention) && _entries.TryRemove(pair)) metrics?.CountExpired();
+            if (IsPastRetention(pair.Value, now, retention) && TryRemovePair(pair)) metrics?.CountExpired();
     }
 
     /// <summary>
@@ -848,17 +912,17 @@ public sealed class CachingDnsClient : IDnsClient
             long now = Now;
             RemovePastRetention(now);
             int target = _options.MaxEntries - Math.Max(1, _options.MaxEntries / 10);
-            if (_entries.Count <= target) return;
+            if (Volatile.Read(ref _entryCount) <= target) return;
             DnsTrafficMetrics? metrics = Metrics;
             foreach (KeyValuePair<byte[], Entry> pair in _entries)
             {
-                if (now >= pair.Value.ExpiresAt && _entries.TryRemove(pair)) metrics?.CountExpired();
-                if (_entries.Count <= target) return;
+                if (now >= pair.Value.ExpiresAt && TryRemovePair(pair)) metrics?.CountExpired();
+                if (Volatile.Read(ref _entryCount) <= target) return;
             }
             foreach (KeyValuePair<byte[], Entry> pair in _entries)
             {
-                if (_entries.TryRemove(pair.Key, out _)) metrics?.CountEvicted();
-                if (_entries.Count <= target) break;
+                if (TryRemoveKey(pair.Key)) metrics?.CountEvicted();
+                if (Volatile.Read(ref _entryCount) <= target) break;
             }
         }
         finally
