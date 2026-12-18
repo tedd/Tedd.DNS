@@ -120,6 +120,9 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     private long _lastPurge;
     private long _lastMaintenanceCheck;
     private readonly StorageMaintenanceRunner _maintenance;
+    /// <summary>The counters of the answer caches and the upstream clients, and their history for the dashboard.</summary>
+    private readonly DnsTrafficMetrics _traffic = new();
+    private Task? _metricsLoop;
 
     public ModularDnsServer(IDnsIoModule io, ModularDnsServerOptions? options = null)
     {
@@ -130,6 +133,7 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         _config = new ServerConfig(io);
         _log = new QueryLogWriter(io, _logger);
         _maintenance = new StorageMaintenanceRunner(io, _options.NodeName, _logger);
+        Metrics = new DnsMetricsHistory(_traffic);
         _generation = ScriptGeneration.Empty(this);
         _client = _forward = new DnsClient(DnsConfigKeys.DefaultUpstreams.Split(ListSeparators, StringSplitOptions.RemoveEmptyEntries));
     }
@@ -254,6 +258,7 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
 
         if (_options.StartListeners) await StartListenersAsync(cancellationToken).ConfigureAwait(false);
         _pollLoop = Task.Run(PollLoopAsync, CancellationToken.None);
+        _metricsLoop = Task.Run(MetricsLoopAsync, CancellationToken.None);
         _logger.LogInformation("The modular DNS server '{Node}' started with {Scripts} script classes on storage module '{Module}'.", NodeName, _generation.All.Length, Io.Name);
     }
 
@@ -263,11 +268,12 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         if (Volatile.Read(ref _started) == 0 || _stop.IsCancellationRequested) return;
         await StopListenersAsync().ConfigureAwait(false);
         _stop.Cancel();
-        if (_pollLoop is not null)
+        foreach (Task? loop in new[] { _pollLoop, _metricsLoop })
         {
+            if (loop is null) continue;
             try
             {
-                await _pollLoop.ConfigureAwait(false);
+                await loop.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -322,8 +328,8 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
             CachingDnsClient? cache = null;
             try
             {
-                replacement = new EmergencyDnsClient(CreateClient(upstreams), _emergency, EmergencyForward, ownsInner: true);
-                if (cacheEnabled) replacement = cache = new CachingDnsClient(replacement, _cacheOptions);
+                replacement = new EmergencyDnsClient(new MeasuredDnsClient(CreateClient(upstreams), _traffic), _emergency, EmergencyForward, ownsInner: true);
+                if (cacheEnabled) replacement = cache = new CachingDnsClient(replacement, _cacheOptions) { Metrics = _traffic };
             }
             catch (Exception e) when (e is FormatException or ArgumentException)
             {
@@ -428,9 +434,11 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
             options.RootServers.AddRange(RootServerHints.Parse(roots));
             var resolver = new RecursiveDnsClient(options);
             var validating = new ValidatingDnsClient(resolver, _options.RootTrustAnchors);
-            IDnsClient plain = new EmergencyDnsClient(resolver, _emergency, EmergencyRoot), secure = new EmergencyDnsClient(validating, _emergency, EmergencyRootDnssec);
+            // The time of a resolution from the root servers is the time of the outgoing request; the steps inside it are not counted alone.
+            IDnsClient plain = new EmergencyDnsClient(new MeasuredDnsClient(resolver, _traffic, ownsInner: false), _emergency, EmergencyRoot),
+                secure = new EmergencyDnsClient(new MeasuredDnsClient(validating, _traffic, ownsInner: false), _emergency, EmergencyRootDnssec);
             replacement = cacheEnabled
-                ? new RootClients(resolver, validating, new CachingDnsClient(plain, _cacheOptions, ownsInner: false), new CachingDnsClient(secure, _cacheOptions, ownsInner: false))
+                ? new RootClients(resolver, validating, new CachingDnsClient(plain, _cacheOptions, ownsInner: false) { Metrics = _traffic }, new CachingDnsClient(secure, _cacheOptions, ownsInner: false) { Metrics = _traffic })
                 : new RootClients(resolver, validating, plain, secure);
         }
         catch (Exception e) when (e is FormatException or ArgumentException)
@@ -485,9 +493,9 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         if (servers.Trim().Equals("root", StringComparison.OrdinalIgnoreCase)) return GetRootClient();
         return _clients.GetOrAdd(servers.Trim(), static (text, state) =>
         {
-            IDnsClient client = new EmergencyDnsClient(CreateClient(text), state.Emergency, EmergencyForward, ownsInner: true);
-            return state.Options is not null ? new CachingDnsClient(client, state.Options) : client;
-        }, (Options: _forwardCache is not null ? _cacheOptions : null, Emergency: _emergency));
+            IDnsClient client = new EmergencyDnsClient(new MeasuredDnsClient(CreateClient(text), state.Traffic), state.Emergency, EmergencyForward, ownsInner: true);
+            return state.Options is not null ? new CachingDnsClient(client, state.Options) { Metrics = state.Traffic } : client;
+        }, (Options: _forwardCache is not null ? _cacheOptions : null, Emergency: _emergency, Traffic: _traffic));
     }
 
     /// <summary>
@@ -964,6 +972,26 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         foreach (IDnsClient client in _clients.Values)
             if (client is CachingDnsClient cache && seen.Add(cache)) yield return cache;
     }
+
+    /// <summary>The history of the traffic metrics: upstream and cache lookup times, cache size and changes. In memory only.</summary>
+    public DnsMetricsHistory Metrics { get; }
+
+    /// <summary>Takes a sample of the traffic metrics each <see cref="DnsMetricsHistory.Interval"/> until the server stops.</summary>
+    private async Task MetricsLoopAsync()
+    {
+        using var timer = new PeriodicTimer(Metrics.Interval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(_stop.Token).ConfigureAwait(false)) TakeMetricsSample();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    /// <summary>Ends the current metrics interval now. The sampler calls it; tests call it to get a sample at once.</summary>
+    public DnsMetricsSample TakeMetricsSample() =>
+        Metrics.TakeSample(CacheTotals().Entries, _emergency.DelegationCount + _emergency.AnswerCount);
 
     /// <summary>The entries, hits, and misses of all answer caches in use.</summary>
     private (int Entries, long Hits, long Misses) CacheTotals()

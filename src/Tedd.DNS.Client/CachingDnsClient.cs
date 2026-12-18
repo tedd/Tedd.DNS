@@ -207,6 +207,12 @@ public sealed class CachingDnsClient : IDnsClient
     public DnsCacheOptions Options => _options;
 
     /// <summary>
+    /// The traffic metrics that this cache adds to (lookups and their time, stores, removals), or null. Several caches can
+    /// share one. Set it before the cache is in use.
+    /// </summary>
+    public DnsTrafficMetrics? Metrics { get; set; }
+
+    /// <summary>
     /// The upstream path of this cache: a query through it does not read the cache, stores the response, and has no
     /// stale fallback. A caller that calls <see cref="TryGetCached"/> first and <see cref="TryGetStale"/> after a failure
     /// uses it to know which answer came from where. The client belongs to this cache; do not dispose it.
@@ -432,7 +438,13 @@ public sealed class CachingDnsClient : IDnsClient
     public int TryGetCached(ReadOnlySpan<byte> query, Span<byte> responseBuffer)
     {
         Span<byte> key = stackalloc byte[MaxKeyLength];
-        return TryBuildKey(query, key, out int keyLength) ? Lookup(key[..keyLength], query, responseBuffer, LookupMode.Normal) : 0;
+        DnsTrafficMetrics? metrics = Metrics;
+        if (metrics is null) return TryBuildKey(query, key, out int keyLength) ? Lookup(key[..keyLength], query, responseBuffer, LookupMode.Normal) : 0;
+        long start = DnsTrafficMetrics.SampleLookup() ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        int length = TryBuildKey(query, key, out int measuredKeyLength) ? Lookup(key[..measuredKeyLength], query, responseBuffer, LookupMode.Normal) : 0;
+        if (start != 0) metrics.RecordLookupTime(start);
+        metrics.CountLookup(length > 0);
+        return length;
     }
 
     /// <summary>
@@ -458,7 +470,7 @@ public sealed class CachingDnsClient : IDnsClient
             long expiredFor = now - entry.ExpiresAt;
             if (IsPastRetention(entry, now, RetentionMilliseconds))
             {
-                _lookup.TryRemove(key, out _);
+                if (_lookup.TryRemove(key, out _)) Metrics?.CountExpired();
                 return 0;
             }
             // After an upstream failure, a stale answer starts no refresh: the upstream servers just failed.
@@ -492,7 +504,11 @@ public sealed class CachingDnsClient : IDnsClient
         // A normal lookup that gives an answer is a hit, whichever caller made it (QueryAsync or a script through TryGetCached).
         if (mode == LookupMode.Normal) Interlocked.Increment(ref _hits);
         if (refresh) StartRefresh(entry, query, now);
-        else if (staleTtl is not null) Interlocked.Increment(ref _staleHits);
+        else if (staleTtl is not null)
+        {
+            Interlocked.Increment(ref _staleHits);
+            Metrics?.CountStaleAnswer();
+        }
         return stored.Length;
     }
 
@@ -570,6 +586,7 @@ public sealed class CachingDnsClient : IDnsClient
         // The caller's buffer is reused after this call: the refresh needs its own copy.
         byte[] copy = query.ToArray();
         Interlocked.Increment(ref _activeRefreshes);
+        Metrics?.CountRefresh();
         _ = RefreshAsync(entry, copy);
     }
 
@@ -666,7 +683,12 @@ public sealed class CachingDnsClient : IDnsClient
         else Cleanup(now);
         byte[] stored = key[..keyLength].ToArray();
         var entry = new Entry { Response = response.ToArray(), TtlOffsets = ExtractTtlOffsets(response), StoredAt = now, ExpiresAt = now + ttl * 1000L };
-        _entries[stored] = entry;
+        if (_entries.TryAdd(stored, entry)) Metrics?.CountStore(newKey: true);
+        else
+        {
+            _entries[stored] = entry;
+            Metrics?.CountStore(newKey: false);
+        }
         // The writer of a shared store takes the change later: the answer to the client does not wait for the store.
         // A newer response of the same key replaces the older one, which then is not written.
         if (_changes is { } changes) changes[stored] = entry;
@@ -694,8 +716,9 @@ public sealed class CachingDnsClient : IDnsClient
     private void RemovePastRetention(long now)
     {
         long retention = RetentionMilliseconds;
+        DnsTrafficMetrics? metrics = Metrics;
         foreach (KeyValuePair<byte[], Entry> pair in _entries)
-            if (IsPastRetention(pair.Value, now, retention)) _entries.TryRemove(pair);
+            if (IsPastRetention(pair.Value, now, retention) && _entries.TryRemove(pair)) metrics?.CountExpired();
     }
 
     /// <summary>
@@ -711,14 +734,15 @@ public sealed class CachingDnsClient : IDnsClient
             RemovePastRetention(now);
             int target = _options.MaxEntries - Math.Max(1, _options.MaxEntries / 10);
             if (_entries.Count <= target) return;
+            DnsTrafficMetrics? metrics = Metrics;
             foreach (KeyValuePair<byte[], Entry> pair in _entries)
             {
-                if (now >= pair.Value.ExpiresAt) _entries.TryRemove(pair);
+                if (now >= pair.Value.ExpiresAt && _entries.TryRemove(pair)) metrics?.CountExpired();
                 if (_entries.Count <= target) return;
             }
             foreach (KeyValuePair<byte[], Entry> pair in _entries)
             {
-                _entries.TryRemove(pair.Key, out _);
+                if (_entries.TryRemove(pair.Key, out _)) metrics?.CountEvicted();
                 if (_entries.Count <= target) break;
             }
         }

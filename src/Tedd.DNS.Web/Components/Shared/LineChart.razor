@@ -1,0 +1,137 @@
+@using System.Globalization
+@using Tedd.DNS.Web.Services
+
+@implements IDisposable
+@inject BrowserClock Clock
+
+@* A line chart of several series on one axis and one unit. A gap in the data (null) breaks the line. *@
+<svg class="chart line-chart" viewBox="0 0 @Width @Height" preserveAspectRatio="none" style="height:@(Height)px" role="img" aria-label="@Label">
+    @for (int i = 0; i <= 4; i++)
+    {
+        double y = Top + PlotHeight - PlotHeight * i / 4.0;
+        <line class="axis" x1="@Left" x2="@(Width - Right)" y1="@F(y)" y2="@F(y)" stroke-dasharray="@(i == 0 ? "0" : "3 5")" />
+        @Text(Left - 8, y + 4, "end", FormatValue(max * i / 4))
+    }
+    @foreach (LineSeries series in Series)
+    {
+        @foreach (string path in Paths(series))
+        {
+            <path d="@path" fill="none" stroke="@series.Color" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+        }
+    }
+    @for (int i = 0; i < Times.Count; i++)
+    {
+        int index = i;
+        double x = Left + i * step;
+        <rect class="hit" x="@F(x - step / 2)" y="@Top" width="@F(step)" height="@PlotHeight">
+            <title>@Tip(index)</title>
+        </rect>
+        @if (i % labelEvery == 0)
+        {
+            @Text(x, Height - 6, "middle", Clock.Format(Times[i], "HH:mm"))
+        }
+    }
+</svg>
+<div class="legend line-chart-legend">
+    @foreach (LineSeries series in Series)
+    {
+        <span class="legend-item"><span class="legend-swatch" style="background:@series.Color"></span>@series.Name@(Latest(series) is double v ? $": {FormatValue(v)}" : "")</span>
+    }
+</div>
+
+@code {
+    private const int Left = 64, Right = 10, Top = 10, Bottom = 26;
+    private double step, max = 1;
+    private int labelEvery = 1;
+
+    /// <summary>The end time of each point.</summary>
+    [Parameter, EditorRequired] public IReadOnlyList<DateTimeOffset> Times { get; set; } = [];
+    [Parameter, EditorRequired] public IReadOnlyList<LineSeries> Series { get; set; } = [];
+    /// <summary>The text of a value on the axis and in the tooltips, with its unit.</summary>
+    [Parameter] public Func<double, string> Format { get; set; } = v => v.ToString("N0", CultureInfo.CurrentCulture);
+    [Parameter] public string Label { get; set; } = "Chart";
+    [Parameter] public int Height { get; set; } = 200;
+    /// <summary>The width of the drawing in its own units: near the width of the card in pixels, so that the text keeps its shape.</summary>
+    [Parameter] public int Width { get; set; } = 1000;
+
+    private int PlotHeight => Height - Top - Bottom;
+
+    protected override void OnInitialized() => Clock.Changed += OnClockChanged;
+
+    private void OnClockChanged() => _ = InvokeAsync(StateHasChanged);
+
+    protected override void OnParametersSet()
+    {
+        int count = Math.Max(1, Times.Count);
+        step = count == 1 ? Width - Left - Right : (Width - Left - Right) / (double)(count - 1);
+        double highest = 0;
+        foreach (LineSeries series in Series)
+            foreach (double? value in series.Values)
+                if (value is double v && v > highest) highest = v;
+        max = NiceCeiling(highest);
+        labelEvery = Math.Max(1, (int)Math.Ceiling(count / Math.Max(3.0, (Width - Left - Right) / 70.0)));
+    }
+
+    /// <summary>A round upper limit (1, 2, 2.5, 5 times a power of ten) that is at least the highest value.</summary>
+    private static double NiceCeiling(double value)
+    {
+        if (value <= 0) return 1;
+        double magnitude = Math.Pow(10, Math.Floor(Math.Log10(value)));
+        foreach (double factor in new[] { 1, 2, 2.5, 4, 5, 8, 10 })
+            if (magnitude * factor >= value) return magnitude * factor;
+        return magnitude * 10;
+    }
+
+    private string FormatValue(double value) => Format(value);
+
+    private double X(int index) => Left + index * step;
+    private double Y(double value) => Top + PlotHeight - Math.Min(1, value / max) * PlotHeight;
+
+    private IEnumerable<string> Paths(LineSeries series)
+    {
+        var path = new System.Text.StringBuilder();
+        int points = 0;
+        for (int i = 0; i < series.Values.Count && i < Times.Count; i++)
+        {
+            if (series.Values[i] is not double v)
+            {
+                if (points > 0) yield return Finish(path, points, i - 1, series);
+                path.Clear();
+                points = 0;
+                continue;
+            }
+            path.Append(points == 0 ? 'M' : 'L').Append(F(X(i))).Append(' ').Append(F(Y(v))).Append(' ');
+            points++;
+        }
+        if (points > 0) yield return Finish(path, points, series.Values.Count - 1, series);
+    }
+
+    // A single point gets a short line, so that it shows.
+    private string Finish(System.Text.StringBuilder path, int points, int last, LineSeries series)
+    {
+        if (points == 1 && series.Values[last] is double v) path.Append('L').Append(F(X(last) + 3)).Append(' ').Append(F(Y(v)));
+        return path.ToString();
+    }
+
+    private static double? Latest(LineSeries series)
+    {
+        for (int i = series.Values.Count - 1; i >= 0; i--)
+            if (series.Values[i] is double v) return v;
+        return null;
+    }
+
+    private string Tip(int index)
+    {
+        var text = new System.Text.StringBuilder(Clock.Format(Times[index], "HH:mm:ss"));
+        foreach (LineSeries series in Series)
+            text.Append(" · ").Append(series.Name).Append(' ').Append(index < series.Values.Count && series.Values[index] is double v ? FormatValue(v) : "–");
+        return text.ToString();
+    }
+
+    private static string F(double value) => value.ToString("0.##", CultureInfo.InvariantCulture);
+
+    private static MarkupString Text(double x, double y, string anchor, string content) =>
+        new($"<text x=\"{F(x)}\" y=\"{F(y)}\" text-anchor=\"{anchor}\">{System.Net.WebUtility.HtmlEncode(content)}</text>");
+
+    public void Dispose() => Clock.Changed -= OnClockChanged;
+}

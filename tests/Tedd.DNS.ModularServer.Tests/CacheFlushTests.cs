@@ -116,6 +116,33 @@ public sealed class CacheFlushTests
         Assert.AreEqual(0, server.GetStatistics().CacheEntries);
     }
 
+    [TestMethod]
+    public async Task Server_CountsHitsAndRecordsMetrics_OnTheScriptForwardPath()
+    {
+        await using var upstream = new Upstream();
+        var io = new MemoryIoModule();
+        await io.SetConfigAsync(DnsConfigKeys.Upstreams, upstream.EndPoint.ToString());
+        Assert.IsTrue(await ModularDnsServer.InstallDefaultScriptAsync(io));
+        await using ModularDnsServer server = await StartAsync(io);
+        server.TakeMetricsSample();
+
+        for (int i = 0; i < 3; i++) Assert.AreEqual("10.5.5.5", AddressOf(await AskAsync(server, "metrics.example.org")));
+
+        ModularServerStatistics statistics = server.GetStatistics();
+        Assert.AreEqual(2, statistics.CacheHits);
+        Assert.AreEqual(1, statistics.CacheMisses);
+
+        DnsMetricsSample sample = server.TakeMetricsSample();
+        Assert.AreEqual(3, sample.Traffic.Lookups);
+        Assert.AreEqual(2, sample.Traffic.Hits);
+        Assert.AreEqual(1, sample.Traffic.Inserted);
+        Assert.AreEqual(1, sample.Traffic.Upstream.Count);
+        Assert.AreEqual(0, sample.Traffic.UpstreamFailures);
+        Assert.IsGreaterThan(0L, sample.Traffic.Upstream.MaxNanoseconds);
+        Assert.AreEqual(1, sample.CacheEntries);
+        Assert.HasCount(2, server.Metrics.GetSamples(DateTimeOffset.MinValue));
+    }
+
     private sealed class DelegateClient : IDnsClient
     {
         public ValueTask<int> QueryAsync(ReadOnlyMemory<byte> query, Memory<byte> responseBuffer, CancellationToken cancellationToken = default) =>

@@ -16,6 +16,11 @@
     </div>
     <div class="page-actions">
         <AuthorizeView Policy="@AppRoles.Admin">
+            @if (Host.Server is not null && !scope.IsRestricted)
+            {
+                <button type="button" class="btn btn-sm @(advanced ? "active" : "")" aria-pressed="@(advanced ? "true" : "false")" @onclick="ToggleAdvanced"
+                        title="Show the times of the outgoing requests and of the cache lookups, and the cache over time"><Icon Name="activity" /> Advanced</button>
+            }
             <a class="btn btn-sm" href="tools/cache" title="Remove all answers, or the answers of some names, from the DNS cache"><Icon Name="trash" /> Flush cache</a>
         </AuthorizeView>
         <div class="btn-group" role="group" aria-label="Time range">
@@ -57,6 +62,13 @@ else
             <StatTile Label="Percentage blocked" Value="@(data.BlockedPercent.ToString("0.0") + "%")" Note="@($"{data.Cached:N0} answers from the cache")" Icon="percent" Tone="tone-local" />
             <StatTile Label="Domains on lists" Value="@listDomains.ToString("N0")" Note="@($"{listCount:N0} lists · {ruleCount:N0} rules")" Icon="file" Tone="tone-ok" />
         </div>
+
+        @if (advanced && Host.Server is { } server && !scope.IsRestricted)
+        {
+            <AuthorizeView Policy="@AppRoles.Admin">
+                <MetricsPanel History="server.Metrics" Hours="hours" BucketMinutes="bucketMinutes" Version="lastLoad" />
+            </AuthorizeView>
+        }
 
         <section class="card">
             <div class="card-head">
@@ -151,7 +163,16 @@ else
     private int hours = 24, bucketMinutes = 10, listCount, ruleCount;
     private long listDomains;
     private long lastLoad;
-    private bool pending;
+    private bool pending, advanced;
+    private Timer? metricsTimer;
+
+    // The metrics history gets a sample every 10 seconds, also without new queries: the advanced view reads it again on that beat.
+    private void ToggleAdvanced()
+    {
+        advanced = !advanced;
+        metricsTimer?.Dispose();
+        metricsTimer = advanced ? new Timer(_ => _ = InvokeAsync(() => { lastLoad = Environment.TickCount64; StateHasChanged(); }), null, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10)) : null;
+    }
 
     protected override async Task OnInitializedAsync()
     {
@@ -228,5 +249,9 @@ else
 
     private static string CacheRatio(ModularServerStatistics s) => s.CacheHits + s.CacheMisses == 0 ? "0%" : (s.CacheHits * 100.0 / (s.CacheHits + s.CacheMisses)).ToString("0") + "%";
 
-    public void Dispose() => Log.Updated -= OnUpdated;
+    public void Dispose()
+    {
+        Log.Updated -= OnUpdated;
+        metricsTimer?.Dispose();
+    }
 }

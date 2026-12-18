@@ -1,0 +1,230 @@
+@using System.Globalization
+@using Tedd.DNS.Client
+@using Tedd.DNS.Modular
+
+@* The advanced view of the dashboard: the times of the outgoing requests and of the cache lookups, and the cache over time. *@
+@if (samples.Count == 0)
+{
+    <section class="card">
+        <div class="card-head"><h2>Advanced metrics</h2></div>
+        <div class="card-body">
+            <p class="muted" style="margin:0">
+                The DNS server takes a sample every @((int)History.Interval.TotalSeconds) seconds. The first sample comes soon after the start; the history is in memory and
+                keeps the last @((int)Math.Round(History.Capacity * History.Interval.TotalHours)) hours.
+            </p>
+        </div>
+    </section>
+}
+else
+{
+    <section class="card">
+        <div class="card-head">
+            <h2>Timing</h2>
+            <span class="card-sub">outgoing requests: to the upstream servers, or resolutions from the root servers · cache lookups: one in @DnsTrafficMetrics.LookupSampleRate timed</span>
+        </div>
+        <div class="table-wrap">
+            <table class="table metrics-table">
+                <thead><tr><th></th><th>Count</th><th>Result</th><th>Low</th><th>Average</th><th>p50</th><th>p90</th><th>p99</th><th>High</th></tr></thead>
+                <tbody>
+                    <tr>
+                        <td>Outgoing requests</td>
+                        <td>@totalUpstream.Count.ToString("N0")</td>
+                        <td>@upstreamFailures.ToString("N0") failed</td>
+                        <td>@Time(totalUpstream.MinNanoseconds, totalUpstream.Count)</td>
+                        <td>@Time(totalUpstream.AverageNanoseconds, totalUpstream.Count)</td>
+                        <td>@Time(totalUpstream.Percentile(0.5), totalUpstream.Count)</td>
+                        <td>@Time(totalUpstream.Percentile(0.9), totalUpstream.Count)</td>
+                        <td>@Time(totalUpstream.Percentile(0.99), totalUpstream.Count)</td>
+                        <td>@Time(totalUpstream.MaxNanoseconds, totalUpstream.Count)</td>
+                    </tr>
+                    <tr>
+                        <td>Cache lookups</td>
+                        <td>@lookups.ToString("N0")</td>
+                        <td>@(lookups == 0 ? "–" : (hits * 100.0 / lookups).ToString("0.0", CultureInfo.InvariantCulture) + "% hits")</td>
+                        <td>@Time(totalLookup.MinNanoseconds, totalLookup.Count)</td>
+                        <td>@Time(totalLookup.AverageNanoseconds, totalLookup.Count)</td>
+                        <td>@Time(totalLookup.Percentile(0.5), totalLookup.Count)</td>
+                        <td>@Time(totalLookup.Percentile(0.9), totalLookup.Count)</td>
+                        <td>@Time(totalLookup.Percentile(0.99), totalLookup.Count)</td>
+                        <td>@Time(totalLookup.MaxNanoseconds, totalLookup.Count)</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <div class="grid grid-2">
+        <section class="card">
+            <div class="card-head">
+                <h2>Outgoing request time</h2>
+                <span class="card-sub">@BucketText for each point</span>
+            </div>
+            <div class="card-body">
+                <LineChart Times="times" Series="upstreamSeries" Format="Milliseconds" Label="Outgoing request time" Width="560" />
+            </div>
+        </section>
+        <section class="card">
+            <div class="card-head">
+                <h2>Cache lookup time</h2>
+                <span class="card-sub">@BucketText for each point</span>
+            </div>
+            <div class="card-body">
+                <LineChart Times="times" Series="lookupSeries" Format="Microseconds" Label="Cache lookup time" Width="560" />
+            </div>
+        </section>
+    </div>
+
+    <div class="grid grid-3">
+        <section class="card">
+            <div class="card-head">
+                <h2>Cache size</h2>
+                <span class="card-sub">answers at the end of each point</span>
+            </div>
+            <div class="card-body">
+                <LineChart Times="times" Series="sizeSeries" Format="Count" Label="Cache size" Width="370" />
+            </div>
+        </section>
+        <section class="card">
+            <div class="card-head">
+                <h2>Domains in and out</h2>
+                <span class="card-sub">answers for each point</span>
+            </div>
+            <div class="card-body">
+                <LineChart Times="times" Series="changeSeries" Format="Count" Label="New, refreshed and expired answers" Width="370" />
+            </div>
+        </section>
+        <section class="card">
+            <div class="card-head">
+                <h2>Lookups</h2>
+                <span class="card-sub">lookups for each point</span>
+            </div>
+            <div class="card-body">
+                <LineChart Times="times" Series="lookupCountSeries" Format="Count" Label="Cached and not cached lookups" Width="370" />
+            </div>
+        </section>
+    </div>
+
+    <section class="card">
+        <div class="card-head"><h2>Cache in this time range</h2></div>
+        <div class="card-body">
+            <dl class="facts metrics-facts" style="margin:0">
+                <dt>Answers in the cache now</dt><dd>@lastEntries.ToString("N0")</dd>
+                <dt>New domains</dt><dd>@inserted.ToString("N0")</dd>
+                <dt>Replaced answers</dt><dd>@replaced.ToString("N0")</dd>
+                <dt>Expired and removed</dt><dd>@expired.ToString("N0")</dd>
+                <dt>Removed because the cache was full</dt><dd>@evicted.ToString("N0")</dd>
+                <dt>Background refreshes</dt><dd>@refreshes.ToString("N0")</dd>
+                <dt>Expired answers after an upstream failure</dt><dd>@staleAnswers.ToString("N0")</dd>
+                <dt>Emergency cache entries</dt><dd>@lastEmergency.ToString("N0")</dd>
+            </dl>
+        </div>
+    </section>
+}
+
+@code {
+    [Parameter, EditorRequired] public DnsMetricsHistory History { get; set; } = null!;
+    /// <summary>The time range in hours.</summary>
+    [Parameter] public int Hours { get; set; } = 24;
+    /// <summary>The length of one point in minutes.</summary>
+    [Parameter] public int BucketMinutes { get; set; } = 10;
+    /// <summary>Changes when the page loads its data again; the panel then reads the history again.</summary>
+    [Parameter] public long Version { get; set; }
+
+    private IReadOnlyList<DnsMetricsSample> samples = [];
+    private List<DateTimeOffset> times = [];
+    private List<LineSeries> upstreamSeries = [], lookupSeries = [], sizeSeries = [], changeSeries = [], lookupCountSeries = [];
+    private LatencySnapshot totalUpstream = LatencySnapshot.Empty, totalLookup = LatencySnapshot.Empty;
+    private long upstreamFailures, lookups, hits, inserted, replaced, expired, evicted, refreshes, staleAnswers;
+    private int lastEntries, lastEmergency;
+
+    private string BucketText => BucketMinutes == 1 ? "1 minute" : $"{BucketMinutes} minutes";
+
+    protected override void OnParametersSet()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset since = now.AddHours(-Hours);
+        samples = History.GetSamples(since);
+        if (samples.Count == 0) return;
+
+        totalUpstream = LatencySnapshot.Merge(samples.Select(s => s.Traffic.Upstream));
+        totalLookup = LatencySnapshot.Merge(samples.Select(s => s.Traffic.Lookup));
+        upstreamFailures = samples.Sum(s => s.Traffic.UpstreamFailures);
+        lookups = samples.Sum(s => s.Traffic.Lookups);
+        hits = samples.Sum(s => s.Traffic.Hits);
+        inserted = samples.Sum(s => s.Traffic.Inserted);
+        replaced = samples.Sum(s => s.Traffic.Replaced);
+        expired = samples.Sum(s => s.Traffic.Expired);
+        evicted = samples.Sum(s => s.Traffic.Evicted);
+        refreshes = samples.Sum(s => s.Traffic.Refreshes);
+        staleAnswers = samples.Sum(s => s.Traffic.StaleAnswers);
+        lastEntries = samples[^1].CacheEntries;
+        lastEmergency = samples[^1].EmergencyEntries;
+
+        // Points of BucketMinutes, aligned to the clock; the history starts at the oldest sample, not before.
+        long bucketTicks = TimeSpan.FromMinutes(Math.Max(1, BucketMinutes)).Ticks;
+        DateTimeOffset first = samples[0].End;
+        long startTicks = Math.Max(since.UtcTicks, first.UtcTicks - bucketTicks) / bucketTicks * bucketTicks;
+        int count = (int)((now.UtcTicks - startTicks) / bucketTicks) + 1;
+        var groups = new List<DnsMetricsSample>[count];
+        for (int i = 0; i < count; i++) groups[i] = [];
+        foreach (DnsMetricsSample sample in samples)
+        {
+            int index = (int)((sample.End.UtcTicks - 1 - startTicks) / bucketTicks);
+            if (index >= 0 && index < count) groups[index].Add(sample);
+        }
+
+        times = [.. Enumerable.Range(0, count).Select(i => new DateTimeOffset(startTicks + (i + 1) * bucketTicks, TimeSpan.Zero))];
+        var upstream = groups.Select(g => g.Count == 0 ? null : LatencySnapshot.Merge(g.Select(s => s.Traffic.Upstream))).ToList();
+        var lookup = groups.Select(g => g.Count == 0 ? null : LatencySnapshot.Merge(g.Select(s => s.Traffic.Lookup))).ToList();
+
+        upstreamSeries =
+        [
+            new("Low", "var(--ok)", Latency(upstream, s => s.MinNanoseconds)),
+            new("Average", "var(--cached)", Latency(upstream, s => s.AverageNanoseconds)),
+            new("p90", "var(--local)", Latency(upstream, s => s.Percentile(0.9))),
+            new("High", "var(--blocked)", Latency(upstream, s => s.MaxNanoseconds)),
+        ];
+        lookupSeries =
+        [
+            new("Low", "var(--ok)", Latency(lookup, s => s.MinNanoseconds)),
+            new("Average", "var(--cached)", Latency(lookup, s => s.AverageNanoseconds)),
+            new("p90", "var(--local)", Latency(lookup, s => s.Percentile(0.9))),
+            new("High", "var(--blocked)", Latency(lookup, s => s.MaxNanoseconds)),
+        ];
+        sizeSeries =
+        [
+            new("Answers", "var(--violet)", groups.Select(g => g.Count == 0 ? (double?)null : g[^1].CacheEntries).ToList()),
+        ];
+        changeSeries =
+        [
+            new("New", "var(--ok)", Sum(groups, t => t.Inserted)),
+            new("Refreshed or replaced", "var(--cached)", Sum(groups, t => t.Replaced)),
+            new("Expired", "var(--local)", Sum(groups, t => t.Expired)),
+            new("Evicted", "var(--blocked)", Sum(groups, t => t.Evicted)),
+        ];
+        lookupCountSeries =
+        [
+            new("From the cache", "var(--cached)", Sum(groups, t => t.Hits)),
+            new("Not in the cache", "var(--ok)", Sum(groups, t => t.Lookups - t.Hits)),
+        ];
+    }
+
+    private static List<double?> Latency(List<LatencySnapshot?> points, Func<LatencySnapshot, double> value) =>
+        [.. points.Select(p => p is { Count: > 0 } s ? value(s) : (double?)null)];
+
+    private static List<double?> Sum(List<DnsMetricsSample>[] groups, Func<DnsTrafficInterval, long> value) =>
+        [.. groups.Select(g => g.Count == 0 ? (double?)null : g.Sum(s => value(s.Traffic)))];
+
+    /// <summary>A time in nanoseconds as µs or ms.</summary>
+    private static string Time(double nanoseconds, long count)
+    {
+        if (count == 0) return "–";
+        return nanoseconds < 1_000_000 ? Microseconds(nanoseconds) : Milliseconds(nanoseconds);
+    }
+
+    private static string Milliseconds(double nanoseconds) => (nanoseconds / 1_000_000).ToString(nanoseconds < 10_000_000 ? "0.00" : "0.0", CultureInfo.InvariantCulture) + " ms";
+
+    private static string Microseconds(double nanoseconds) => (nanoseconds / 1_000).ToString(nanoseconds < 10_000 ? "0.00" : "0.0", CultureInfo.InvariantCulture) + " µs";
+
+    private static string Count(double value) => value.ToString(value < 10 && value != Math.Floor(value) ? "0.#" : "N0", CultureInfo.CurrentCulture);
+}
