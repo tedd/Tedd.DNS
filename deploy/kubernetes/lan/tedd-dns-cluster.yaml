@@ -1,0 +1,62 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tedd-dns-web
+  namespace: tedd-dns
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: tedd-dns-web}
+  template:
+    metadata:
+      labels: {app: tedd-dns-web}
+    spec:
+      containers:
+        - name: web
+          image: ghcr.io/tedd/tedd-dns:latest
+          env:
+            - {name: TEDD_DNS_MODULE, value: sqlserver}
+            - name: TEDD_DNS_CONFIG
+              valueFrom:
+                secretKeyRef: {name: tedd-dns-storage, key: connection}
+            - name: TEDD_DNS_SETUP_KEY
+              valueFrom:
+                secretKeyRef: {name: tedd-dns-setup, key: key}
+            - {name: Dns__Listen, value: '*:1053'}
+            - name: Dns__NodeName
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+          ports:
+            - {name: dns-tcp, containerPort: 1053, protocol: TCP}
+            - {name: dns-udp, containerPort: 1053, protocol: UDP}
+            - {name: http, containerPort: 5380, protocol: TCP}
+          startupProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket: {port: dns-tcp}
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1654
+        runAsGroup: 1654
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tedd-dns-web
+  namespace: tedd-dns
+spec:
+  selector: {app: tedd-dns-web}
+  ports:
+    - {name: http, port: 5380, targetPort: http, protocol: TCP}
