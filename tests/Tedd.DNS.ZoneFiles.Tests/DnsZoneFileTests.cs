@@ -332,4 +332,27 @@ public sealed class DnsZoneFileTests
         Assert.ThrowsExactly<DnsFormatException>(() => DnsRecordData.Parse(DnsRecordType.SOA, "ns hm 1h 60 60 60 60", origin), "The serial number has no unit.");
         Assert.AreEqual("mail. 3600 IN MX 10 mx.", Line(DnsRecord.Parse("mail IN MX 10 mx")));
     }
+
+    [TestMethod]
+    public void ParseZone_WithoutOrigin_DiscoversOriginFromSoaAndParsesAllRecords()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("$ORIGIN probe.example.");
+        sb.AppendLine("$TTL 300");
+        sb.AppendLine("@ IN SOA ns1.probe.example. admin.probe.example. 1 3600 600 86400 60");
+        sb.AppendLine("@ IN NS ns1.probe.example.");
+        for (int i = 0; i < 500; i++)
+            sb.AppendLine($"h{i} IN A 192.0.2.{i % 250 + 1}");
+
+        DnsZoneFile zone = DnsZoneFile.ParseZone(sb.ToString());
+        AssertNoErrors(zone);
+        Assert.AreEqual(DnsName.Parse("probe.example"), zone.Origin);
+        Assert.AreEqual(DnsZoneNameSource.File, zone.NameSource);
+        Assert.HasCount(502, zone.Records);
+        Assert.AreEqual("h499.probe.example.", zone.Records[^1].Name.ToString(true));
+
+        // Zone without SOA or origin still fails cleanly.
+        DnsZoneFile missingSoa = DnsZoneFile.ParseZone("www IN A 192.0.2.1\n");
+        Assert.IsFalse(missingSoa.Success);
+    }
 }

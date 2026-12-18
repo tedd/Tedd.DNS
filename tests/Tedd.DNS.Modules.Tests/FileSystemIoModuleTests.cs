@@ -406,4 +406,32 @@ public sealed class FileSystemIoModuleTests : IoModuleContractTests
         Assert.AreEqual("live", await module.GetValueAsync("store", "keep", Cancellation));
         Assert.IsNull(await module.GetValueAsync("store", "k", Cancellation));
     }
+
+    [TestMethod]
+    public async Task Lists_StreamedCountAndParse_HandlesBomCrLfAndLargeFiles()
+    {
+        IDnsIoModule module = await OpenAsync();
+        string listsDir = PathOf("lists");
+        Directory.CreateDirectory(listsDir);
+
+        // BOM-only file has 0 lines.
+        await File.WriteAllBytesAsync(Path.Combine(listsDir, "bomonly.txt"), [0xEF, 0xBB, 0xBF], Cancellation);
+        Assert.AreEqual(0L, await module.GetListCountAsync("bomonly", Cancellation));
+        Assert.IsEmpty(await module.GetListAsync("bomonly", Cancellation));
+
+        // BOM + CRLF + no trailing LF.
+        byte[] bomCrLf = [0xEF, 0xBB, 0xBF, .. System.Text.Encoding.UTF8.GetBytes("alpha\r\nbeta\r\ngamma")];
+        await File.WriteAllBytesAsync(Path.Combine(listsDir, "bomcrlf.txt"), bomCrLf, Cancellation);
+        Assert.AreEqual(3L, await module.GetListCountAsync("bomcrlf", Cancellation));
+        CollectionAssert.AreEqual(new[] { "alpha", "beta", "gamma" }, (await module.GetListAsync("bomcrlf", Cancellation)).Select(e => e.Value).ToArray());
+
+        // Large multi-chunk file (> 128 KB, > 5,000 lines).
+        string[] many = [.. Enumerable.Range(0, 6_000).Select(i => $"sub{i}.host-{i}.blocklist.example.com")];
+        await module.ReplaceListAsync("large", many, Cancellation);
+        Assert.AreEqual(6_000L, await module.GetListCountAsync("large", Cancellation));
+        IReadOnlyList<ListEntry> read = await module.GetListAsync("large", Cancellation);
+        Assert.HasCount(6_000, read);
+        Assert.AreEqual(many[0], read[0].Value);
+        Assert.AreEqual(many[^1], read[^1].Value);
+    }
 }

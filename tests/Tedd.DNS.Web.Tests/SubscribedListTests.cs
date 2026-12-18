@@ -343,6 +343,33 @@ public sealed class SubscribedListTests
         (remove, add) = SubscribedListService.Delta([new(1, "a"), new(2, "b")], ["b", "a"]);
         Assert.IsEmpty(remove);
         Assert.IsEmpty(add);
+
+        // Duplicate unwanted entries and triple-duplicate wanted entries.
+        (remove, add) = SubscribedListService.Delta(
+            [new(1, "gone"), new(2, "gone"), new(3, "dup"), new(4, "dup"), new(5, "dup")],
+            ["dup", "dup", "fresh"]);
+        CollectionAssert.AreEquivalent(new[] { "gone", "dup" }, remove);
+        CollectionAssert.AreEquivalent(new[] { "dup", "fresh" }, add);
+    }
+
+    [TestMethod]
+    public async Task SearchAsync_PrefersMostSpecificDomainMatch()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        var clock = new TestClock();
+        SubscribedListService listService = Service(host, clock);
+        SubscribedList list = await AddAsync(host, new SubscribedList { Address = "memory-specific", Kind = ListKind.Block, Format = ListFormat.Domains });
+        await host.Io.ReplaceListAsync(list.StoreName, ["example.com", "sub.example.com", "other.org"]);
+
+        List<(SubscribedList List, string Match)> hits = await listService.SearchAsync("a.sub.example.com");
+        Assert.HasCount(1, hits);
+        Assert.AreEqual("sub.example.com", hits[0].Match);
+
+        List<(SubscribedList List, string Match)> parentHits = await listService.SearchAsync("b.example.com");
+        Assert.HasCount(1, parentHits);
+        Assert.AreEqual("example.com", parentHits[0].Match);
+
+        Assert.IsEmpty(await listService.SearchAsync("notlisted.net"));
     }
 
     [TestMethod]

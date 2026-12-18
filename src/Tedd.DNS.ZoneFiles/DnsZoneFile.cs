@@ -210,7 +210,7 @@ public sealed class DnsZoneFile
         if (origin is null)
         {
             // The file names the zone if it has an $ORIGIN line before the SOA record, or a complete name in the SOA record.
-            var probe = new DnsZoneFile(default, defaultTtl, path, DnsZoneNameSource.None);
+            var probe = new DnsZoneFile(default, defaultTtl, path, DnsZoneNameSource.None) { _stopAtSoa = true };
             if (path is not null) probe._stamps.Add(stamp);
             probe.Read(text);
             if (probe.Soa is { Name.IsRoot: false } soa) (origin, source) = (soa.Name.ToLowerInvariant(), DnsZoneNameSource.File);
@@ -294,10 +294,12 @@ public sealed class DnsZoneFile
         return false;
     }
 
+    private bool _stopAtSoa;
+
     /// <summary>Splits the text into entries (a line, or the lines that parentheses join) and parses each one.</summary>
     private void Read(string text)
     {
-        if (text.Length > 256) _records.EnsureCapacity(_records.Count + Math.Min(text.Length / 40, 65536));
+        if (!_stopAtSoa && text.Length > 256) _records.EnsureCapacity(_records.Count + Math.Min(text.Length / 40, 65536));
         ReadOnlySpan<char> span = text.AsSpan();
         int len = span.Length;
         int position = text.StartsWith('﻿') ? 1 : 0, line = 1;
@@ -381,6 +383,7 @@ public sealed class DnsZoneFile
             {
                 _entryLine = startLine;
                 ReadEntry(span.Slice(start, Math.Min(position, len) - start));
+                if (_stopAtSoa && Soa is not null) return;
             }
             catch (Exception e) when (e is FormatException or ArgumentException or OverflowException)
             {

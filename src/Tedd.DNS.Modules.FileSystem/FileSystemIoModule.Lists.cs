@@ -1,3 +1,4 @@
+using System.Buffers;
 using Tedd.DNS.Modular;
 
 namespace Tedd.DNS.Modules.FileSystem;
@@ -29,13 +30,58 @@ public sealed partial class FileSystemIoModule
         return entries;
     }
 
-    /// <summary>Counts the lines of the list file.</summary>
+    /// <summary>Counts the lines of the list file by streaming in pooled chunks without loading the whole file.</summary>
     public async ValueTask<long> GetListCountAsync(string store, CancellationToken cancellationToken = default)
     {
         DnsStoreNames.Validate(store);
-        ReadOnlySpan<byte> content = WithoutByteOrderMark(await FileIo.ReadAsync(StorePath(ListsDirectory, store, ListExtension), cancellationToken).ConfigureAwait(false));
-        if (content.IsEmpty) return 0;
-        return content.Count((byte)'\n') + (content[^1] == '\n' ? 0 : 1);
+        string path = StorePath(ListsDirectory, store, ListExtension);
+        if (!File.Exists(path)) return 0;
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            await using FileStream stream = new(path, new FileStreamOptions
+            {
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.ReadWrite | FileShare.Delete,
+                Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
+            });
+            long newlines = 0;
+            bool anyBytes = false;
+            byte lastByte = 0;
+            bool firstChunk = true;
+            while (true)
+            {
+                int read = await stream.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+                if (read == 0) break;
+                ReadOnlySpan<byte> span = buffer.AsSpan(0, read);
+                if (firstChunk)
+                {
+                    firstChunk = false;
+                    if (span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+                        span = span[3..];
+                }
+                if (span.IsEmpty) continue;
+                anyBytes = true;
+                newlines += span.Count((byte)'\n');
+                lastByte = span[^1];
+            }
+            if (!anyBytes) return 0;
+            return newlines + (lastByte == (byte)'\n' ? 0 : 1);
+        }
+        catch (FileNotFoundException)
+        {
+            return 0;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return 0;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     /// <summary>Appends the values to the list file in one write.</summary>
@@ -128,18 +174,20 @@ public sealed partial class FileSystemIoModule
         return content;
     }
 
-    /// <summary>Splits the content at line feeds. A carriage return before a line feed is not a part of the value.</summary>
+    /// <summary>Splits the UTF-8 content at line feeds without allocating a single full-file UTF-16 string.</summary>
     private static List<string> ParseLines(byte[]? content)
     {
-        List<string> lines = [];
-        string text = Utf8.GetString(WithoutByteOrderMark(content));
+        ReadOnlySpan<byte> span = WithoutByteOrderMark(content);
+        if (span.IsEmpty) return [];
+        int estimatedLines = span.Count((byte)'\n') + (span[^1] == (byte)'\n' ? 0 : 1);
+        List<string> lines = new(estimatedLines);
         int start = 0;
-        while (start < text.Length)
+        while (start < span.Length)
         {
-            int end = text.IndexOf('\n', start);
-            if (end < 0) end = text.Length;
-            int stop = end > start && text[end - 1] == '\r' ? end - 1 : end;
-            lines.Add(text[start..stop]);
+            int relEnd = span[start..].IndexOf((byte)'\n');
+            int end = relEnd < 0 ? span.Length : start + relEnd;
+            int stop = end > start && span[end - 1] == (byte)'\r' ? end - 1 : end;
+            lines.Add(stop == start ? "" : Utf8.GetString(span.Slice(start, stop - start)));
             start = end + 1;
         }
         return lines;

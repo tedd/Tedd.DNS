@@ -197,17 +197,34 @@ public sealed class SubscribedListService(IDnsIoModule io, DnsData data, Setting
     /// </summary>
     public static (List<string> Remove, List<string> Add) Delta(IReadOnlyList<ListEntry> stored, IReadOnlyList<string> wanted)
     {
-        var wantedSet = new HashSet<string>(wanted, StringComparer.Ordinal);
-        var kept = new HashSet<string>(StringComparer.Ordinal);
-        var removed = new HashSet<string>(StringComparer.Ordinal);
-        foreach (ListEntry entry in stored)
+        // State per wanted key: 0 = not seen in stored, 1 = seen once (keep), 2 = seen 2+ times (remove & re-add once).
+        var state = new Dictionary<string, byte>(wanted.Count, StringComparer.Ordinal);
+        for (int i = 0; i < wanted.Count; i++) state[wanted[i]] = 0;
+
+        HashSet<string>? removed = null;
+        for (int i = 0; i < stored.Count; i++)
         {
-            if (!wantedSet.Contains(entry.Value) || !kept.Add(entry.Value)) removed.Add(entry.Value);
+            string value = stored[i].Value;
+            if (!state.TryGetValue(value, out byte s))
+            {
+                (removed ??= new HashSet<string>(StringComparer.Ordinal)).Add(value);
+            }
+            else if (s == 0)
+            {
+                state[value] = 1;
+            }
+            else if (s == 1)
+            {
+                state[value] = 2;
+                (removed ??= new HashSet<string>(StringComparer.Ordinal)).Add(value);
+            }
         }
+
         var add = new List<string>();
-        foreach (string value in wantedSet)
-            if (!kept.Contains(value) || removed.Contains(value)) add.Add(value);
-        return ([.. removed], add);
+        foreach (KeyValuePair<string, byte> pair in state)
+            if (pair.Value != 1) add.Add(pair.Key);
+
+        return (removed is null ? [] : [.. removed], add);
     }
 
     private enum Outcome
@@ -454,16 +471,43 @@ public sealed class SubscribedListService(IDnsIoModule io, DnsData data, Setting
         for (string? current = domain; current is not null; current = current.IndexOf('.') is var dot and >= 0 ? current[(dot + 1)..] : null) candidates.Add(current);
         foreach (SubscribedList list in await data.Lists.GetAllAsync(cancellationToken))
         {
-            IEnumerable<string> entries = (await io.GetListAsync(list.StoreName, cancellationToken)).Select(e => e.Value);
+            IReadOnlyList<ListEntry> rawEntries = await io.GetListAsync(list.StoreName, cancellationToken);
             string? match = list.Format switch
             {
-                ListFormat.Wildcard => new DnsWildcardSet(entries).FindMatch(domain),
-                ListFormat.Regex => entries.FirstOrDefault(pattern => IsRegexMatch(pattern, domain)),
-                _ => entries.ToHashSet(StringComparer.OrdinalIgnoreCase) is var values ? candidates.FirstOrDefault(values.Contains) : null,
+                ListFormat.Wildcard => new DnsWildcardSet(rawEntries.Select(static e => e.Value)).FindMatch(domain),
+                ListFormat.Regex => FindRegexMatch(rawEntries, domain),
+                _ => FindMostSpecificDomainMatch(rawEntries, candidates),
             };
             if (match is not null) result.Add((list, match));
         }
         return result;
+    }
+
+    private static string? FindMostSpecificDomainMatch(IReadOnlyList<ListEntry> entries, List<string> candidates)
+    {
+        int bestIndex = int.MaxValue;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            string value = entries[i].Value;
+            int limit = Math.Min(bestIndex, candidates.Count);
+            for (int c = 0; c < limit; c++)
+            {
+                if (string.Equals(value, candidates[c], StringComparison.OrdinalIgnoreCase))
+                {
+                    bestIndex = c;
+                    if (bestIndex == 0) return candidates[0];
+                    break;
+                }
+            }
+        }
+        return bestIndex < candidates.Count ? candidates[bestIndex] : null;
+    }
+
+    private static string? FindRegexMatch(IReadOnlyList<ListEntry> entries, string domain)
+    {
+        for (int i = 0; i < entries.Count; i++)
+            if (IsRegexMatch(entries[i].Value, domain)) return entries[i].Value;
+        return null;
     }
 
     /// <summary>
