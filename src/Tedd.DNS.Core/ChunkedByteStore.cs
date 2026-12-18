@@ -28,6 +28,9 @@ public readonly struct ChunkHandle : IEquatable<ChunkHandle>
     /// <summary>True for the default value, which never refers to an entry.</summary>
     public bool IsDefault => Generation == 0;
 
+    /// <summary>The underlying slot index of this handle.</summary>
+    public int SlotIndex => Slot;
+
     public bool Equals(ChunkHandle other) => Slot == other.Slot && Generation == other.Generation;
     public override bool Equals(object? obj) => obj is ChunkHandle other && Equals(other);
     public override int GetHashCode() => HashCode.Combine(Slot, Generation);
@@ -423,6 +426,30 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
         }
     }
 
+    /// <summary>
+    /// Removes the entry at <paramref name="slot"/> directly without a generation check. Intended for callers that
+    /// maintain an exclusive index over live slots (such as a lock-guarded hash table). Thread-safe.
+    /// </summary>
+    public bool RemoveBySlot(int slot)
+    {
+        _lock?.Enter();
+        try
+        {
+            if ((uint)slot >= (uint)_slotHighWater) return false;
+            ref Slot s = ref _slots[slot];
+            if (s.Length == FreeMarker) return false;
+            ReleaseBytes(ref s);
+            ReleaseSlot(slot);
+            _count--;
+            _version++;
+            return true;
+        }
+        finally
+        {
+            _lock?.Exit();
+        }
+    }
+
     /// <summary>Removes all entries and returns all standard chunks to <see cref="Pool"/>. Thread-safe.</summary>
     public void Clear()
     {
@@ -615,6 +642,129 @@ public sealed class ChunkedByteStore : IEnumerable<ChunkHandle>, IDisposable
             throw new SynchronizationLockException("GetMutableSpan requires holding EnterWriteLock().");
         ref Slot s = ref GetSlot(handle);
         return s.Length == 0 ? default : new Span<byte>(_chunks[s.Chunk].Buffer, s.Offset, s.Length);
+    }
+
+    /// <summary>
+    /// Attempts to return a mutable span to the entry's bytes. Returns false if the handle is default or stale.
+    /// Caller MUST hold <see cref="EnterWriteLock"/> (or external synchronization) for the lifetime of the span.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryGetMutableSpan(ChunkHandle handle, out Span<byte> data)
+    {
+        if (_lock is not null && (!_lock.IsHeldByCurrentThread || !_writeHeld))
+            throw new SynchronizationLockException("TryGetMutableSpan requires holding EnterWriteLock().");
+        if (!IsLive(handle))
+        {
+            data = default;
+            return false;
+        }
+        ref Slot s = ref _slots[handle.Slot];
+        data = s.Length == 0 ? default : new Span<byte>(_chunks[s.Chunk].Buffer, s.Offset, s.Length);
+        return true;
+    }
+
+    /// <summary>
+    /// Returns a zero-copy span to the entry at <paramref name="slot"/> without a generation check.
+    /// Caller MUST guarantee the slot is live and hold <see cref="EnterReadLock"/> (or external synchronization).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public ReadOnlySpan<byte> GetSpanBySlot(int slot)
+    {
+        ref Slot s = ref _slots[slot];
+        return s.Length == 0 ? default : new ReadOnlySpan<byte>(_chunks[s.Chunk].Buffer, s.Offset, s.Length);
+    }
+
+    /// <summary>
+    /// Returns a mutable span to the entry at <paramref name="slot"/> without a generation check.
+    /// Caller MUST guarantee the slot is live and hold <see cref="EnterWriteLock"/> (or external synchronization).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Span<byte> GetMutableSpanBySlot(int slot)
+    {
+        if (_lock is not null && (!_lock.IsHeldByCurrentThread || !_writeHeld))
+            throw new SynchronizationLockException("GetMutableSpanBySlot requires holding EnterWriteLock().");
+        ref Slot s = ref _slots[slot];
+        return s.Length == 0 ? default : new Span<byte>(_chunks[s.Chunk].Buffer, s.Offset, s.Length);
+    }
+
+    /// <summary>
+    /// Returns the live <see cref="ChunkHandle"/> for <paramref name="slot"/>.
+    /// Caller MUST guarantee the slot is live and hold synchronization.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public ChunkHandle GetHandleBySlot(int slot)
+    {
+        ref Slot s = ref _slots[slot];
+        return new ChunkHandle(slot, s.Generation);
+    }
+
+    /// <summary>
+    /// Best-effort lock-free read of the leading <typeparamref name="T"/> header of the entry at <paramref name="slot"/>,
+    /// along with its observed <see cref="ChunkHandle"/>, for heuristic pre-scans (e.g. TTL expiry).
+    /// Callers must re-verify under lock before mutating.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryPeekPrefixUnsynchronized<T>(int slot, out T value, out ChunkHandle handle) where T : unmanaged
+    {
+        Slot[] slots = Volatile.Read(ref _slots);
+        uint slotIdx = (uint)slot;
+        if (slotIdx >= (uint)slots.Length)
+        {
+            value = default;
+            handle = default;
+            return false;
+        }
+        Slot s = slots[slotIdx];
+        int prefixSize = Unsafe.SizeOf<T>();
+        if (s.Generation == 0 || s.Length < prefixSize || s.Chunk == NoChunk)
+        {
+            value = default;
+            handle = default;
+            return false;
+        }
+        Chunk[] chunks = Volatile.Read(ref _chunks);
+        uint chunkIdx = (uint)s.Chunk;
+        if (chunkIdx >= (uint)chunks.Length)
+        {
+            value = default;
+            handle = default;
+            return false;
+        }
+        byte[]? buf = Volatile.Read(ref chunks[chunkIdx].Buffer);
+        int offset = s.Offset;
+        if (buf is null || offset < 0 || (ulong)(uint)offset + (ulong)(uint)prefixSize > (ulong)(uint)buf.Length)
+        {
+            value = default;
+            handle = default;
+            return false;
+        }
+        value = Unsafe.ReadUnaligned<T>(ref buf[offset]);
+        handle = new ChunkHandle(slot, s.Generation);
+        return true;
+    }
+
+    /// <summary>
+    /// Best-effort lock-free scan of the leading <typeparamref name="T"/> header of all live entries for heuristic
+    /// passes (e.g. popularity threshold). Takes no locks; inaccuracies from concurrent mutations are benign.
+    /// </summary>
+    public void ScanPrefixUnsynchronized<T, TState>(TState state, Action<T, TState> visitor) where T : unmanaged
+    {
+        Slot[] slots = Volatile.Read(ref _slots);
+        int hw = Math.Min(Volatile.Read(ref _slotHighWater), slots.Length);
+        Chunk[] chunks = Volatile.Read(ref _chunks);
+        int prefixSize = Unsafe.SizeOf<T>();
+
+        for (int i = 0; i < hw; i++)
+        {
+            Slot s = slots[i];
+            if (s.Length < prefixSize || s.Chunk == NoChunk) continue;
+            uint chunkIdx = (uint)s.Chunk;
+            if (chunkIdx >= (uint)chunks.Length) continue;
+            byte[]? buf = Volatile.Read(ref chunks[chunkIdx].Buffer);
+            int offset = s.Offset;
+            if (buf is null || offset < 0 || (ulong)(uint)offset + (ulong)(uint)prefixSize > (ulong)(uint)buf.Length) continue;
+            visitor(Unsafe.ReadUnaligned<T>(ref buf[offset]), state);
+        }
     }
 
     /// <summary>

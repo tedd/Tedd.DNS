@@ -78,8 +78,8 @@ public readonly record struct DnsCachedResponse(byte[] Key, byte[] Response, lon
 /// </summary>
 /// <remarks>
 /// <para>
-/// Entries are kept in sharded open-addressed hash tables backed by <see cref="ChunkedStructStore{T}"/> (32-byte
-/// unmanaged entry metadata) and <see cref="ChunkedByteStore"/> (keys, responses, and TTL offsets), sharing pooled
+/// Entries are kept in sharded open-addressed hash tables (8-byte buckets) backed by <see cref="ChunkedByteStore"/>
+/// (inline 24-byte unmanaged entry metadata, keys, responses, and TTL offsets) sharing pooled
 /// <see cref="ByteChunkPool"/> arrays. Millions of cached responses occupy only a small constant number of managed
 /// arrays with zero per-entry heap objects or GC references.
 /// </para>
@@ -92,19 +92,19 @@ public readonly record struct DnsCachedResponse(byte[] Key, byte[] Response, lon
 /// </remarks>
 public sealed class CachingDnsClient : IDnsClient
 {
-    private const int BlobHeaderSize = 4; // ushort keyLength + ushort responseLength
-    private const uint UsesMask = 0x1FFF_FFFFu;      // Low 29 bits: saturating use count (up to 536M)
-    private const uint SavedCountedBit = 0x2000_0000u; // Bit 29: whether metrics.CountSaved was already recorded
-    private const int OriginShift = 30;               // Bits 30..31: CacheRefreshReason (0..3)
+    private const int EntryMetaSize = 24;                  // Unsafe.SizeOf<EntryMeta>()
+    private const int BlobHeaderSize = EntryMetaSize + 4;  // 24-byte EntryMeta + ushort keyLength + ushort responseLength
+    private const uint UsesMask = 0x1FFF_FFFFu;            // Low 29 bits: saturating use count (up to 536M)
+    private const uint SavedCountedBit = 0x2000_0000u;     // Bit 29: whether metrics.CountSaved was already recorded
+    private const int OriginShift = 30;                    // Bits 30..31: CacheRefreshReason (0..3)
 
     /// <summary>
-    /// Compact 32-byte unmanaged entry metadata stored in <see cref="ChunkedStructStore{T}"/> (16-byte aligned,
-    /// zero GC references). All accesses are serialized by the owning <see cref="Shard.Lock"/>.
+    /// Compact 24-byte unmanaged entry metadata stored inline at the start of each <see cref="ChunkedByteStore"/> blob
+    /// (zero GC references). All accesses are serialized by the owning <see cref="Shard.Lock"/>.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     private struct EntryMeta
     {
-        public ChunkHandle Blob;
         public long StoredAt;
         public int TtlMs;                // ExpiresAt = StoredAt + (long)TtlMs
         public int NextRefreshOffsetMs;  // int.MaxValue = refresh in flight; else NextRefreshAt = StoredAt + NextRefreshOffsetMs
@@ -134,22 +134,20 @@ public sealed class CachingDnsClient : IDnsClient
     private struct Bucket
     {
         public uint Hash; // 0 means empty.
-        public ChunkHandle<EntryMeta> Handle;
+        public int Slot;  // Direct slot index into Shard.Blobs (live while in Buckets).
     }
 
-    /// <summary>One lock-striped partition of the cache. Uses <see cref="Lock"/> and unsynchronized chunk stores.</summary>
+    /// <summary>One lock-striped partition of the cache. Uses <see cref="Lock"/> and an unsynchronized chunk store.</summary>
     private sealed class Shard
     {
         public readonly Lock Lock = new();
-        public readonly ChunkedStructStore<EntryMeta> Structs;
         public readonly ChunkedByteStore Blobs;
         public Bucket[] Buckets = [];
         public int Count;
-        public List<ChunkHandle<EntryMeta>>? Changes;
+        public List<ChunkHandle>? Changes;
 
-        public Shard(ByteChunkPool structPool, ByteChunkPool blobPool)
+        public Shard(ByteChunkPool blobPool)
         {
-            Structs = new ChunkedStructStore<EntryMeta>(structPool, synchronized: false);
             Blobs = new ChunkedByteStore(blobPool, synchronized: false);
         }
 
@@ -167,9 +165,8 @@ public sealed class CachingDnsClient : IDnsClient
                 if (bh == 0) return -1;
                 if (bh == hash)
                 {
-                    ref readonly EntryMeta meta = ref Structs.GetRef(buckets[idx].Handle);
-                    ReadOnlySpan<byte> blob = Blobs.GetSpan(meta.Blob);
-                    int keyLen = Unsafe.ReadUnaligned<ushort>(ref MemoryMarshal.GetReference(blob));
+                    ReadOnlySpan<byte> blob = Blobs.GetSpanBySlot(buckets[idx].Slot);
+                    int keyLen = ReadBlobKeyLength(blob);
                     if (keyLen == key.Length && blob.Slice(BlobHeaderSize, keyLen).SequenceEqual(key))
                         return idx;
                 }
@@ -177,14 +174,14 @@ public sealed class CachingDnsClient : IDnsClient
             }
         }
 
-        public void InsertBucket(uint hash, ChunkHandle<EntryMeta> handle)
+        public void InsertBucket(uint hash, int slot)
         {
             if (Buckets.Length == 0 || (Count + 1) * 10 >= Buckets.Length * 7)
                 GrowBuckets();
             int mask = Buckets.Length - 1;
             int idx = (int)hash & mask;
             while (Buckets[idx].Hash != 0) idx = (idx + 1) & mask;
-            Buckets[idx] = new Bucket { Hash = hash, Handle = handle };
+            Buckets[idx] = new Bucket { Hash = hash, Slot = slot };
             Count++;
         }
 
@@ -211,19 +208,15 @@ public sealed class CachingDnsClient : IDnsClient
 
         public void RemoveEntryAt(int bucketIndex)
         {
-            ChunkHandle<EntryMeta> handle = Buckets[bucketIndex].Handle;
-            ChunkHandle blob = Structs.GetRef(handle).Blob;
+            int slot = Buckets[bucketIndex].Slot;
             RemoveBucketAt(bucketIndex);
-            Structs.Remove(handle);
-            Blobs.Remove(blob);
+            Blobs.RemoveBySlot(slot);
         }
 
         public void ClearAndRelease()
         {
             Buckets = [];
             Count = 0;
-            Structs.Clear();
-            Structs.TrimExcess();
             Blobs.Clear();
             Blobs.TrimExcess();
             if (Changes is not null)
@@ -238,11 +231,6 @@ public sealed class CachingDnsClient : IDnsClient
             long blobAlloc = Blobs.AllocatedBytes;
             if (blobAlloc > 0 && Blobs.DeadBytes * 4 >= blobAlloc)
                 Blobs.Compact(0.25);
-            // Fixed-size structs reuse freed slots via bitmap + fast-free cache in steady state;
-            // only compact structs to shed empty chunks after a substantial shrink across multiple chunks.
-            long structAlloc = Structs.AllocatedBytes;
-            if (Structs.ChunkCount > 1 && structAlloc > 0 && Structs.DeadBytes * 2 >= structAlloc)
-                Structs.Compact(0.5);
         }
 
         private void GrowBuckets()
@@ -300,7 +288,6 @@ public sealed class CachingDnsClient : IDnsClient
     private readonly TimeProvider _time;
     private readonly long _timestampFrequency;
     private readonly int _keyPrefixLength;
-    private readonly ByteChunkPool _structPool;
     private readonly ByteChunkPool _blobPool;
     private readonly Shard[] _shards;
     private readonly int _shardMask;
@@ -341,15 +328,12 @@ public sealed class CachingDnsClient : IDnsClient
 
         int maxEntries = Math.Max(1, _options.MaxEntries);
         int shardCount = maxEntries <= 1024 ? 1 : Math.Clamp((int)BitOperations.RoundUpToPowerOf2((uint)(Environment.ProcessorCount * 2)), 4, 64);
-        long estBlobPerShard = Math.Max(1, (long)maxEntries * 160 / shardCount);
+        long estBlobPerShard = Math.Max(1, (long)maxEntries * 192 / shardCount);
         int blobChunkSize = (int)Math.Clamp(BitOperations.RoundUpToPowerOf2((uint)Math.Min(estBlobPerShard / 4, 8 * 1024 * 1024)), 64 * 1024, 8 * 1024 * 1024);
-        long estStructPerShard = Math.Max(1, (long)maxEntries * Unsafe.SizeOf<EntryMeta>() / shardCount);
-        int structChunkSize = (int)Math.Clamp(BitOperations.RoundUpToPowerOf2((uint)Math.Min(estStructPerShard / 4, 4 * 1024 * 1024)), 16 * 1024, 4 * 1024 * 1024);
 
-        _structPool = new ByteChunkPool(structChunkSize, maxPooled: 4);
         _blobPool = new ByteChunkPool(blobChunkSize, maxPooled: 4);
         _shards = new Shard[shardCount];
-        for (int i = 0; i < shardCount; i++) _shards[i] = new Shard(_structPool, _blobPool);
+        for (int i = 0; i < shardCount; i++) _shards[i] = new Shard(_blobPool);
         _shardMask = shardCount - 1;
         Upstream = new UpstreamClient(this);
     }
@@ -487,13 +471,12 @@ public sealed class CachingDnsClient : IDnsClient
         {
             lock (shard.Lock)
             {
-                List<ChunkHandle<EntryMeta>>? changes = shard.Changes;
+                List<ChunkHandle>? changes = shard.Changes;
                 if (changes is null || changes.Count == 0) continue;
                 for (int i = 0; i < changes.Count; i++)
                 {
-                    ref readonly EntryMeta meta = ref shard.Structs.TryGetRef(changes[i], out bool found);
-                    if (!found) continue; // Removed or replaced since it was recorded.
-                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(meta.Blob);
+                    if (!shard.Blobs.TryGetSpan(changes[i], out ReadOnlySpan<byte> blob)) continue; // Removed or replaced since it was recorded.
+                    ref readonly EntryMeta meta = ref ReadMetaRef(blob);
                     ReadBlobParts(blob, out ReadOnlySpan<byte> key, out ReadOnlySpan<byte> resp);
                     consumer(state, key, resp, unixNow - (now - meta.StoredAt), unixNow - (now - meta.ExpiresAt));
                     added++;
@@ -525,7 +508,7 @@ public sealed class CachingDnsClient : IDnsClient
         lock (shard.Lock)
         {
             int idx = shard.FindBucket(hash, key);
-            if (idx >= 0 && shard.Structs.GetRef(shard.Buckets[idx].Handle).StoredAt >= storedAt)
+            if (idx >= 0 && ReadMetaRef(shard.Blobs.GetSpanBySlot(shard.Buckets[idx].Slot)).StoredAt >= storedAt)
                 return false;
         }
 
@@ -561,56 +544,42 @@ public sealed class CachingDnsClient : IDnsClient
         Shard shard = _shards[ShardIndex(hash)];
         lock (shard.Lock)
         {
-            ChunkHandle blob = WriteBlob(shard.Blobs, blobSize, key, response, ttls);
             int existingIdx = shard.FindBucket(hash, key);
             uint uses = 0;
+            if (existingIdx >= 0 && carryUses)
+                uses = ReadMetaRef(shard.Blobs.GetSpanBySlot(shard.Buckets[existingIdx].Slot)).Uses / 2;
+
+            var meta = new EntryMeta
+            {
+                StoredAt = storedAt,
+                TtlMs = ttlMs,
+                NextRefreshOffsetMs = 0,
+                ReplacedOffsetMs = replacedOffsetMs,
+                UsesAndFlags = originFlags | uses,
+            };
+            ChunkHandle newHandle = WriteBlob(shard.Blobs, blobSize, in meta, key, response, ttls);
             bool isNew;
             if (existingIdx >= 0)
             {
-                ChunkHandle<EntryMeta> oldHandle = shard.Buckets[existingIdx].Handle;
-                ref readonly EntryMeta prev = ref shard.Structs.GetRef(oldHandle);
-                if (carryUses) uses = prev.Uses / 2;
-                ChunkHandle oldBlob = prev.Blob;
-                shard.Structs.Remove(oldHandle);
-                shard.Blobs.Remove(oldBlob);
-
-                var meta = new EntryMeta
-                {
-                    Blob = blob,
-                    StoredAt = storedAt,
-                    TtlMs = ttlMs,
-                    NextRefreshOffsetMs = 0,
-                    ReplacedOffsetMs = replacedOffsetMs,
-                    UsesAndFlags = originFlags | uses,
-                };
-                ChunkHandle<EntryMeta> newHandle = shard.Structs.Add(in meta);
-                shard.Buckets[existingIdx].Handle = newHandle;
-                if (recordChange && _trackChanges) (shard.Changes ??= []).Add(newHandle);
+                int oldSlot = shard.Buckets[existingIdx].Slot;
+                shard.Buckets[existingIdx].Slot = newHandle.SlotIndex;
+                shard.Blobs.RemoveBySlot(oldSlot);
                 isNew = false;
             }
             else
             {
-                var meta = new EntryMeta
-                {
-                    Blob = blob,
-                    StoredAt = storedAt,
-                    TtlMs = ttlMs,
-                    NextRefreshOffsetMs = 0,
-                    ReplacedOffsetMs = replacedOffsetMs,
-                    UsesAndFlags = originFlags,
-                };
-                ChunkHandle<EntryMeta> newHandle = shard.Structs.Add(in meta);
-                shard.InsertBucket(hash, newHandle);
+                shard.InsertBucket(hash, newHandle.SlotIndex);
                 Interlocked.Increment(ref _entryCount);
-                if (recordChange && _trackChanges) (shard.Changes ??= []).Add(newHandle);
                 isNew = true;
             }
+            if (recordChange && _trackChanges) (shard.Changes ??= []).Add(newHandle);
             return isNew;
         }
     }
 
-    private readonly ref struct BlobParts(ReadOnlySpan<byte> key, ReadOnlySpan<byte> response, ReadOnlySpan<ushort> ttls)
+    private readonly ref struct BlobParts(in EntryMeta meta, ReadOnlySpan<byte> key, ReadOnlySpan<byte> response, ReadOnlySpan<ushort> ttls)
     {
+        public readonly EntryMeta Meta = meta;
         public readonly ReadOnlySpan<byte> Key = key;
         public readonly ReadOnlySpan<byte> Response = response;
         public readonly ReadOnlySpan<ushort> Ttls = ttls;
@@ -619,15 +588,17 @@ public sealed class CachingDnsClient : IDnsClient
     private static ChunkHandle WriteBlob(
         ChunkedByteStore store,
         int blobSize,
+        in EntryMeta meta,
         ReadOnlySpan<byte> key,
         ReadOnlySpan<byte> response,
         ReadOnlySpan<ushort> ttls)
     {
-        return store.Add(blobSize, new BlobParts(key, response, ttls), static (dst, state) =>
+        return store.Add(blobSize, new BlobParts(in meta, key, response, ttls), static (dst, state) =>
         {
             ref byte r = ref MemoryMarshal.GetReference(dst);
-            Unsafe.WriteUnaligned(ref r, (ushort)state.Key.Length);
-            Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, 2), (ushort)state.Response.Length);
+            Unsafe.WriteUnaligned(ref r, state.Meta);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, EntryMetaSize), (ushort)state.Key.Length);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, EntryMetaSize + 2), (ushort)state.Response.Length);
             state.Key.CopyTo(dst[BlobHeaderSize..]);
             state.Response.CopyTo(dst[(BlobHeaderSize + state.Key.Length)..]);
             if (!state.Ttls.IsEmpty)
@@ -639,11 +610,23 @@ public sealed class CachingDnsClient : IDnsClient
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ref readonly EntryMeta ReadMetaRef(ReadOnlySpan<byte> blob)
+        => ref Unsafe.As<byte, EntryMeta>(ref MemoryMarshal.GetReference(blob));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ref EntryMeta ReadMutableMetaRef(Span<byte> blob)
+        => ref Unsafe.As<byte, EntryMeta>(ref MemoryMarshal.GetReference(blob));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ReadBlobKeyLength(ReadOnlySpan<byte> blob)
+        => Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref MemoryMarshal.GetReference(blob), EntryMetaSize));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ReadBlobParts(ReadOnlySpan<byte> blob, out ReadOnlySpan<byte> key, out ReadOnlySpan<byte> response)
     {
         ref byte r = ref MemoryMarshal.GetReference(blob);
-        int keyLen = Unsafe.ReadUnaligned<ushort>(ref r);
-        int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, 2));
+        int keyLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, EntryMetaSize));
+        int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, EntryMetaSize + 2));
         key = blob.Slice(BlobHeaderSize, keyLen);
         response = blob.Slice(BlobHeaderSize + keyLen, respLen);
     }
@@ -684,8 +667,8 @@ public sealed class CachingDnsClient : IDnsClient
                 while (i < shard.Buckets.Length)
                 {
                     if (shard.Buckets[i].Hash == 0) { i++; continue; }
-                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(shard.Structs.GetRef(shard.Buckets[i].Handle).Blob);
-                    int keyLen = Unsafe.ReadUnaligned<ushort>(ref MemoryMarshal.GetReference(blob));
+                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot);
+                    int keyLen = ReadBlobKeyLength(blob);
                     if (keyLen >= PartitionPrefixLength && Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref MemoryMarshal.GetReference(blob), BlobHeaderSize)) == partition)
                     {
                         shard.RemoveEntryAt(i);
@@ -722,8 +705,8 @@ public sealed class CachingDnsClient : IDnsClient
                 while (i < shard.Buckets.Length)
                 {
                     if (shard.Buckets[i].Hash == 0) { i++; continue; }
-                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(shard.Structs.GetRef(shard.Buckets[i].Handle).Blob);
-                    int keyLen = Unsafe.ReadUnaligned<ushort>(ref MemoryMarshal.GetReference(blob));
+                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot);
+                    int keyLen = ReadBlobKeyLength(blob);
                     int nameLen = keyLen - prefix - 5;
                     if (nameLen >= 0 && blob.Slice(BlobHeaderSize + prefix, nameLen).SequenceEqual(lower))
                     {
@@ -767,8 +750,8 @@ public sealed class CachingDnsClient : IDnsClient
                         for (int i = 0; i < shard.Buckets.Length; i++)
                         {
                             if (shard.Buckets[i].Hash == 0) continue;
-                            ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(shard.Structs.GetRef(shard.Buckets[i].Handle).Blob);
-                            int keyLen = Unsafe.ReadUnaligned<ushort>(ref MemoryMarshal.GetReference(blob));
+                            ReadOnlySpan<byte> blob = shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot);
+                            int keyLen = ReadBlobKeyLength(blob);
                             removedKeys.Add(blob.Slice(BlobHeaderSize, keyLen).ToArray());
                         }
                     }
@@ -794,8 +777,8 @@ public sealed class CachingDnsClient : IDnsClient
                 while (i < shard.Buckets.Length)
                 {
                     if (shard.Buckets[i].Hash == 0) { i++; continue; }
-                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(shard.Structs.GetRef(shard.Buckets[i].Handle).Blob);
-                    int keyLen = Unsafe.ReadUnaligned<ushort>(ref MemoryMarshal.GetReference(blob));
+                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot);
+                    int keyLen = ReadBlobKeyLength(blob);
                     int nameLen = keyLen - prefix - 5;
                     if (nameLen >= 0
                         && DnsNameWire.TryFormat(blob.Slice(BlobHeaderSize + prefix, nameLen), text, out int written, false)
@@ -1003,7 +986,7 @@ public sealed class CachingDnsClient : IDnsClient
         int shardIdx = ShardIndex(hash);
         Shard shard = _shards[shardIdx];
         bool startRefresh = false;
-        ChunkHandle<EntryMeta> refreshHandle = default;
+        ChunkHandle refreshHandle = default;
         long refreshOldExpiresAt = 0;
         CacheRefreshReason refreshReason = CacheRefreshReason.None;
         int responseLength = 0;
@@ -1015,8 +998,9 @@ public sealed class CachingDnsClient : IDnsClient
             int idx = shard.FindBucket(hash, key);
             if (idx < 0) return 0;
 
-            ChunkHandle<EntryMeta> handle = shard.Buckets[idx].Handle;
-            ref EntryMeta entry = ref shard.Structs.GetMutableRef(handle);
+            int slot = shard.Buckets[idx].Slot;
+            Span<byte> blob = shard.Blobs.GetMutableSpanBySlot(slot);
+            ref EntryMeta entry = ref ReadMutableMetaRef(blob);
             long now = Now;
             long expiresAt = entry.ExpiresAt;
             bool refresh = false;
@@ -1042,7 +1026,6 @@ public sealed class CachingDnsClient : IDnsClient
                 refresh = refreshAge > 0 && now - entry.StoredAt >= refreshAge;
             }
 
-            ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(entry.Blob);
             ReadBlobParts(blob, out ReadOnlySpan<byte> storedKey, out ReadOnlySpan<byte> storedResp);
             if (storedResp.Length > responseBuffer.Length) return 0;
             Unsafe.CopyBlockUnaligned(ref MemoryMarshal.GetReference(responseBuffer), ref MemoryMarshal.GetReference(storedResp), (uint)storedResp.Length);
@@ -1085,7 +1068,7 @@ public sealed class CachingDnsClient : IDnsClient
             {
                 entry.NextRefreshOffsetMs = int.MaxValue;
                 startRefresh = true;
-                refreshHandle = handle;
+                refreshHandle = shard.Blobs.GetHandleBySlot(slot);
                 refreshOldExpiresAt = expiresAt;
                 refreshReason = staleTtl is null ? CacheRefreshReason.Ahead : CacheRefreshReason.Grace;
             }
@@ -1177,27 +1160,28 @@ public sealed class CachingDnsClient : IDnsClient
         }
     }
 
-    private void LaunchRefresh(int shardIdx, ChunkHandle<EntryMeta> handle, long oldExpiresAt, ReadOnlySpan<byte> query, CacheRefreshReason reason)
+    private void LaunchRefresh(int shardIdx, ChunkHandle handle, long oldExpiresAt, ReadOnlySpan<byte> query, CacheRefreshReason reason)
     {
-        // The caller's buffer is reused after this call: the refresh needs its own copy.
-        byte[] copy = query.ToArray();
+        // The caller's buffer is reused after this call: rent a pooled copy that RefreshAsync returns in finally.
+        byte[] copy = ArrayPool<byte>.Shared.Rent(query.Length);
+        query.CopyTo(copy);
         Interlocked.Increment(ref _activeRefreshes);
         Metrics?.CountRefresh(reason);
-        _ = RefreshAsync(shardIdx, handle, oldExpiresAt, copy, reason);
+        _ = RefreshAsync(shardIdx, handle, oldExpiresAt, copy, query.Length, reason);
     }
 
-    private async Task RefreshAsync(int shardIdx, ChunkHandle<EntryMeta> handle, long oldExpiresAt, byte[] query, CacheRefreshReason reason)
+    private async Task RefreshAsync(int shardIdx, ChunkHandle handle, long oldExpiresAt, byte[] queryBuffer, int queryLength, CacheRefreshReason reason)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(DnsMessage.MaxLength);
         try
         {
             await Task.Yield();
-            int length = await _inner.ForwardAsync(query, buffer.AsMemory(0, DnsMessage.MaxLength), _lifetime.Token).ConfigureAwait(false);
+            int length = await _inner.ForwardAsync(queryBuffer.AsMemory(0, queryLength), buffer.AsMemory(0, DnsMessage.MaxLength), _lifetime.Token).ConfigureAwait(false);
             ReadOnlySpan<byte> response = buffer.AsSpan(0, length);
             if (DnsHeader.TryRead(response, out _) && DnsMessageInfo.GetResponseCode(response) is DnsResponseCode.NoError or DnsResponseCode.NameError)
             {
                 // After the grace cache, the old entry had expired: a later answer saves nothing more than the grace answer did.
-                Store(query, response, reason == CacheRefreshReason.Grace ? CacheRefreshReason.None : reason, oldExpiresAt);
+                Store(queryBuffer.AsSpan(0, queryLength), response, reason == CacheRefreshReason.Grace ? CacheRefreshReason.None : reason, oldExpiresAt);
                 Interlocked.Increment(ref _refreshes);
                 return;
             }
@@ -1210,6 +1194,7 @@ public sealed class CachingDnsClient : IDnsClient
         }
         finally
         {
+            ArrayPool<byte>.Shared.Return(queryBuffer);
             ArrayPool<byte>.Shared.Return(buffer);
             // If the old entry is still live (e.g. refresh failed or TTL was 0), unlock its NextRefreshOffsetMs after the retry delay.
             Shard shard = _shards[shardIdx];
@@ -1217,9 +1202,11 @@ public sealed class CachingDnsClient : IDnsClient
             {
                 lock (shard.Lock)
                 {
-                    ref readonly EntryMeta meta = ref shard.Structs.TryGetRef(handle, out bool found);
-                    if (found)
-                        Unsafe.AsRef(in meta).NextRefreshOffsetMs = ClampOffsetMs(Now + RefreshRetryMilliseconds - meta.StoredAt);
+                    if (shard.Blobs.TryGetMutableSpan(handle, out Span<byte> blob))
+                    {
+                        ref EntryMeta meta = ref ReadMutableMetaRef(blob);
+                        meta.NextRefreshOffsetMs = ClampOffsetMs(Now + RefreshRetryMilliseconds - meta.StoredAt);
+                    }
                 }
             }
             Interlocked.Decrement(ref _activeRefreshes);
@@ -1320,7 +1307,7 @@ public sealed class CachingDnsClient : IDnsClient
         if (top <= 0 || totalEntries == 0 || _lifetime.IsCancellationRequested) return 0;
         long now = Now;
 
-        // Pass 1: find the use-count threshold of the top-N entries lock-free by scanning only the dense 32-byte EntryMeta structs.
+        // Pass 1: find the use-count threshold of the top-N entries lock-free by scanning the inline EntryMeta headers.
         // Minor inaccuracies from concurrent writes are benign and self-correct on the next round.
         uint threshold = (uint)KeepFreshMinimumUses;
         if (totalEntries > top)
@@ -1328,7 +1315,7 @@ public sealed class CachingDnsClient : IDnsClient
             var heap = new PriorityQueue<uint, uint>(top + 1);
             foreach (Shard shard in _shards)
             {
-                shard.Structs.ScanUnsynchronized((Heap: heap, Top: top), static (entry, state) =>
+                shard.Blobs.ScanPrefixUnsynchronized<EntryMeta, (PriorityQueue<uint, uint> Heap, int Top)>((Heap: heap, Top: top), static (entry, state) =>
                 {
                     uint uses = entry.Uses;
                     if (uses < KeepFreshMinimumUses) return;
@@ -1340,30 +1327,32 @@ public sealed class CachingDnsClient : IDnsClient
         }
 
         // Pass 2: collect popular entries expiring within the window and start refreshes outside the shard lock.
-        var toStart = new List<(int ShardIdx, ChunkHandle<EntryMeta> Handle, long ExpiresAt, byte[] Query)>();
+        var toStart = new List<(int ShardIdx, ChunkHandle Handle, long ExpiresAt, byte[] QueryBuffer, int QueryLength)>();
         Span<byte> query = stackalloc byte[MaxKeyLength + DnsHeader.Size + 11];
         for (int s = 0; s < _shards.Length && toStart.Count < top; s++)
         {
             Shard shard = _shards[s];
             lock (shard.Lock)
             {
-                foreach (ChunkHandle<EntryMeta> handle in shard.Structs)
+                foreach (ChunkHandle handle in shard.Blobs)
                 {
                     if (toStart.Count >= top) break;
-                    ref EntryMeta entry = ref shard.Structs.GetMutableRef(handle);
+                    Span<byte> blob = shard.Blobs.GetMutableSpan(handle);
+                    ref EntryMeta entry = ref ReadMutableMetaRef(blob);
                     long expiresAt = entry.ExpiresAt;
                     if (entry.Uses < threshold || now >= expiresAt) continue;
                     long left = expiresAt - now;
                     if (left > KeepFreshWindowMilliseconds) continue;
                     if (now < entry.NextRefreshAt) continue;
 
-                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpan(entry.Blob);
-                    int keyLen = Unsafe.ReadUnaligned<ushort>(ref MemoryMarshal.GetReference(blob));
+                    int keyLen = ReadBlobKeyLength(blob);
                     int length = WriteQueryFromKey(blob.Slice(BlobHeaderSize, keyLen), query);
                     if (length > 0)
                     {
                         entry.NextRefreshOffsetMs = int.MaxValue;
-                        toStart.Add((s, handle, expiresAt, query[..length].ToArray()));
+                        byte[] copy = ArrayPool<byte>.Shared.Rent(length);
+                        query[..length].CopyTo(copy);
+                        toStart.Add((s, handle, expiresAt, copy, length));
                     }
                 }
             }
@@ -1373,7 +1362,7 @@ public sealed class CachingDnsClient : IDnsClient
         {
             Interlocked.Increment(ref _activeRefreshes);
             Metrics?.CountRefresh(CacheRefreshReason.KeepFresh);
-            _ = RefreshAsync(item.ShardIdx, item.Handle, item.ExpiresAt, item.Query, CacheRefreshReason.KeepFresh);
+            _ = RefreshAsync(item.ShardIdx, item.Handle, item.ExpiresAt, item.QueryBuffer, item.QueryLength, CacheRefreshReason.KeepFresh);
         }
         return toStart.Count;
     }
@@ -1427,10 +1416,10 @@ public sealed class CachingDnsClient : IDnsClient
     /// <summary>Removes the entries past their grace period now. A periodic removal also runs as responses are stored.</summary>
     public void RemoveExpired() => RemovePastRetention(Now);
 
-    private readonly struct ExpiredCandidate(uint hash, ChunkHandle<EntryMeta> handle)
+    private readonly struct ExpiredCandidate(uint hash, ChunkHandle handle)
     {
         public readonly uint Hash = hash;
-        public readonly ChunkHandle<EntryMeta> Handle = handle;
+        public readonly ChunkHandle Handle = handle;
     }
 
     private void RemovePastRetention(long now)
@@ -1451,10 +1440,10 @@ public sealed class CachingDnsClient : IDnsClient
             {
                 Bucket b = buckets[i];
                 if (b.Hash == 0) continue;
-                if (!shard.Structs.TryPeekUnsynchronized(b.Handle, out EntryMeta meta)) continue;
+                if (!shard.Blobs.TryPeekPrefixUnsynchronized(b.Slot, out EntryMeta meta, out ChunkHandle handle)) continue;
                 if (!IsPastRetention(meta.ExpiresAt, now, retention)) continue;
 
-                batch[batchCount++] = new ExpiredCandidate(b.Hash, b.Handle);
+                batch[batchCount++] = new ExpiredCandidate(b.Hash, handle);
                 if (batchCount == batch.Length)
                 {
                     anyRemoved |= RemoveExpiredBatch(shard, batch[..batchCount], now, retention, metrics);
@@ -1487,16 +1476,18 @@ public sealed class CachingDnsClient : IDnsClient
             for (int c = 0; c < candidates.Length; c++)
             {
                 uint hash = candidates[c].Hash;
-                ChunkHandle<EntryMeta> handle = candidates[c].Handle;
-                ref readonly EntryMeta meta = ref shard.Structs.TryGetRef(handle, out bool found);
-                if (!found || !IsPastRetention(meta.ExpiresAt, now, retention)) continue;
+                ChunkHandle handle = candidates[c].Handle;
+                if (!shard.Blobs.TryGetSpan(handle, out ReadOnlySpan<byte> blob)) continue;
+                ref readonly EntryMeta meta = ref ReadMetaRef(blob);
+                if (!IsPastRetention(meta.ExpiresAt, now, retention)) continue;
 
+                int slot = handle.SlotIndex;
                 int idx = (int)hash & mask;
                 while (true)
                 {
                     uint bh = buckets[idx].Hash;
                     if (bh == 0) break;
-                    if (bh == hash && buckets[idx].Handle == handle)
+                    if (bh == hash && buckets[idx].Slot == slot)
                     {
                         shard.RemoveEntryAt(idx);
                         removed++;
@@ -1541,7 +1532,7 @@ public sealed class CachingDnsClient : IDnsClient
                     while (i < shard.Buckets.Length && Volatile.Read(ref _entryCount) - removed > target)
                     {
                         if (shard.Buckets[i].Hash == 0) { i++; continue; }
-                        if (now >= shard.Structs.GetRef(shard.Buckets[i].Handle).ExpiresAt)
+                        if (now >= ReadMetaRef(shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot)).ExpiresAt)
                         {
                             shard.RemoveEntryAt(i);
                             removed++;
@@ -1594,7 +1585,6 @@ public sealed class CachingDnsClient : IDnsClient
         // A background refresh uses the inner client: let the cancelled refreshes end first.
         for (int i = 0; i < 100 && Volatile.Read(ref _activeRefreshes) > 0; i++) await Task.Delay(10).ConfigureAwait(false);
         Clear();
-        _structPool.Clear();
         _blobPool.Clear();
         if (_ownsInner) await _inner.DisposeAsync().ConfigureAwait(false);
     }
