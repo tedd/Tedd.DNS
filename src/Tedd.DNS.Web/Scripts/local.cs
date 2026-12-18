@@ -92,13 +92,16 @@ public sealed class LocalRecords : DnsScript
         return AnswerAsync(request, response, records, found, cancellationToken);
     }
 
-    /// <summary>Makes the answer from the records of the name. A CNAME record is followed to its target.</summary>
-    private async ValueTask AnswerAsync(DnsScriptRequest request, DnsScriptResponse response, Dictionary<string, DnsRecord[]> records, DnsRecord[] found, CancellationToken cancellationToken)
+    /// <summary>Makes the answer from the records of the name synchronously when local; only awaits upstream for external CNAME targets.</summary>
+    private ValueTask AnswerAsync(DnsScriptRequest request, DnsScriptResponse response, Dictionary<string, DnsRecord[]> records, DnsRecord[] found, CancellationToken cancellationToken)
     {
         DnsRecordType type = request.QuestionType;
         DnsMessage reply = DnsMessage.CreateResponse(request.Message);
         reply.IsAuthoritative = true;
         reply.RecursionAvailable = true;
+
+        var lookup = records.GetAlternateLookup<ReadOnlySpan<char>>();
+        Span<char> targetBuf = stackalloc char[DnsNameWire.MaxPresentationLength];
 
         // At most 8 CNAME records in a chain, so that a loop (a CNAME to a CNAME to the first name) ends.
         DnsRecord[]? current = found;
@@ -116,21 +119,32 @@ public sealed class LocalRecords : DnsScript
             // Put the CNAME record in the answer, then continue with the records of its target.
             reply.Answers.Add(alias);
             DnsName target = ((NameRecordData)alias.Data).Target;
-            if (records.TryGetValue(Key(target), out current)) continue;
+            if (DnsNameWire.TryFormat(target.Wire, targetBuf, out int written, false)
+                && lookup.TryGetValue(targetBuf[..written], out current))
+            {
+                continue;
+            }
 
-            // The target is not local: the upstream servers give the rest of the chain.
-            try
-            {
-                DnsMessage upstream = await Host.Client.QueryAsync(target, type, cancellationToken: cancellationToken);
-                reply.Answers.AddRange(upstream.Answers);
-                // Part of the answer comes from other servers, so it is not authoritative.
-                reply.IsAuthoritative = false;
-            }
-            catch (DnsClientException)
-            {
-                reply.ResponseCode = DnsResponseCode.ServerFailure;
-            }
-            break;
+            // The target is not local: chase the rest of the chain asynchronously upstream.
+            return FinishExternalCnameAsync(reply, response, target, type, cancellationToken);
+        }
+        response.SetMessage(reply, DnsQueryStatus.Local);
+        return default;
+    }
+
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask FinishExternalCnameAsync(DnsMessage reply, DnsScriptResponse response, DnsName target, DnsRecordType type, CancellationToken cancellationToken)
+    {
+        try
+        {
+            DnsMessage upstream = await Host.Client.QueryAsync(target, type, cancellationToken: cancellationToken);
+            reply.Answers.AddRange(upstream.Answers);
+            // Part of the answer comes from other servers, so it is not authoritative.
+            reply.IsAuthoritative = false;
+        }
+        catch (DnsClientException)
+        {
+            reply.ResponseCode = DnsResponseCode.ServerFailure;
         }
         response.SetMessage(reply, DnsQueryStatus.Local);
     }

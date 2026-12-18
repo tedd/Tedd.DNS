@@ -25,9 +25,9 @@ internal sealed class ServerConfig(IDnsIoModule io) : IDnsScriptConfig
     public bool GetBoolean(string key, bool defaultValue)
     {
         if (!_values.TryGetValue(key, out string? value)) return defaultValue;
-        value = value.Trim();
-        if (value.Equals("true", StringComparison.OrdinalIgnoreCase) || value is "1" || value.Equals("on", StringComparison.OrdinalIgnoreCase) || value.Equals("yes", StringComparison.OrdinalIgnoreCase)) return true;
-        if (value.Equals("false", StringComparison.OrdinalIgnoreCase) || value is "0" || value.Equals("off", StringComparison.OrdinalIgnoreCase) || value.Equals("no", StringComparison.OrdinalIgnoreCase)) return false;
+        ReadOnlySpan<char> trimmed = value.AsSpan().Trim();
+        if (trimmed.Equals("true", StringComparison.OrdinalIgnoreCase) || trimmed.Equals("1", StringComparison.Ordinal) || trimmed.Equals("on", StringComparison.OrdinalIgnoreCase) || trimmed.Equals("yes", StringComparison.OrdinalIgnoreCase)) return true;
+        if (trimmed.Equals("false", StringComparison.OrdinalIgnoreCase) || trimmed.Equals("0", StringComparison.Ordinal) || trimmed.Equals("off", StringComparison.OrdinalIgnoreCase) || trimmed.Equals("no", StringComparison.OrdinalIgnoreCase)) return false;
         return defaultValue;
     }
 

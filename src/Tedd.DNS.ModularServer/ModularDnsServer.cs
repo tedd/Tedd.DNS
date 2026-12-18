@@ -82,7 +82,9 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     private readonly CancellationTokenSource _stop = new();
     private readonly SemaphoreSlim _pollLock = new(1, 1);
     private readonly SemaphoreSlim _pollSignal = new(0);
+    private static readonly int MaxStatePoolSize = Math.Clamp(Environment.ProcessorCount * 64, 64, 2048);
     private readonly ConcurrentQueue<RequestState> _statePool = new();
+    private int _statePoolCount;
     private readonly ConcurrentDictionary<string, Lazy<Task<CachedKeyValueStore>>> _stores = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<Task<CachedValueList>>> _lists = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, IDnsClient> _clients = new(StringComparer.Ordinal);
@@ -740,15 +742,22 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     }
     // ----- Stores -----
 
-    internal async ValueTask<IKeyValueStore> GetStoreAsync(string store, CancellationToken cancellationToken)
+    internal ValueTask<IKeyValueStore> GetStoreAsync(string store, CancellationToken cancellationToken)
     {
         DnsStoreNames.Validate(store);
-        Lazy<Task<CachedKeyValueStore>> entry = _stores.GetOrAdd(store, name => new Lazy<Task<CachedKeyValueStore>>(async () =>
+        if (_stores.TryGetValue(store, out Lazy<Task<CachedKeyValueStore>>? existing) && existing.IsValueCreated && existing.Value.IsCompletedSuccessfully)
+            return new ValueTask<IKeyValueStore>(existing.Value.Result);
+        return GetStoreSlowAsync(store, cancellationToken);
+    }
+
+    private async ValueTask<IKeyValueStore> GetStoreSlowAsync(string store, CancellationToken cancellationToken)
+    {
+        Lazy<Task<CachedKeyValueStore>> entry = _stores.GetOrAdd(store, static (name, self) => new Lazy<Task<CachedKeyValueStore>>(async () =>
         {
-            var cached = new CachedKeyValueStore(Io, name);
-            await cached.ReloadAsync(_stop.Token).ConfigureAwait(false);
+            var cached = new CachedKeyValueStore(self.Io, name);
+            await cached.ReloadAsync(self._stop.Token).ConfigureAwait(false);
             return cached;
-        }));
+        }), this);
         try
         {
             return await entry.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -761,15 +770,22 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         }
     }
 
-    internal async ValueTask<IValueList> GetListAsync(string store, CancellationToken cancellationToken)
+    internal ValueTask<IValueList> GetListAsync(string store, CancellationToken cancellationToken)
     {
         DnsStoreNames.Validate(store);
-        Lazy<Task<CachedValueList>> entry = _lists.GetOrAdd(store, name => new Lazy<Task<CachedValueList>>(async () =>
+        if (_lists.TryGetValue(store, out Lazy<Task<CachedValueList>>? existing) && existing.IsValueCreated && existing.Value.IsCompletedSuccessfully)
+            return new ValueTask<IValueList>(existing.Value.Result);
+        return GetListSlowAsync(store, cancellationToken);
+    }
+
+    private async ValueTask<IValueList> GetListSlowAsync(string store, CancellationToken cancellationToken)
+    {
+        Lazy<Task<CachedValueList>> entry = _lists.GetOrAdd(store, static (name, self) => new Lazy<Task<CachedValueList>>(async () =>
         {
-            var cached = new CachedValueList(Io, name);
-            await cached.ReloadAsync(_stop.Token).ConfigureAwait(false);
+            var cached = new CachedValueList(self.Io, name);
+            await cached.ReloadAsync(self._stop.Token).ConfigureAwait(false);
             return cached;
-        }));
+        }), this);
         try
         {
             return await entry.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1069,7 +1085,8 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         if (request.Length < DnsHeader.Size) return 0;
         Interlocked.Increment(ref _requests);
         ScriptGeneration generation = _generation;
-        if (!_statePool.TryDequeue(out RequestState? state)) state = new RequestState();
+        if (_statePool.TryDequeue(out RequestState? state)) Interlocked.Decrement(ref _statePoolCount);
+        else state = new RequestState();
         DnsScriptRequest scriptRequest = state.Request;
         DnsScriptResponse scriptResponse = state.Response;
         try
@@ -1132,7 +1149,8 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         {
             scriptRequest.Reset();
             scriptResponse.Reset();
-            _statePool.Enqueue(state);
+            if (Interlocked.Increment(ref _statePoolCount) <= MaxStatePoolSize) _statePool.Enqueue(state);
+            else Interlocked.Decrement(ref _statePoolCount);
         }
     }
 }

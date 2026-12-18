@@ -92,10 +92,16 @@ public sealed class Forward : DnsScript
             client = rule.Client;
             break;
         }
-        return ForwardAsync(response, client, cancellationToken);
+        ValueTask<bool> forward = response.ForwardAsync(client, cancellationToken: cancellationToken);
+        if (forward.IsCompletedSuccessfully)
+        {
+            _ = forward.Result;
+            return default;
+        }
+        return AwaitForwardAsync(forward);
     }
 
-    /// <summary>Sends the request with the client and copies the answer into the response.</summary>
-    private static async ValueTask ForwardAsync(DnsScriptResponse response, IDnsClient client, CancellationToken cancellationToken) =>
-        await response.ForwardAsync(client, cancellationToken: cancellationToken);
+    /// <summary>Awaits an asynchronous upstream forward using a pooled ValueTask state machine.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask AwaitForwardAsync(ValueTask<bool> forward) => await forward.ConfigureAwait(false);
 }

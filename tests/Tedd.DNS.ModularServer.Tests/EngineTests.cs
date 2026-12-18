@@ -548,4 +548,45 @@ public sealed class EngineTests
         Assert.IsFalse(await ModularDnsServer.InstallDefaultScriptAsync(io));
         Assert.AreEqual("forward", (await io.GetScriptsAsync()).Single().Name);
     }
+
+    [TestMethod]
+    public void TryParseReverseAddress_ParsesIPv4AndIPv6AndRejectsInvalid()
+    {
+        Assert.IsTrue(ModularDnsServer.TryParseReverseAddress("10.1.168.192.in-addr.arpa.", out IPAddress v4));
+        Assert.AreEqual(IPAddress.Parse("192.168.1.10"), v4);
+
+        Assert.IsTrue(ModularDnsServer.TryParseReverseAddress("  1.0.0.127.IN-ADDR.ARPA  ", out IPAddress lo));
+        Assert.AreEqual(IPAddress.Loopback, lo);
+
+        Assert.IsTrue(ModularDnsServer.TryParseReverseAddress("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.", out IPAddress v6));
+        Assert.AreEqual(IPAddress.Parse("2001:db8::1"), v6);
+
+        Assert.IsFalse(ModularDnsServer.TryParseReverseAddress("1.2.3.in-addr.arpa", out _));
+        Assert.IsFalse(ModularDnsServer.TryParseReverseAddress("1.2.3.4.5.in-addr.arpa", out _));
+        Assert.IsFalse(ModularDnsServer.TryParseReverseAddress("256.0.0.1.in-addr.arpa", out _));
+        Assert.IsFalse(ModularDnsServer.TryParseReverseAddress("z.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa", out _));
+        Assert.IsFalse(ModularDnsServer.TryParseReverseAddress("example.com", out _));
+    }
+
+    [TestMethod]
+    public async Task StoreAndListFastPath_AndTrimmedConfigBooleans_WorkCorrectly()
+    {
+        var io = new MemoryIoModule();
+        await io.SetConfigAsync("flag.true", "  TRUE  ");
+        await io.SetConfigAsync("flag.false", "  off  ");
+        await io.SetValueAsync("kv1", "k", "v");
+        await io.AddListValuesAsync("list1", ["a.example"]);
+
+        await using ModularDnsServer server = await StartAsync(io);
+        Assert.IsTrue(server.Config.GetBoolean("flag.true", false));
+        Assert.IsFalse(server.Config.GetBoolean("flag.false", true));
+
+        IKeyValueStore s1 = await server.GetStoreAsync("kv1", CancellationToken.None);
+        IKeyValueStore s2 = await server.GetStoreAsync("kv1", CancellationToken.None);
+        Assert.AreSame(s1, s2);
+
+        IValueList l1 = await server.GetListAsync("list1", CancellationToken.None);
+        IValueList l2 = await server.GetListAsync("list1", CancellationToken.None);
+        Assert.AreSame(l1, l2);
+    }
 }

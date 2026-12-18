@@ -17,6 +17,7 @@ public sealed class NetworkDiscovery : DnsScript
 {
     private const string StoreName = "rt.discovered";
     private const long RefreshIntervalSeconds = 600;
+    private const int MaxTrackedAnnouncements = 8_192;
 
     private IKeyValueStore _store = null!;
     private readonly ConcurrentDictionary<string, long> _lastWritten = new(StringComparer.OrdinalIgnoreCase);
@@ -61,18 +62,26 @@ public sealed class NetworkDiscovery : DnsScript
             DnsDiscoveryProtocol.NetBios => "netbios",
             _ => "other",
         };
-        string value = $"{protocol}|{e.HostName.Trim().TrimEnd('.')}|{now}";
-
         // Avoid redundant store writes when a host re-announces the same IP frequently.
         if (_store.TryGetValue(key, out string existing)
             && _lastWritten.TryGetValue(key, out long prev)
             && now - prev < RefreshIntervalSeconds
-            && existing.StartsWith(protocol + "|", StringComparison.Ordinal))
+            && existing.Length > protocol.Length
+            && existing[protocol.Length] == '|'
+            && existing.StartsWith(protocol, StringComparison.Ordinal))
         {
             return;
         }
 
+        if (_lastWritten.Count >= MaxTrackedAnnouncements)
+        {
+            foreach (KeyValuePair<string, long> entry in _lastWritten)
+                if (now - entry.Value >= RefreshIntervalSeconds) _lastWritten.TryRemove(entry.Key, out _);
+            if (_lastWritten.Count >= MaxTrackedAnnouncements) _lastWritten.Clear();
+        }
+
         _lastWritten[key] = now;
+        string value = $"{protocol}|{e.HostName.Trim().TrimEnd('.')}|{now}";
         await _store.SetAsync(key, value, cancellationToken);
         Rebuild();
     }

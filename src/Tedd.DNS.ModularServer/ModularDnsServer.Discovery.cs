@@ -341,7 +341,7 @@ public sealed partial class ModularDnsServer
         return false;
     }
 
-    private static bool TryParseReverseAddress(string name, out IPAddress address)
+    internal static bool TryParseReverseAddress(string name, out IPAddress address)
     {
         address = IPAddress.None;
         ReadOnlySpan<char> span = name.AsSpan().Trim().TrimEnd('.');
@@ -349,24 +349,33 @@ public sealed partial class ModularDnsServer
         const string V6 = ".ip6.arpa";
         if (span.EndsWith(V4, StringComparison.OrdinalIgnoreCase))
         {
-            string[] parts = span[..^V4.Length].ToString().Split('.');
-            if (parts.Length != 4) return false;
+            ReadOnlySpan<char> body = span[..^V4.Length];
             Span<byte> bytes = stackalloc byte[4];
-            for (int i = 0; i < 4; i++)
-                if (!byte.TryParse(parts[3 - i], NumberStyles.None, CultureInfo.InvariantCulture, out bytes[i])) return false;
+            int count = 0;
+            int start = 0;
+            for (int i = 0; i <= body.Length; i++)
+            {
+                if (i < body.Length && body[i] != '.') continue;
+                if (count >= 4) return false;
+                if (!byte.TryParse(body[start..i], NumberStyles.None, CultureInfo.InvariantCulture, out bytes[3 - count])) return false;
+                count++;
+                start = i + 1;
+            }
+            if (count != 4) return false;
             address = new IPAddress(bytes);
             return true;
         }
         if (span.EndsWith(V6, StringComparison.OrdinalIgnoreCase))
         {
-            string[] parts = span[..^V6.Length].ToString().Split('.');
-            if (parts.Length != 32) return false;
+            ReadOnlySpan<char> body = span[..^V6.Length];
+            // Exactly 32 single-hex labels separated by 31 dots => 63 characters.
+            if (body.Length != 63) return false;
             Span<byte> bytes = stackalloc byte[16];
             for (int i = 0; i < 16; i++)
             {
-                int p = (15 - i) * 2;
-                if (parts[p].Length != 1 || parts[p + 1].Length != 1) return false;
-                int lo = Hex(parts[p][0]), hi = Hex(parts[p + 1][0]);
+                int pos = (15 - i) * 4;
+                if ((pos > 0 && body[pos - 1] != '.') || body[pos + 1] != '.') return false;
+                int lo = Hex(body[pos]), hi = Hex(body[pos + 2]);
                 if (lo < 0 || hi < 0) return false;
                 bytes[i] = (byte)((hi << 4) | lo);
             }
