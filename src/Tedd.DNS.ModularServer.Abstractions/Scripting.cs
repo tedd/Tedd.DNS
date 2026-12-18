@@ -723,7 +723,7 @@ public static class DnsConfigKeys
     public const long DefaultCacheRefreshAgeSeconds = 3_600;
     /// <summary>
     /// Keep often used domains fresh: the number of most used cached answers that the server refreshes in the background
-    /// shortly before they expire (in the last 10 % of their time to live), without a request. Default
+    /// in the last minute before they expire (checked every 30 seconds), without a request. Default
     /// <see cref="DefaultCacheKeepFreshCount"/>. 0 is off.
     /// </summary>
     public const string CacheKeepFreshCount = "cache.keepFreshCount";

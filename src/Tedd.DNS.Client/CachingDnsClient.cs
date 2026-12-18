@@ -729,16 +729,20 @@ public sealed class CachingDnsClient : IDnsClient
         if (_changes is { } changes) changes[stored] = entry;
     }
 
-    /// <summary>The window before expiry in which <see cref="RefreshPopular"/> refreshes an entry, at least: two of its calls at 5 s.</summary>
-    public const long KeepFreshWindowMilliseconds = 10_000;
+    /// <summary>
+    /// The window before expiry in which <see cref="RefreshPopular"/> refreshes an entry: one minute, two of its calls at
+    /// the 30 second interval of the server.
+    /// </summary>
+    public const long KeepFreshWindowMilliseconds = 60_000;
 
     /// <summary>An entry is popular only after this many answers (with the decayed answers of the entries before it).</summary>
     public const long KeepFreshMinimumUses = 2;
 
     /// <summary>
     /// Keep often used domains fresh: refreshes in the background the entries that are among the
-    /// <see cref="DnsCacheOptions.KeepFreshCount"/> most used and expire soon (in the last 10 % of their time to live, or
-    /// in <see cref="KeepFreshWindowMilliseconds"/>), so that the next request finds a fresh answer. Call it every few seconds.
+    /// <see cref="DnsCacheOptions.KeepFreshCount"/> most used and expire in <see cref="KeepFreshWindowMilliseconds"/> (one
+    /// minute), so that the next request finds a fresh answer. Call it at an interval shorter than the window, such as 30 seconds.
+    /// An answer with a time to live of one minute or less is refreshed at each call.
     /// </summary>
     /// <returns>The number of refreshes started.</returns>
     public int RefreshPopular()
@@ -767,7 +771,7 @@ public sealed class CachingDnsClient : IDnsClient
             Entry entry = pair.Value;
             if (Volatile.Read(ref entry.Uses) < threshold || now >= entry.ExpiresAt) continue;
             long left = entry.ExpiresAt - now;
-            if (left > Math.Max(KeepFreshWindowMilliseconds, (entry.ExpiresAt - entry.StoredAt) / 10)) continue;
+            if (left > KeepFreshWindowMilliseconds) continue;
             int length = WriteQueryFromKey(pair.Key, query);
             if (length > 0 && StartRefresh(entry, query[..length], now, CacheRefreshReason.KeepFresh)) started++;
             if (started >= top) break;

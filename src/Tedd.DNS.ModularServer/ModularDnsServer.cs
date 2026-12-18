@@ -980,15 +980,20 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     /// <summary>Takes a sample of the traffic metrics each <see cref="DnsMetricsHistory.Interval"/> until the server stops.</summary>
     private async Task MetricsLoopAsync()
     {
-        using var timer = new PeriodicTimer(Metrics.Interval / MetricsSampleBeats);
+        using var timer = new PeriodicTimer(Metrics.Interval);
         try
         {
-            int tick = 0;
+            long lastKeepFresh = Environment.TickCount64;
             while (await timer.WaitForNextTickAsync(_stop.Token).ConfigureAwait(false))
             {
-                RefreshPopularAnswers();
-                // The timer runs at the keep-fresh beat; a metrics sample is due every few beats.
-                if (++tick % MetricsSampleBeats == 0) TakeMetricsSample();
+                TakeMetricsSample();
+                // The keep-fresh check runs on the metrics beat, but only every KeepFreshCheckInterval.
+                long now = Environment.TickCount64;
+                if (now - lastKeepFresh >= (long)KeepFreshCheckInterval.TotalMilliseconds - 500)
+                {
+                    lastKeepFresh = now;
+                    RefreshPopularAnswers();
+                }
             }
         }
         catch (OperationCanceledException)
@@ -996,8 +1001,11 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         }
     }
 
-    /// <summary>The beats of the keep-fresh refresh in one metrics interval: 2 beats of 5 seconds in 10 seconds.</summary>
-    private const int MetricsSampleBeats = 2;
+    /// <summary>
+    /// The interval of the keep-fresh check. It must be shorter than <see cref="CachingDnsClient.KeepFreshWindowMilliseconds"/>,
+    /// so that each popular answer is seen at least once in the window before its expiry.
+    /// </summary>
+    public static readonly TimeSpan KeepFreshCheckInterval = TimeSpan.FromSeconds(30);
 
     /// <summary>Keep often used domains fresh: starts the background refreshes of the popular answers that expire soon.</summary>
     public int RefreshPopularAnswers()

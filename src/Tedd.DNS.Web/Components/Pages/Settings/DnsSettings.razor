@@ -301,7 +301,7 @@
             </SettingsRow>
         }
         <SettingsRow Name="Keep often used domains fresh" For="cache-keep-fresh" Key="@DnsConfigKeys.CacheKeepFreshCount" Error="@cacheKeepFresh.Error"
-                     Help="The server refreshes the answers of this many most used domains in the background shortly before they expire (in the last 10 % of their time to live), without a request. The next question for them then finds a fresh answer and does not wait for the upstream servers. A domain that is no longer asked for drops out after a few refreshes. 0 turns this off.">
+                     Help="The server refreshes the answers of this many most used domains in the background in the last minute before they expire, without a request. The server checks every 30 seconds. The next question for them then finds a fresh answer and does not wait for the upstream servers. A domain that is no longer asked for drops out after a few refreshes. 0 turns this off.">
             <div class="settings-inline">
                 <input id="cache-keep-fresh" class="input @(cacheKeepFresh.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheKeepFresh.Value" @bind:event="oninput" />
                 <span class="settings-unit">most used domains (0 to 1000000)</span>

@@ -221,10 +221,10 @@ public sealed class CacheStaleTests
         await QueryAsync(cache);
         await QueryAsync(cache);
         clock.Advance(TimeSpan.FromSeconds(200));
-        Assert.AreEqual(0, cache.RefreshPopular(), "100 of 300 seconds left: not near expiry.");
+        Assert.AreEqual(0, cache.RefreshPopular(), "100 seconds left: more than one minute.");
 
         clock.Advance(TimeSpan.FromSeconds(75));
-        Assert.AreEqual(1, cache.RefreshPopular(), "25 of 300 seconds left: in the last 10 %.");
+        Assert.AreEqual(1, cache.RefreshPopular(), "25 seconds left: in the last minute.");
         await WaitForAsync(() => cache.Refreshes == 1);
         Assert.AreEqual(2, upstream.Calls);
 
