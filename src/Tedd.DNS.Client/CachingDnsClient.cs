@@ -189,7 +189,7 @@ public sealed class CachingDnsClient : IDnsClient
         Upstream = new UpstreamClient(this);
     }
 
-    /// <summary>Calls of <see cref="QueryAsync"/> that the cache answered without a wait: fresh, aged, or quick reply.</summary>
+    /// <summary>Lookups (<see cref="QueryAsync"/> or <see cref="TryGetCached"/>) that the cache answered without a wait: fresh, aged, or quick reply.</summary>
     public long Hits => Interlocked.Read(ref _hits);
     /// <summary>Queries that went to the inner client, through <see cref="QueryAsync"/> or <see cref="Upstream"/>.</summary>
     public long Misses => Interlocked.Read(ref _misses);
@@ -489,6 +489,8 @@ public sealed class CachingDnsClient : IDnsClient
             AgeTtls(response, entry.TtlOffsets, ageSeconds);
         }
 
+        // A normal lookup that gives an answer is a hit, whichever caller made it (QueryAsync or a script through TryGetCached).
+        if (mode == LookupMode.Normal) Interlocked.Increment(ref _hits);
         if (refresh) StartRefresh(entry, query, now);
         else if (staleTtl is not null) Interlocked.Increment(ref _staleHits);
         return stored.Length;
@@ -610,11 +612,7 @@ public sealed class CachingDnsClient : IDnsClient
     public async ValueTask<int> QueryAsync(ReadOnlyMemory<byte> query, Memory<byte> responseBuffer, CancellationToken cancellationToken = default)
     {
         int cached = TryGetCached(query.Span, responseBuffer.Span);
-        if (cached > 0)
-        {
-            Interlocked.Increment(ref _hits);
-            return cached;
-        }
+        if (cached > 0) return cached;
         int length;
         try
         {

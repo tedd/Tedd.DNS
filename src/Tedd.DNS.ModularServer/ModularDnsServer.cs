@@ -946,16 +946,48 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     /// <summary>Stores all buffered query log records now.</summary>
     public ValueTask FlushLogAsync(CancellationToken cancellationToken = default) => _log.FlushAsync(cancellationToken);
 
+    /// <summary>
+    /// The answer caches in use: of the resolution mode (both caches of the resolution from the root servers), of the
+    /// upstream servers, and of the upstream servers that scripts chose. Each cache once.
+    /// </summary>
+    internal IEnumerable<CachingDnsClient> ActiveCaches()
+    {
+        var seen = new HashSet<CachingDnsClient>(ReferenceEqualityComparer.Instance);
+        if (_cache is { } current && seen.Add(current)) yield return current;
+        if (_forwardCache is { } forward && seen.Add(forward)) yield return forward;
+        if (_recursive && _root is { } root)
+        {
+            if (root.Plain is CachingDnsClient plain && seen.Add(plain)) yield return plain;
+            if (root.Secure is CachingDnsClient secure && seen.Add(secure)) yield return secure;
+        }
+        foreach (IDnsClient client in _clients.Values)
+            if (client is CachingDnsClient cache && seen.Add(cache)) yield return cache;
+    }
+
+    /// <summary>The entries, hits, and misses of all answer caches in use.</summary>
+    private (int Entries, long Hits, long Misses) CacheTotals()
+    {
+        int entries = 0;
+        long hits = 0, misses = 0;
+        foreach (CachingDnsClient cache in ActiveCaches())
+        {
+            entries += cache.Count;
+            hits += cache.Hits;
+            misses += cache.Misses;
+        }
+        return (entries, hits, misses);
+    }
+
     public ModularServerStatistics GetStatistics()
     {
         long[] byStatus = new long[_byStatus.Length];
         for (int i = 0; i < byStatus.Length; i++) byStatus[i] = Interlocked.Read(ref _byStatus[i]);
         long scriptErrors = 0;
         foreach (LoadedScript script in _generation.All) scriptErrors += Interlocked.Read(ref script.Errors);
-        CachingDnsClient? cache = _cache;
         RootClients? root = _root;
+        (int cacheEntries, long cacheHits, long cacheMisses) = CacheTotals();
         return new ModularServerStatistics(StartedAt, Interlocked.Read(ref _requests), byStatus, scriptErrors, _log.RecordsWritten, _log.RecordsDropped,
-            cache?.Count ?? 0, cache?.Hits ?? 0, cache?.Misses ?? 0, _dns?.OpenTcpConnections ?? 0, Interlocked.Read(ref _polls), Interlocked.Read(ref _reloads),
+            cacheEntries, cacheHits, cacheMisses, _dns?.OpenTcpConnections ?? 0, Interlocked.Read(ref _polls), Interlocked.Read(ref _reloads),
             _recursive, root?.Resolver.ZoneCount ?? 0, root?.Resolver.StepCacheCount ?? 0, root?.Resolver.StepQueries ?? 0, root?.Resolver.ServerQueries ?? 0,
             root?.Validating.SecureCount ?? 0, root?.Validating.InsecureCount ?? 0, root?.Validating.BogusCount ?? 0, root?.Validating.IndeterminateCount ?? 0);
     }

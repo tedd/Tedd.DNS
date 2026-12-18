@@ -72,6 +72,19 @@ public sealed class ScriptForwardCacheTests
     }
 
     [TestMethod]
+    public async Task AnAnswerFromTheCache_ThroughAScript_CountsAsAHit()
+    {
+        var upstream = new Upstream();
+        await using var cache = new CachingDnsClient(upstream, new DnsCacheOptions());
+
+        Assert.AreEqual((DnsQueryStatus.Forwarded, "192.0.2.1", true), await ForwardAsync(cache));
+        Assert.AreEqual((DnsQueryStatus.Cached, "192.0.2.1", true), await ForwardAsync(cache));
+        Assert.AreEqual((DnsQueryStatus.Cached, "192.0.2.1", true), await ForwardAsync(cache));
+        Assert.AreEqual(2, cache.Hits, "The script path reads the cache with TryGetCached; each answer from it is a hit.");
+        Assert.AreEqual(1, cache.Misses);
+    }
+
+    [TestMethod]
     public async Task WithoutAStaleAnswer_AnUpstreamFailureIsAServerFailure()
     {
         var upstream = new Upstream { Fail = true };

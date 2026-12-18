@@ -381,8 +381,8 @@ public sealed class CachingTests
         Assert.AreEqual(IPAddress.Parse("192.0.2.99"), TestNet.SingleAddress(cached));
         // A destination that cannot hold the entry is a miss.
         Assert.AreEqual(0, cache.TryGetCached(secondQuery, new byte[20]));
-        // The counters count calls of QueryAsync only.
-        Assert.AreEqual(0, cache.Hits);
+        // A lookup that gives an answer is a hit; TryGetCached does not ask the inner client, so it is never a miss.
+        Assert.AreEqual(1, cache.Hits);
         Assert.AreEqual(0, cache.Misses);
     }
 
