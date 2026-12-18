@@ -8,7 +8,7 @@ product in the same repository. See the [project site](https://tedd.no/Tedd.DNS/
 
 | Package | Content |
 |---|---|
-| `Tedd.DNS.Client` | Client for UDP, TCP, and DNS over TLS. Many servers with failover, a response cache, and DNSSEC validation. |
+| `Tedd.DNS.Client` | Client for UDP, TCP, and DNS over TLS. Multi-server upstream strategies (failover, round-robin, parallel) with per-server latency metrics, response caching with keep-fresh/refresh-ahead/grace period, DNSSEC validation, and a recursive resolver. |
 | `Tedd.DNS.Client.Doh` | DNS over HTTPS (RFC 8484) transport for the client. |
 | `Tedd.DNS.Client.Mdns` | Multicast DNS (RFC 6762) and DNS-SD (RFC 6763) client and passive listener. |
 | `Tedd.DNS.Server` | Server for UDP, TCP, and DNS over TLS. Binds to one or many addresses or interfaces. |

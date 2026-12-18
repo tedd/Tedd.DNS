@@ -93,7 +93,7 @@
         <article>
           <span class="step">01 / Forwarding &amp; Encryption</span>
           <h3>Fast upstream resolution</h3>
-          <p>Forward queries over UDP, TCP, DNS over TLS, or DNS over HTTPS with automatic failover and per-domain conditional forwarding (for example, routing <code>home.lan</code> to your router). Serve DNS over TLS and DNS over HTTPS to your devices, with HTTP/1.1, HTTP/2, and HTTP/3 (QUIC), switched on from a card in the DNS settings.</p>
+          <p>Forward queries over UDP, TCP, DNS over TLS, or DNS over HTTPS with selectable <strong>failover</strong>, <strong>round-robin</strong>, or <strong>parallel</strong> strategies, per-server latency metrics, and per-domain conditional forwarding (for example, routing <code>home.lan</code> to your router). Serve DNS over TLS and DNS over HTTPS to your devices, with HTTP/1.1, HTTP/2, and HTTP/3 (QUIC), switched on from a card in the DNS settings.</p>
         </article>
         <article>
           <span class="step">02 / Web UI &amp; Scripting</span>
@@ -103,22 +103,22 @@
         <article>
           <span class="step">03 / Filtering</span>
           <h3>Block lists, rules &amp; groups</h3>
-          <p>Subscribe to block and allow lists in hosts-file, Adblock Plus/AdGuard filter, one-per-line, or custom regex syntax, detected automatically. Paste many list URLs at once, each list with its own update interval. Add exact or regular-expression rules, apply different policies to client groups, enforce per-client rate limits, and pause blocking with one click.</p>
+          <p>Subscribe to block and allow lists in hosts-file, Adblock Plus/AdGuard filter, one-per-line, or custom regex syntax, detected automatically. Lists are kept as compact UTF-8 bytes with zero-allocation compiled wildcard matching (<code>WildcardSet</code>). Paste many list URLs at once, search lists by exact, subdomain, wildcard, or regex mode, apply different policies to client groups, enforce per-client rate limits, and pause blocking with one click.</p>
         </article>
         <article>
-          <span class="step">04 / Local DNS</span>
-          <h3>Internal hostnames</h3>
-          <p>Define local A, AAAA, CNAME, SRV, TXT, and other records for devices and services on your network, with bulk import and export in zone-file format. Serve complete zones from zone files in BIND format, uploaded in the browser or read from the disk of the server.</p>
+          <span class="step">04 / Local DNS &amp; Discovery</span>
+          <h3>Internal hostnames &amp; LAN</h3>
+          <p>Define local A, AAAA, CNAME, SRV, TXT, and PTR records with zone-file import/export, and automatically discover LAN devices over <strong>mDNS</strong>, <strong>LLMNR</strong>, and <strong>NetBIOS</strong> with auto forward and reverse DNS. Serve complete authoritative zones from BIND-format zone files uploaded in the browser or read from disk.</p>
         </article>
         <article>
           <span class="step">05 / Visibility</span>
-          <h3>Dashboard &amp; query log</h3>
-          <p>Monitor live traffic and search historical queries by domain, client, record type, or status. Allow or block any domain directly from its log entry.</p>
+          <h3>Dashboard, metrics &amp; query log</h3>
+          <p>Monitor live traffic, explore the advanced metrics view with per-upstream latency percentiles (p50/p95/p99), and search historical queries by domain, client, record type, or status. Allow or block any domain directly from its log entry.</p>
         </article>
         <article>
           <span class="step">06 / Operations</span>
           <h3>Auth, storage &amp; clustering</h3>
-          <p>Supports password, TOTP authenticator, passkey, Google, and Microsoft Entra ID sign-in, with optional per-client view restrictions. Start with SQLite, or point multiple nodes at SQL Server, MySQL, or PostgreSQL to sync changes automatically.</p>
+          <p>Supports password, TOTP authenticator, passkey, Google, and Microsoft Entra ID sign-in, with optional per-client view restrictions. Start with SQLite, or point multiple nodes at SQL Server, MySQL, or PostgreSQL to sync changes and share cache automatically, with periodic storage maintenance and degraded startup if storage is unreachable.</p>
         </article>
         <article>
           <span class="step">07 / Recursive Resolution</span>
@@ -126,9 +126,9 @@
           <p>Optionally skip upstream resolvers entirely: the server walks from the root servers down through the delegations, with QNAME minimisation (RFC 9156), a cache per zone, an editable root server list, and DNSSEC validation from the IANA trust anchors. Route single domains to the root servers with a conditional rule.</p>
         </article>
         <article>
-          <span class="step">08 / Cache</span>
-          <h3>Grace period &amp; flush</h3>
-          <p>Expired answers stay for a grace period (one day by default) and are served when upstreams fail (RFC 8767). Quick reply answers from the cache at once and refreshes in the background. Flush all answers or a name pattern such as <code>*.example.com</code>, across every node of a cluster.</p>
+          <span class="step">08 / Cache &amp; Resilience</span>
+          <h3>Freshness, grace &amp; emergency mode</h3>
+          <p>Pooled chunked caches support <strong>keep fresh</strong> (proactive refresh before expiry), <strong>refresh ahead</strong> (prefetch in the last 10% of TTL), <strong>grace cache</strong> (serve stale on upstream failure, RFC 8767), and <strong>emergency mode</strong> during outages. Flush all answers or a name pattern such as <code>*.example.com</code> across every node of a cluster.</p>
         </article>
         <article>
           <span class="step">09 / Migration &amp; AI</span>
@@ -445,11 +445,15 @@ server.Start();</code></pre>
         </div>
       </div>
       <div class="package-table" role="table" aria-label="NuGet packages">
-        <div role="row"><code role="cell">Tedd.DNS.Client</code><span role="cell">UDP, TCP, and DNS over TLS client with failover, caching with a grace period, DNSSEC validation, and a recursive resolver from the root servers.</span></div>
+        <div role="row"><code role="cell">Tedd.DNS.Client</code><span role="cell">UDP, TCP, and DNS over TLS client with failover/round-robin/parallel upstream strategies, per-server latency metrics, caching with keep-fresh/refresh-ahead/grace period, DNSSEC validation, and a recursive resolver from the root servers.</span></div>
         <div role="row"><code role="cell">Tedd.DNS.Client.Doh</code><span role="cell">DNS over HTTPS (RFC 8484) transport for the client, over HTTP/1.1, HTTP/2, or HTTP/3.</span></div>
+        <div role="row"><code role="cell">Tedd.DNS.Client.Mdns</code><span role="cell">Multicast DNS (RFC 6762) and DNS-SD (RFC 6763) client and passive listener.</span></div>
         <div role="row"><code role="cell">Tedd.DNS.Server</code><span role="cell">UDP, TCP, and DNS over TLS server supporting multiple endpoints and interfaces.</span></div>
         <div role="row"><code role="cell">Tedd.DNS.Server.Doh</code><span role="cell">DNS over HTTPS endpoint for ASP.NET Core and standalone hosting, with HTTP/3 over QUIC.</span></div>
+        <div role="row"><code role="cell">Tedd.DNS.Server.Mdns</code><span role="cell">Multicast DNS (RFC 6762) and DNS-SD (RFC 6763) responder/server with announcements and goodbyes.</span></div>
         <div role="row"><code role="cell">Tedd.DNS.ZoneFiles</code><span role="cell">Zone file reader in BIND format: $ORIGIN, $TTL, $GENERATE, $INCLUDE, and lists of files and directories on disk with change detection.</span></div>
+        <div role="row"><code role="cell">Tedd.DNS.Llmnr</code><span role="cell">Link-Local Multicast Name Resolution (RFC 4795) client and server over IPv4/IPv6 UDP and TCP.</span></div>
+        <div role="row"><code role="cell">Tedd.DNS.NetBios</code><span role="cell">High-performance asynchronous NetBIOS Name Service (NBNS / NBSTAT, RFC 1001/1002) client and server.</span></div>
         <div role="row"><code role="cell">Tedd.DNS.Core</code><span role="cell">Wire-format reader/writer, IANA record types, EDNS(0), and DNSSEC primitives.</span></div>
       </div>
       <p class="model-note">See <a href="https://github.com/tedd/Tedd.DNS/tree/main/src/Tedd.DNS.SimpleDnsServer">Tedd.DNS.SimpleDnsServer</a> for a minimal standalone forwarding server built directly on the libraries, and <a href="https://github.com/tedd/Tedd.DNS#1-the-libraries">README.md</a> for buffer-level zero-allocation examples.</p>
@@ -459,7 +463,7 @@ server.Start();</code></pre>
       <div class="section-intro">
         <div>
           <p class="eyebrow">Scope &amp; Status</p>
-          <h2>Version 0.2.0</h2>
+          <h2>Version 0.5.0</h2>
         </div>
         <p>Current scope and known limitations.</p>
       </div>

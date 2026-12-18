@@ -33,11 +33,15 @@ allocates nothing in the steady state when you supply the memory. A simple objec
 
 | Package | Content |
 |---|---|
-| `Tedd.DNS.Client` | Client for UDP, TCP, and DNS over TLS. Many servers with failover, a response cache with a grace period, DNSSEC validation, and a recursive resolver that starts at the root servers. |
+| `Tedd.DNS.Client` | Client for UDP, TCP, and DNS over TLS. Multi-server upstream strategies (failover, round-robin, parallel) with per-server latency metrics, a response cache with keep-fresh/refresh-ahead/grace period, DNSSEC validation, and a recursive resolver that starts at the root servers. |
 | `Tedd.DNS.Client.Doh` | DNS over HTTPS (RFC 8484) transport for the client, over HTTP/1.1, HTTP/2, or HTTP/3. |
+| `Tedd.DNS.Client.Mdns` | Multicast DNS (RFC 6762) and DNS-SD (RFC 6763) client and passive listener. |
 | `Tedd.DNS.Server` | Server for UDP, TCP, and DNS over TLS. Binds to one or many addresses or interfaces. |
 | `Tedd.DNS.Server.Doh` | DNS over HTTPS endpoint for ASP.NET Core, and a standalone host with HTTP/3 over QUIC. |
+| `Tedd.DNS.Server.Mdns` | Multicast DNS (RFC 6762) and DNS-SD (RFC 6763) responder/server with announcements and goodbyes. |
 | `Tedd.DNS.ZoneFiles` | Reader for zone files in BIND format: `$ORIGIN`, `$TTL`, `$GENERATE`, `$INCLUDE`, and lists of files and directories on disk with change detection. |
+| `Tedd.DNS.Llmnr` | Link-Local Multicast Name Resolution (RFC 4795) client and server over IPv4/IPv6 UDP and TCP. |
+| `Tedd.DNS.NetBios` | Asynchronous NetBIOS Name Service (NBNS / NBSTAT, RFC 1001/1002) client and server. |
 | `Tedd.DNS.Core` | The wire format: reader and writer, all record types, EDNS(0), and DNSSEC primitives. The others bring it in. |
 
 - IPv4 and IPv6, Windows and Linux.
@@ -174,28 +178,35 @@ your lists, and shows what happens. Its logic is a set of C# scripts that you ca
 
 - **Blocking.** Block lists and allow lists from the internet or from files, with domains, wildcard patterns, or regular
   expressions as entries. The server reads hosts files, filter lists (Adblock Plus, AdGuard), one entry for each line,
-  or a custom regular expression; it detects the syntax from the first 1000 lines, or you select it. The add dialog
-  takes many addresses, one for each line, and can check a list before it is saved. Each list has its own download
-  interval (7 days by default), and in a cluster one server downloads a list for all servers. Exact and
+  or a custom regular expression; it detects the syntax from the first 1000 lines, or you select it. Lists are stored as
+  compact UTF-8 bytes and wildcard lists compile to a zero-allocation `WildcardSet` (SwissTable exact index, compressed
+  radix trees, and n-gram prefiltering). The add dialog takes many addresses, one for each line, and can check a list
+  before it is saved; the list search page supports exact, subdomain, wildcard, and regex search modes. Each list has
+  its own download interval (7 days by default), and in a cluster one server downloads a list for all servers. Exact and
   regular-expression rules, groups of clients with their own rules, and a pause switch.
 - **Pi-hole import.** The backup page reads a Pi-hole 6 teleporter file (zip) and adds its lists, domain rules, groups,
   and clients. The import adds and never replaces; the page shows what it adds, and what it skips, before you confirm.
 - **Resolution.** Two modes. *Upstream servers* (default): the server forwards each question to upstream resolvers over
-  UDP, TCP, DNS over TLS, or DNS over HTTPS. *From the root servers*: the server resolves each name itself, from the root
-  servers down through the delegations, so that no upstream resolver sees the questions. It uses QNAME minimisation
-  (RFC 9156), a cache for each zone, and optional DNSSEC validation from the IANA trust anchors. The root server list
-  is editable. A conditional forwarding rule with the server `root` resolves one domain from the root servers in the
-  upstream mode; scripts can use both ways in both modes.
-- **Cache.** The answers stay in memory for their TTL. After expiry, an answer stays for a grace period (one day by
-  default): if the upstream servers fail or answer SERVFAIL, the server sends the old answer with TTL 30 (RFC 8767).
-  *Quick reply* (off by default) sends a recently expired answer at once and refreshes it in the background.
-  **Tools > Cache** (with a shortcut on the dashboard) flushes all answers, or the names that match a pattern such as
-  `*.example.com`. The other servers of a cluster flush at their next poll of the store.
-- **Local DNS.** Records for the devices of your network, with zone-file import and export.
+  UDP, TCP, DNS over TLS, or DNS over HTTPS using a selectable strategy (*failover*, *round-robin*, or *parallel*), with
+  per-server latency metrics (p50/p95/p99 and error counts). *From the root servers*: the server resolves each name
+  itself, from the root servers down through the delegations, so that no upstream resolver sees the questions. It uses
+  QNAME minimisation (RFC 9156), a cache for each zone, and optional DNSSEC validation from the IANA trust anchors. The
+  root server list is editable. A conditional forwarding rule with the server `root` resolves one domain from the root
+  servers in the upstream mode; scripts can use both ways in both modes.
+- **Cache & emergency mode.** Answers stay in pooled chunked memory for their TTL with three freshness controls:
+  *Keep fresh* proactively refreshes cached answers in the last minute before expiry; *Refresh ahead* prefetches
+  frequently used names in the last 10% of their TTL; and *Grace cache* keeps expired answers (one day by default) to
+  serve when upstreams fail or answer SERVFAIL (RFC 8767). *Emergency mode* preserves cached answers and delegations
+  during extended upstream or internet outages. **Tools > Cache** (with a shortcut on the dashboard) flushes all answers
+  or names matching a pattern such as `*.example.com` across every node of a cluster.
+- **Local DNS & LAN discovery.** Records for the devices of your network with automatic reverse lookup (PTR) support
+  and zone-file import and export. Optional passive and active discovery over **mDNS**, **LLMNR**, and **NetBIOS Name
+  Service** automatically publishes forward and reverse DNS for discovered LAN hosts.
 - **Zones.** Zone files in BIND format, which you upload or write in the browser, or which the server reads from
-  paths on its disk at start-up and again when a file changes. The server answers the names of a zone as its
-  authority: records, wildcards, delegations, and the SOA record for a name that does not exist.
-- **Dashboard and query log.** Live statistics, search, and one-click allow or block from the log.
+  paths on its disk at start-up and again when a file changes. Backed by chunked unmanaged storage with direct
+  wire-buffer responses for records, wildcards, delegations, and SOA records.
+- **Dashboard and query log.** Live statistics, an advanced metrics view with per-upstream latency percentiles, search,
+  and one-click allow or block from the log. Time settings accept human-readable durations such as `1h 30m` or `2d`.
 - **C# scripts.** Each request runs through scripts with a request object and a response object, in the manner of
   Varnish VCL. The built-in scripts are visible and documented, but not editable; you can clone them or turn them off. The editor is
   Monaco. Scripts get a DNS client for forwarding, cached key-value tables and lists, timers, and start-up and
@@ -209,8 +220,10 @@ your lists, and shows what happens. Its logic is a set of C# scripts that you ca
   addresses and HTTP versions, on the card **DNS over HTTPS** of **Settings > DNS**.
 - **Users.** Administrators and users, sign-in with password, authenticator app, passkey, Google, or Microsoft Entra ID.
   A user can be restricted to the data of given client addresses.
-- **Storage modules.** All configuration and data go through one module: SQLite (default), files, SQL Server,
-  MySQL or MariaDB, PostgreSQL. The program needs only the module name and its configuration string.
+- **Storage modules & maintenance.** All configuration and data go through one module: SQLite (default), files, SQL Server,
+  MySQL or MariaDB, PostgreSQL. The program needs only the module name and its configuration string. Periodic storage
+  maintenance (configurable from the web UI and MCP) compacts and trims old data, and if the storage backend is
+  unavailable at startup the web interface enters degraded mode with login blocked until storage recovers.
 - **Cluster.** Several servers can use one database. A change that one server stores reaches the others through
   synchronization tokens (poll interval 60 seconds by default).
 
@@ -330,12 +343,12 @@ The tests write their data below `TEDD_DNS_TEST_ROOT`, or below the temporary fo
 |---|---|
 | Push to `main` or a pull request | Build and tests on Linux and Windows, and a build and start test of the Docker images. |
 | Push to `deploy` | The four container images (`tedd-dns`, `tedd-dns-ui`, `tedd-dns-server`, `tedd-dns-simple`) go to `ghcr.io/tedd`, for `linux/amd64` and `linux/arm64`, with the tag `latest`. |
-| Push to `deploy` with a new `<Version>` in `Directory.Build.props` | The six library packages go to nuget.org. |
+| Push to `deploy` with a new `<Version>` in `Directory.Build.props` | The ten library packages go to nuget.org. |
 | Push to `deploy` that changes `site/` | The project site goes to GitHub Pages. |
 
 ## Status and limits
 
-The current version is 0.4.0.
+The current version is 0.5.0.
 
 - The target framework is .NET 10.
 - DNSSEC validation supports the RSA and ECDSA algorithms. Ed25519 and Ed448 are not supported.
