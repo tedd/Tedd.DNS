@@ -262,8 +262,8 @@
                 <input id="discovery-domain" class="input mono" autocomplete="off" spellcheck="false" placeholder="home.lan" @bind="discoveryDomain" />
             </div>
             <div class="field discovery-ttl">
-                <label for="discovery-ttl">TTL <span class="optional">seconds</span></label>
-                <input id="discovery-ttl" class="input" type="number" min="0" max="86400" step="1" @bind="discoveryTtl" />
+                <label for="discovery-ttl">TTL <span class="optional">for example 60s, 5m, 1h</span></label>
+                <input id="discovery-ttl" class="input" autocomplete="off" spellcheck="false" @bind="discoveryTtl" />
             </div>
             <div class="field discovery-save">
                 <button type="submit" class="btn" disabled="@busy">Save options</button>
@@ -367,8 +367,8 @@
                         </select>
                     </div>
                     <div class="field">
-                        <label for="record-ttl">TTL <span class="optional">seconds</span></label>
-                        <input id="record-ttl" class="input" type="number" min="0" max="@MaxTtl" step="1" value="@editTtl" @oninput="e => { editTtl = e.Value?.ToString() ?? string.Empty; Revalidate(); }" />
+                        <label for="record-ttl">TTL <span class="optional">for example 300, 5m, 1h, 1d</span></label>
+                        <input id="record-ttl" class="input" autocomplete="off" spellcheck="false" value="@editTtl" @oninput="e => { editTtl = e.Value?.ToString() ?? string.Empty; Revalidate(); }" />
                     </div>
                 </div>
                 <div class="field">
@@ -546,7 +546,7 @@
     private List<DnsData.DiscoveredHostEntry> discovered = [];
     private string? loadError, scriptNotice, typeFilter, editError, bulkError, discoveryError;
     private string search = "", editName = "", editType = "A", editValue = "", editTtl = "";
-    private string discoveryDomain = DnsConfigKeys.DefaultDiscoveryDomain, discoveryTtl = DnsConfigKeys.DefaultDiscoveryTtl.ToString();
+    private string discoveryDomain = DnsConfigKeys.DefaultDiscoveryDomain, discoveryTtl = DnsDuration.Format(DnsConfigKeys.DefaultDiscoveryTtl);
     private int page;
     private bool zoneView, busy, submitted, editReverse, bulkOpen, bulkReverse, autoReverse;
     private bool mdnsEnabled, llmnrEnabled, netbiosEnabled, discoveryAutoForward = true, discoveryAutoReverse = true;
@@ -574,7 +574,7 @@
         discoveryAutoForward = Settings.GetBoolean(DnsConfigKeys.DiscoveryAutoForward, true);
         discoveryAutoReverse = Settings.GetBoolean(DnsConfigKeys.DiscoveryAutoReverse, true);
         discoveryDomain = Settings.Get(DnsConfigKeys.DiscoveryDomain, DnsConfigKeys.DefaultDiscoveryDomain);
-        discoveryTtl = Settings.GetInt32(DnsConfigKeys.DiscoveryTtl, DnsConfigKeys.DefaultDiscoveryTtl).ToString();
+        discoveryTtl = DnsDuration.Format(Settings.GetInt32(DnsConfigKeys.DiscoveryTtl, DnsConfigKeys.DefaultDiscoveryTtl));
     }
 
     private async Task LoadDiscoveredAsync()
@@ -618,9 +618,9 @@
         {
             domain = DnsData.NormalizeZoneName(domain)!;
         }
-        if (!int.TryParse(discoveryTtl.Trim(), out int ttl) || ttl < 0 || ttl > 86_400)
+        if (!DnsDuration.TryParse(discoveryTtl, out long ttl) || ttl < 0 || ttl > 86_400)
         {
-            discoveryError = "The TTL must be a number of seconds from 0 to 86400.";
+            discoveryError = "The TTL must be a duration from 0s to 1d, for example 60s, 5m or 1h. A plain number is seconds.";
             return;
         }
         busy = true;
@@ -630,7 +630,7 @@
             await Settings.SetAsync(DnsConfigKeys.DiscoveryTtl, ttl);
             await Host.NotifyChangedAsync();
             discoveryDomain = domain;
-            discoveryTtl = ttl.ToString();
+            discoveryTtl = DnsDuration.Format(ttl);
             Toasts.Show("Saved network discovery options.");
         }
         catch (Exception e)
@@ -668,7 +668,7 @@
         if (!IPAddress.TryParse(host.Address, out IPAddress? ip)) return;
         string type = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? "A" : "AAAA";
         string fqdn = FormatDiscoveredName(host.Label);
-        uint ttl = uint.TryParse(discoveryTtl, out uint t) ? t : DefaultTtl;
+        uint ttl = DnsDuration.TryParse(discoveryTtl, out long t) && t is >= 0 and <= MaxTtl ? (uint)t : DefaultTtl;
         LocalRecord? record = Normalize(fqdn, type, ip.ToString(), ttl, null, out string? error);
         if (record is null)
         {
@@ -1001,12 +1001,13 @@
         editPreview = [];
         var result = new List<LocalRecord>();
         if (editing is null || records is null) return result;
-        if (!uint.TryParse(editTtl.Trim(), out uint ttl) || ttl > MaxTtl)
+        if (!DnsDuration.TryParse(editTtl, out long ttlSeconds) || ttlSeconds < 0 || ttlSeconds > MaxTtl)
         {
-            editError = $"The TTL must be a number of seconds from 0 to {MaxTtl}.";
+            editError = $"The TTL must be a duration from 0s to {DnsDuration.Format(MaxTtl)}, for example 300, 5m, 1h or 1d. A plain number is seconds.";
             return result;
         }
         string? keepType = editing.Id.Length == 0 ? null : editing.Type.ToUpperInvariant();
+        uint ttl = (uint)ttlSeconds;
         LocalRecord? record = Normalize(editName, editType, editValue, ttl, keepType, out editError);
         if (record is null) return result;
         record.Id = editing.Id;

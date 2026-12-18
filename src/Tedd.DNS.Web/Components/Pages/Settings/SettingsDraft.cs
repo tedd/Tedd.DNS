@@ -1,4 +1,5 @@
 using System.Globalization;
+using Tedd.DNS.Modular;
 using Tedd.DNS.Web.Services;
 
 namespace Tedd.DNS.Web.Components.Pages.SettingsPages;
@@ -11,13 +12,21 @@ namespace Tedd.DNS.Web.Components.Pages.SettingsPages;
 public sealed class SettingsField
 {
     private readonly Func<string?, string> _read;
+    private readonly Func<string, string>? _write;
 
-    internal SettingsField(string key, Func<string?, string> read, string? raw)
+    internal SettingsField(string key, Func<string?, string> read, string? raw, Func<string, string>? write = null)
     {
         Key = key;
         _read = read;
+        _write = write;
         Stored = Value = read(raw);
     }
+
+    /// <summary>The text that the store gets for <see cref="Value"/>: the value itself, or for a duration the number.</summary>
+    internal string StoredForm => _write is null ? Value : _write(Value);
+
+    /// <summary>The length of one unit of the stored number in seconds, for a duration field; otherwise 0.</summary>
+    public long DurationUnit { get; internal init; }
 
     public string Key { get; }
 
@@ -80,6 +89,41 @@ public sealed class SettingsField
         Value = number.ToString(CultureInfo.InvariantCulture);
         return true;
     }
+
+    /// <summary>
+    /// Checks that the value is a duration ("90", "5m", "1h 30m", "2d") in a range of the stored unit (seconds, or days for
+    /// a field of days), and writes it in its short form ("1h 30m").
+    /// </summary>
+    /// <returns>False with <see cref="Error"/> set if the value is not valid.</returns>
+    public bool RequireDuration(long minimum, long maximum)
+    {
+        long unit = Math.Max(1, DurationUnit);
+        string text = Value.Trim();
+        // For a field of days a plain number is days, as the store keeps it.
+        bool parsed = unit > 1 && long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out long plain)
+            ? TryScale(plain, unit, out long seconds)
+            : DnsDuration.TryParse(text, out seconds);
+        if (!parsed || seconds % unit != 0 || seconds / unit < minimum || seconds / unit > maximum)
+        {
+            Error = unit == DnsDuration.Day
+                ? $"Enter a number of days or a duration in whole days from {DnsDuration.Format(minimum * unit)} to {DnsDuration.Format(maximum * unit)}, for example 30, 30d, 2w or 1y."
+                : $"Enter a duration from {DnsDuration.Format(minimum * unit)} to {DnsDuration.Format(maximum * unit)}, for example 90s, 5m, 1h 30m or 2d. A plain number is seconds.";
+            return false;
+        }
+        Value = FormatDuration(seconds, unit);
+        return true;
+    }
+
+    /// <summary>The short form of a duration; 0 of a field of days is "0d".</summary>
+    internal static string FormatDuration(long seconds, long unit) => seconds == 0 && unit == DnsDuration.Day ? "0d" : DnsDuration.Format(seconds);
+
+    private static bool TryScale(long value, long unit, out long seconds)
+    {
+        seconds = 0;
+        if (value > long.MaxValue / unit) return false;
+        seconds = value * unit;
+        return true;
+    }
 }
 
 /// <summary>
@@ -111,6 +155,23 @@ public sealed class SettingsDraft(SettingsService settings)
     /// <summary>A whole number. A stored text that is not a number gives the default, as the readers of the store do.</summary>
     public SettingsField Number(string key, long defaultValue) =>
         Add(key, raw => (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long number) ? number : defaultValue).ToString(CultureInfo.InvariantCulture));
+
+    /// <summary>
+    /// A duration. The store keeps a whole number of <paramref name="unitSeconds"/> (1: seconds, 86400: days); the form shows
+    /// and takes text such as "1h 30m". Validate with <see cref="SettingsField.RequireDuration"/>.
+    /// </summary>
+    public SettingsField Duration(string key, long defaultValue, long unitSeconds = 1)
+    {
+        string Read(string? raw) => SettingsField.FormatDuration((DnsDuration.TryParseConfigValue(key, raw, out long number) ? number : defaultValue) * unitSeconds, unitSeconds);
+        string Write(string value)
+        {
+            if (unitSeconds > 1 && long.TryParse(value.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out long plain)) return plain.ToString(CultureInfo.InvariantCulture);
+            return DnsDuration.TryParse(value, out long seconds) ? (seconds / unitSeconds).ToString(CultureInfo.InvariantCulture) : value;
+        }
+        var field = new SettingsField(key, Read, Raw(key), Write) { DurationUnit = unitSeconds };
+        _fields.Add(field);
+        return field;
+    }
 
     /// <summary>A switch that the DNS server reads. The server accepts true/1/on/yes and false/0/off/no.</summary>
     public SettingsField ServerSwitch(string key, bool defaultValue) => Add(key, raw => raw?.Trim().ToLowerInvariant() switch
@@ -146,7 +207,7 @@ public sealed class SettingsDraft(SettingsService settings)
     {
         foreach (SettingsField field in _fields.Where(f => f.IsDirty).ToList())
         {
-            await settings.SetAsync(field.Key, field.Value, cancellationToken);
+            await settings.SetAsync(field.Key, field.StoredForm, cancellationToken);
             field.Accept(Raw(field.Key));
         }
     }

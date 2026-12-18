@@ -258,8 +258,8 @@
         </SettingsRow>
         <SettingsRow Name="Time window" For="limit-seconds" Key="@UiConfigKeys.RateLimitSeconds" Error="@limitSeconds.Error" Help="The length of the window in which the requests are counted.">
             <div class="settings-inline">
-                <input id="limit-seconds" class="input @(limitSeconds.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="limitSeconds.Value" @bind:event="oninput" />
-                <span class="settings-unit">seconds (1 to 86400)</span>
+                <input id="limit-seconds" class="input @(limitSeconds.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="limitSeconds.Value" @bind:event="oninput" />
+                <span class="settings-unit">@DnsDuration.Hint(1, 86_400)</span>
             </div>
         </SettingsRow>
     </SettingsCard>
@@ -280,8 +280,8 @@
         <SettingsRow Name="Grace period after expiry" For="cache-stale" Key="@DnsConfigKeys.CacheStaleSeconds" Error="@cacheStale.Error"
                      Help="How long an expired answer stays in the cache. A question for an expired answer goes to the upstream servers first; only if they do not answer, or answer with a server failure, the old answer is sent, with a time to live of 30 seconds. 0 removes an answer when it expires.">
             <div class="settings-inline">
-                <input id="cache-stale" class="input @(cacheStale.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheStale.Value" @bind:event="oninput" />
-                <span class="settings-unit">seconds (0 to 3155760000; 86400 is one day)</span>
+                <input id="cache-stale" class="input @(cacheStale.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="cacheStale.Value" @bind:event="oninput" />
+                <span class="settings-unit">@DnsDuration.Hint(0, MaxCacheSeconds)</span>
             </div>
         </SettingsRow>
         <SettingsRow Name="Keep and share the cache" Key="@DnsConfigKeys.CacheShare"
@@ -295,16 +295,16 @@
             <SettingsRow Name="Write delay" For="cache-share-write" Key="@DnsConfigKeys.CacheShareWriteSeconds" Error="@cacheShareWrite.Error"
                          Help="The time between two writes of the changed answers to the database. A longer delay gives fewer, larger writes; the other servers get the answers later.">
                 <div class="settings-inline">
-                    <input id="cache-share-write" class="input @(cacheShareWrite.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheShareWrite.Value" @bind:event="oninput" />
-                    <span class="settings-unit">seconds (1 to 86400)</span>
+                    <input id="cache-share-write" class="input @(cacheShareWrite.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="cacheShareWrite.Value" @bind:event="oninput" />
+                    <span class="settings-unit">@DnsDuration.Hint(1, 86_400)</span>
                 </div>
             </SettingsRow>
         }
         <SettingsRow Name="Early refresh of answers older than" For="cache-refresh-age" Key="@DnsConfigKeys.CacheRefreshAgeSeconds" Error="@cacheRefreshAge.Error"
                      Help="Early refresh: an answer that is not expired but was stored longer ago than this is sent from the cache at once, and a new answer is fetched in the background, so that often used names stay fresh. Works with and without quick reply. 0 turns this off.">
             <div class="settings-inline">
-                <input id="cache-refresh-age" class="input @(cacheRefreshAge.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheRefreshAge.Value" @bind:event="oninput" />
-                <span class="settings-unit">seconds (0 to 3155760000)</span>
+                <input id="cache-refresh-age" class="input @(cacheRefreshAge.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="cacheRefreshAge.Value" @bind:event="oninput" />
+                <span class="settings-unit">@DnsDuration.Hint(0, MaxCacheSeconds)</span>
             </div>
         </SettingsRow>
         <SettingsRow Name="Quick reply" Key="@DnsConfigKeys.CacheQuickReply"
@@ -316,8 +316,8 @@
             <SettingsRow Name="Quick reply after expiry for" For="cache-quick" Key="@DnsConfigKeys.CacheQuickReplySeconds" Error="@cacheQuick.Error"
                          Help="The longest time since expiry for a quick reply. An answer that expired longer ago goes to the upstream servers first, as without quick reply.">
                 <div class="settings-inline">
-                    <input id="cache-quick" class="input @(cacheQuick.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheQuick.Value" @bind:event="oninput" />
-                    <span class="settings-unit">seconds (1 to 3155760000)</span>
+                    <input id="cache-quick" class="input @(cacheQuick.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="cacheQuick.Value" @bind:event="oninput" />
+                    <span class="settings-unit">@DnsDuration.Hint(1, MaxCacheSeconds)</span>
                 </div>
             </SettingsRow>
         }
@@ -340,8 +340,8 @@
             <SettingsRow Name="Look for changes every" For="dns-sync" Key="@DnsConfigKeys.SyncSeconds" Error="@syncSeconds.Error"
                          Help="How often each DNS server reads the store for changes that another program made. The DNS server inside this web interface applies the changes of these pages at once; other DNS servers on the same store apply them after this time.">
                 <div class="settings-inline">
-                    <input id="dns-sync" class="input @(syncSeconds.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="syncSeconds.Value" @bind:event="oninput" />
-                    <span class="settings-unit">seconds (1 to 86400)</span>
+                    <input id="dns-sync" class="input @(syncSeconds.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="syncSeconds.Value" @bind:event="oninput" />
+                    <span class="settings-unit">@DnsDuration.Hint(1, 86_400)</span>
                 </div>
             </SettingsRow>
         </SettingsAdvanced>
@@ -614,18 +614,18 @@
         forwarding = forwardDraft.Add(UiConfigKeys.ConditionalForwarding, raw => SettingsDnsRules.FormatForwarding(SettingsDnsRules.ParseForwarding(raw)));
         limitDraft = NewDraft();
         limitCount = limitDraft.Number(UiConfigKeys.RateLimitCount, 0);
-        limitSeconds = limitDraft.Number(UiConfigKeys.RateLimitSeconds, 60);
+        limitSeconds = limitDraft.Duration(UiConfigKeys.RateLimitSeconds, 60);
         engineDraft = NewDraft();
         cacheEnabled = engineDraft.ServerSwitch(DnsConfigKeys.CacheEnabled, true);
         cacheEntries = engineDraft.Number(DnsConfigKeys.CacheMaxEntries, 100_000);
-        cacheStale = engineDraft.Number(DnsConfigKeys.CacheStaleSeconds, DnsConfigKeys.DefaultCacheStaleSeconds);
+        cacheStale = engineDraft.Duration(DnsConfigKeys.CacheStaleSeconds, DnsConfigKeys.DefaultCacheStaleSeconds);
         cacheQuickReply = engineDraft.ServerSwitch(DnsConfigKeys.CacheQuickReply, false);
-        cacheQuick = engineDraft.Number(DnsConfigKeys.CacheQuickReplySeconds, 3_600);
-        cacheRefreshAge = engineDraft.Number(DnsConfigKeys.CacheRefreshAgeSeconds, DnsConfigKeys.DefaultCacheRefreshAgeSeconds);
+        cacheQuick = engineDraft.Duration(DnsConfigKeys.CacheQuickReplySeconds, 3_600);
+        cacheRefreshAge = engineDraft.Duration(DnsConfigKeys.CacheRefreshAgeSeconds, DnsConfigKeys.DefaultCacheRefreshAgeSeconds);
         cacheShare = engineDraft.ServerSwitch(DnsConfigKeys.CacheShare, true);
-        cacheShareWrite = engineDraft.Number(DnsConfigKeys.CacheShareWriteSeconds, 10);
+        cacheShareWrite = engineDraft.Duration(DnsConfigKeys.CacheShareWriteSeconds, 10);
         unhandled = engineDraft.Add(DnsConfigKeys.Unhandled, raw => raw?.Trim().ToLowerInvariant() switch { "servfail" => "servfail", "drop" => "drop", _ => "refused" });
-        syncSeconds = engineDraft.Number(DnsConfigKeys.SyncSeconds, 60);
+        syncSeconds = engineDraft.Duration(DnsConfigKeys.SyncSeconds, 60);
         emergencyDraft = NewDraft();
         emergencyEnabled = emergencyDraft.ServerSwitch(DnsConfigKeys.EmergencyEnabled, DnsConfigKeys.DefaultEmergencyEnabled);
         emergencyLevel = emergencyDraft.Add(DnsConfigKeys.EmergencyLevel, raw => ModularDnsServer.ParseEmergencyLevel(raw) switch
@@ -891,7 +891,7 @@
     {
         limitDraft.ClearErrors();
         limitCount.RequireNumber(0, 1_000_000);
-        limitSeconds.RequireNumber(1, 86_400);
+        limitSeconds.RequireDuration(1, 86_400);
         if (limitDraft.HasErrors) return;
         await SaveAsync(limitDraft, limitCount.Value == "0" ? "The rate limit is off." : "The rate limit is saved.");
     }
@@ -903,11 +903,11 @@
     {
         engineDraft.ClearErrors();
         cacheEntries.RequireNumber(16, 10_000_000);
-        cacheStale.RequireNumber(0, MaxCacheSeconds);
-        if (cacheQuickReply.IsOn) cacheQuick.RequireNumber(1, MaxCacheSeconds);
-        cacheRefreshAge.RequireNumber(0, MaxCacheSeconds);
-        if (cacheShare.IsOn) cacheShareWrite.RequireNumber(1, 86_400);
-        syncSeconds.RequireNumber(1, 86_400);
+        cacheStale.RequireDuration(0, MaxCacheSeconds);
+        if (cacheQuickReply.IsOn) cacheQuick.RequireDuration(1, MaxCacheSeconds);
+        cacheRefreshAge.RequireDuration(0, MaxCacheSeconds);
+        if (cacheShare.IsOn) cacheShareWrite.RequireDuration(1, 86_400);
+        syncSeconds.RequireDuration(1, 86_400);
         if (engineDraft.HasErrors) return;
         await SaveAsync(engineDraft, "The cache and server options are saved.");
     }

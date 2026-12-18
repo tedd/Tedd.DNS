@@ -14,11 +14,12 @@ internal sealed class ServerConfig(IDnsIoModule io) : IDnsScriptConfig
 
     public string Get(string key, string defaultValue) => _values.TryGetValue(key, out string? value) && !string.IsNullOrWhiteSpace(value) ? value : defaultValue;
 
+    // A key of a duration ("...Seconds", "...Ttl", "...Days") also accepts text such as "1h 30m" (DnsDuration).
     public int GetInt32(string key, int defaultValue) =>
-        _values.TryGetValue(key, out string? value) && int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int result) ? result : defaultValue;
+        _values.TryGetValue(key, out string? value) && DnsDuration.TryParseConfigValue(key, value, out long result) && result is >= int.MinValue and <= int.MaxValue ? (int)result : defaultValue;
 
     public long GetInt64(string key, long defaultValue) =>
-        _values.TryGetValue(key, out string? value) && long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long result) ? result : defaultValue;
+        _values.TryGetValue(key, out string? value) && DnsDuration.TryParseConfigValue(key, value, out long result) ? result : defaultValue;
 
     public bool GetBoolean(string key, bool defaultValue)
     {

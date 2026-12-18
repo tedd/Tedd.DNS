@@ -14,7 +14,7 @@ public static class SettingsCatalog
 {
     private const string SystemPage = "settings", DnsPage = "settings/dns", BlockingPage = "settings/blocking", PrivacyPage = "settings/privacy", SignInPage = "settings/signin", CertificatePage = "settings/certificate", RecordsPage = "records", ZonesPage = "zones", McpPage = "Account/Manage/Mcp";
 
-    public static IReadOnlyList<SettingsKeyInfo> All { get; } =
+    public static IReadOnlyList<SettingsKeyInfo> All { get; } = WithDurations(
     [
         new(DnsConfigKeys.Listen, "The addresses that the DNS servers listen on, separated by commas, spaces, or line breaks: \"*\", an address, \"address:port\", \"[IPv6 address]:port\", or \"if:name\" for a network interface, with \"udp://\", \"tcp://\" or \"tls://\" in front for one transport. A change starts the listeners again. A wrong value stops all DNS answers. The page System shows the open listeners; only this page changes the key.", DnsConfigKeys.DefaultListen, SystemPage, "System"),
         new(DnsConfigKeys.DohListen, "The addresses of DNS over HTTPS: \"*:port\", \"address\" or \"address:port\" (port 443 without one), separated by commas or spaces. Empty: no DNS over HTTPS. A change starts DNS over HTTPS again; the other listeners stay open.", "(none)", DnsPage, "DNS"),
@@ -81,7 +81,30 @@ public static class SettingsCatalog
         new(UiConfigKeys.PasskeySignIn, "\"true\" or \"false\": the sign-in page offers passkeys.", "true", SignInPage, "Sign-in"),
         new(UiConfigKeys.McpEnabled, "\"true\" or \"false\": the MCP server at /mcp accepts the access tokens that users make on the page Your account → AI access (MCP).", "true", McpPage, "AI access (MCP)"),
         new(UiConfigKeys.UpdateCheckEnabled, "\"true\" or \"false\": periodically check GitHub for a newer version of Tedd.DNS and notify users in the web interface.", "true", SystemPage, "System"),
-    ];
+    ]);
+
+    /// <summary>
+    /// The keys of a duration (name ends in "Seconds", "Ttl", or "Days") accept text such as "1h 30m" (see
+    /// <see cref="DnsDuration"/>): their description says so, and their default shows in that form too.
+    /// </summary>
+    private static SettingsKeyInfo[] WithDurations(SettingsKeyInfo[] all)
+    {
+        for (int i = 0; i < all.Length; i++)
+        {
+            SettingsKeyInfo info = all[i];
+            bool days = info.Key.EndsWith("days", StringComparison.OrdinalIgnoreCase);
+            bool seconds = info.Key.EndsWith("seconds", StringComparison.OrdinalIgnoreCase) || info.Key.EndsWith("ttl", StringComparison.OrdinalIgnoreCase);
+            if (!days && !seconds) continue;
+            string note = days
+                ? " A duration in whole days such as \"2w\" or \"1y\" is also accepted; a plain number is days."
+                : " A duration such as \"90s\", \"5m\", \"1h 30m\" or \"2d\" is also accepted; a plain number is seconds.";
+            string defaultText = long.TryParse(info.Default, out long number) && number > 0
+                ? $"{info.Default} ({DnsDuration.Format(days ? number * DnsDuration.Day : number)})"
+                : info.Default;
+            all[i] = info with { Description = info.Description + note, Default = defaultText };
+        }
+        return all;
+    }
 
     private static readonly Dictionary<string, SettingsKeyInfo> ByKey = All.ToDictionary(info => info.Key, StringComparer.Ordinal);
 

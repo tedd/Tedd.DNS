@@ -22,8 +22,8 @@
         <SettingsRow Name="Keep the log for" For="log-days" Key="@DnsConfigKeys.LogRetentionDays" Error="@retentionDays.Error"
                      Help="A DNS server deletes the log data that is older than this, one time each hour. 0 keeps the data for ever; the store then grows without a limit.">
             <div class="settings-inline">
-                <input id="log-days" class="input @(retentionDays.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="retentionDays.Value" @bind:event="oninput" />
-                <span class="settings-unit">days (0 = for ever)</span>
+                <input id="log-days" class="input @(retentionDays.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="retentionDays.Value" @bind:event="oninput" />
+                <span class="settings-unit">days, or a duration such as 2w, 6mo or 1y (0 = for ever)</span>
             </div>
             <div class="chips" aria-label="Common times">
                 @foreach ((string label, string days) in Retentions)
@@ -51,8 +51,8 @@
             <SettingsRow Name="Store the records every" For="log-flush" Key="@DnsConfigKeys.LogFlushSeconds" Error="@flushSeconds.Error"
                          Help="A DNS server holds new records in memory and stores them at this interval, and earlier when a buffer is full. A longer time means fewer writes, and a later view of new requests on other servers.">
                 <div class="settings-inline">
-                    <input id="log-flush" class="input @(flushSeconds.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="flushSeconds.Value" @bind:event="oninput" />
-                    <span class="settings-unit">seconds (1 to 3600)</span>
+                    <input id="log-flush" class="input @(flushSeconds.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="flushSeconds.Value" @bind:event="oninput" />
+                    <span class="settings-unit">@DnsDuration.Hint(1, 3_600)</span>
                 </div>
             </SettingsRow>
             <SettingsRow Name="Buffer size" For="log-buffer" Key="@DnsConfigKeys.LogBufferBytes" Error="@bufferBytes.Error"
@@ -105,7 +105,7 @@
     // QueryLogWriter.Configure keeps the buffer between these sizes: one record of the largest size, and 64 MiB.
     private const int MinBufferBytes = DnsQueryLogFormat.MaxOverhead + ushort.MaxValue + 1, MaxBufferBytes = 64 * 1024 * 1024;
 
-    private static readonly (string Label, string Days)[] Retentions = [("1 day", "1"), ("7 days", "7"), ("30 days", "30"), ("90 days", "90"), ("1 year", "365"), ("For ever", "0")];
+    private static readonly (string Label, string Days)[] Retentions = [("1 day", "1d"), ("7 days", "7d"), ("30 days", "30d"), ("90 days", "90d"), ("1 year", "1y"), ("For ever", "0d")];
 
     private SettingsDraft logDraft = default!;
     private SettingsField enabled = default!, retentionDays = default!, responseBytes = default!, flushSeconds = default!, bufferBytes = default!;
@@ -115,18 +115,18 @@
         base.OnInitialized();
         logDraft = NewDraft();
         enabled = logDraft.ServerSwitch(DnsConfigKeys.LogEnabled, true);
-        retentionDays = logDraft.Number(DnsConfigKeys.LogRetentionDays, 30);
+        retentionDays = logDraft.Duration(DnsConfigKeys.LogRetentionDays, 30, DnsDuration.Day);
         responseBytes = logDraft.Number(DnsConfigKeys.LogResponseBytes, 512);
-        flushSeconds = logDraft.Number(DnsConfigKeys.LogFlushSeconds, 5);
+        flushSeconds = logDraft.Duration(DnsConfigKeys.LogFlushSeconds, 5);
         bufferBytes = logDraft.Number(DnsConfigKeys.LogBufferBytes, 262_144);
     }
 
     private async Task SaveLogAsync()
     {
         logDraft.ClearErrors();
-        retentionDays.RequireNumber(0, 36_500);
+        retentionDays.RequireDuration(0, 36_500);
         responseBytes.RequireNumber(0, ushort.MaxValue);
-        flushSeconds.RequireNumber(1, 3600);
+        flushSeconds.RequireDuration(1, 3600);
         bufferBytes.RequireNumber(MinBufferBytes, MaxBufferBytes);
         if (logDraft.HasErrors) return;
         await SaveAsync(logDraft, enabled.IsOn ? "The query log settings are saved." : "The query log is off.");

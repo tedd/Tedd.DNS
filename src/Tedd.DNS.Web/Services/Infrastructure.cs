@@ -207,8 +207,9 @@ public sealed class SettingsService
             _ => defaultValue,
         };
     }
-    public int GetInt32(string key, int defaultValue) => Current.TryGetValue(key, out string? value) && int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int result) ? result : defaultValue;
-    public long GetInt64(string key, long defaultValue) => Current.TryGetValue(key, out string? value) && long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long result) ? result : defaultValue;
+    // A key of a duration ("...Seconds", "...Ttl", "...Days") also accepts text such as "1h 30m" (DnsDuration).
+    public int GetInt32(string key, int defaultValue) => Current.TryGetValue(key, out string? value) && DnsDuration.TryParseConfigValue(key, value, out long result) && result is >= int.MinValue and <= int.MaxValue ? (int)result : defaultValue;
+    public long GetInt64(string key, long defaultValue) => Current.TryGetValue(key, out string? value) && DnsDuration.TryParseConfigValue(key, value, out long result) ? result : defaultValue;
 
     /// <summary>Reads a value that <see cref="SetSecretAsync"/> stored. Empty if the value is absent or cannot be decrypted.</summary>
     public string GetSecret(string key)
