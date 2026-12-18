@@ -1,4 +1,10 @@
+using System.Buffers;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Claims;
+using System.Text;
+using System.Text.Unicode;
 using Tedd.DNS.Modular;
 using Tedd.DNS.Web.Data;
 
@@ -99,19 +105,203 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
     // A batch that another server wrote with a clock that is behind ours can appear with an older time, so each read goes back this far.
     private const long OverlapMilliseconds = 60_000;
 
+    /// <summary>
+    /// Unmanaged ring-buffer entry (zero GC references). The domain text is interned in <see cref="DomainTable"/>
+    /// backed by <see cref="Utf8StringStore"/> and decoded to a <see cref="string"/> only at the UI boundary.
+    /// </summary>
+    [StructLayout(LayoutKind.Auto)]
+    private readonly struct RingEntry(
+        long sequence,
+        uint unixSeconds,
+        NetAddress client,
+        DnsRecordType type,
+        DnsQueryStatus status,
+        DnsTransportProtocol protocol,
+        ushort elapsedUnits,
+        DnsResponseCode? responseCode,
+        Utf8StringHandle domain,
+        ushort milliseconds)
+    {
+        public readonly long Sequence = sequence;
+        public readonly uint UnixSeconds = unixSeconds;
+        public readonly NetAddress Client = client;
+        public readonly DnsRecordType Type = type;
+        public readonly DnsQueryStatus Status = status;
+        public readonly DnsTransportProtocol Protocol = protocol;
+        public readonly ushort ElapsedUnits = elapsedUnits;
+        public readonly DnsResponseCode? ResponseCode = responseCode;
+        public readonly Utf8StringHandle Domain = domain;
+        public readonly ushort Milliseconds = milliseconds;
+
+        public long UnixMilliseconds => UnixSeconds * 1000L + Milliseconds;
+        public bool IsBlocked => Status.IsBlocked();
+    }
+
+    /// <summary>
+    /// Reference-counted UTF-8 domain intern table backed by <see cref="Utf8StringStore"/>.
+    /// Holds only unmanaged bucket structs and pooled UTF-8 byte chunks (zero per-domain strings or GC references).
+    /// All callers must hold <see cref="_lock"/>.
+    /// </summary>
+    private sealed class DomainTable : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Bucket
+        {
+            public uint Hash; // 0 means empty.
+            public Utf8StringHandle Handle;
+            public int RefCount;
+        }
+
+        private readonly Utf8StringStore _store;
+        private Bucket[] _buckets = [];
+        private int _count;
+
+        public DomainTable(int ringCapacity)
+        {
+            int chunkSize = (int)Math.Clamp(
+                BitOperations.RoundUpToPowerOf2((uint)Math.Min((long)ringCapacity * 8, 4 * 1024 * 1024)),
+                64 * 1024,
+                4 * 1024 * 1024);
+            _store = new Utf8StringStore(chunkSize);
+        }
+
+        public int Count => _count;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ReadOnlySpan<byte> GetUtf8(Utf8StringHandle handle) => _store.GetUtf8(handle);
+
+        public string GetString(Utf8StringHandle handle) => _store.GetString(handle);
+
+        public Utf8StringHandle Acquire(ReadOnlySpan<byte> utf8)
+        {
+            uint hash = HashUtf8(utf8);
+            if (_buckets.Length > 0)
+            {
+                int mask = _buckets.Length - 1;
+                int idx = (int)hash & mask;
+                while (true)
+                {
+                    ref Bucket b = ref _buckets[idx];
+                    if (b.Hash == 0) break;
+                    if (b.Hash == hash && _store.Equals(b.Handle, utf8))
+                    {
+                        b.RefCount++;
+                        return b.Handle;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+            }
+
+            Utf8StringHandle handle = _store.Add(utf8);
+            if (_buckets.Length == 0 || (_count + 1) * 10 >= _buckets.Length * 7)
+                GrowBuckets();
+
+            int insertMask = _buckets.Length - 1;
+            int insertIdx = (int)hash & insertMask;
+            while (_buckets[insertIdx].Hash != 0) insertIdx = (insertIdx + 1) & insertMask;
+            _buckets[insertIdx] = new Bucket { Hash = hash, Handle = handle, RefCount = 1 };
+            _count++;
+            return handle;
+        }
+
+        public void Release(Utf8StringHandle handle)
+        {
+            if (handle.IsDefault || _buckets.Length == 0) return;
+            uint hash = HashUtf8(_store.GetUtf8(handle));
+            int mask = _buckets.Length - 1;
+            int idx = (int)hash & mask;
+            while (true)
+            {
+                ref Bucket b = ref _buckets[idx];
+                if (b.Hash == 0) return;
+                if (b.Hash == hash && b.Handle == handle)
+                {
+                    if (--b.RefCount > 0) return;
+                    RemoveBucketAt(idx);
+                    _store.Remove(handle);
+                    return;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        public void CompactIfNeeded()
+        {
+            long alloc = _store.AllocatedBytes;
+            if (alloc > 0 && _store.DeadBytes * 4 >= alloc)
+                _store.Compact(0.25);
+        }
+
+        public void Dispose() => _store.Dispose();
+
+        /// <summary>Removes the bucket at <paramref name="index"/> using Knuth Algorithm R backward-shift (no tombstones).</summary>
+        private void RemoveBucketAt(int index)
+        {
+            Bucket[] buckets = _buckets;
+            int mask = buckets.Length - 1;
+            int hole = index;
+            int scan = (hole + 1) & mask;
+            while (buckets[scan].Hash != 0)
+            {
+                int home = (int)buckets[scan].Hash & mask;
+                if (((hole - home) & mask) < ((scan - home) & mask))
+                {
+                    buckets[hole] = buckets[scan];
+                    hole = scan;
+                }
+                scan = (scan + 1) & mask;
+            }
+            buckets[hole] = default;
+            _count--;
+        }
+
+        private void GrowBuckets()
+        {
+            int newCap = _buckets.Length == 0 ? 64 : _buckets.Length * 2;
+            var next = new Bucket[newCap];
+            int mask = newCap - 1;
+            for (int i = 0; i < _buckets.Length; i++)
+            {
+                uint h = _buckets[i].Hash;
+                if (h == 0) continue;
+                int idx = (int)h & mask;
+                while (next[idx].Hash != 0) idx = (idx + 1) & mask;
+                next[idx] = _buckets[i];
+            }
+            _buckets = next;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint HashUtf8(ReadOnlySpan<byte> utf8)
+        {
+            var hc = new HashCode();
+            hc.AddBytes(utf8);
+            uint h = (uint)hc.ToHashCode();
+            return h == 0 ? 1u : h;
+        }
+    }
+
     private readonly Lock _lock = new();
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
     private readonly int _capacity = Math.Clamp(configuration.GetValue("Ui:QueryLogRecords", 200_000), 1_000, 5_000_000);
-    private readonly Dictionary<string, string> _names = new(StringComparer.Ordinal);
+    private DomainTable? _domains;
     private readonly HashSet<string> _recentKeys = new(StringComparer.Ordinal);
     private readonly Queue<(string Key, long WrittenAt)> _recentOrder = new();
-    private readonly List<QueryEntry> _pending = [];
-    private QueryEntry[] _ring = [];
+    private readonly List<RingEntry> _pending = [];
+    private RingEntry[] _ring = [];
     private int _start, _count;
     private long _sequence;
     private long _lastWrittenAt;
     private long _lastRefresh;
     private bool _loaded;
+
+    private DomainTable Domains => _domains ??= new DomainTable(_capacity);
+
+    public override void Dispose()
+    {
+        lock (_lock) _domains?.Dispose();
+        base.Dispose();
+    }
 
     /// <summary>Raised after new records arrived. Pages use it to update themselves.</summary>
     public event Action? Updated;
@@ -123,6 +313,12 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
     }
 
     public int Capacity => _capacity;
+
+    /// <summary>The number of distinct domain names currently held in the UTF-8 string store.</summary>
+    public int UniqueDomainCount
+    {
+        get { lock (_lock) return _domains?.Count ?? 0; }
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -189,22 +385,21 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
     }
 
     /// <summary>Decodes a block into the pending records. The caller holds the lock.</summary>
+    [SkipLocalsInit]
     private void Decode(ReadOnlySpan<byte> data)
     {
-        Span<char> buffer = stackalloc char[DnsName.MaxWireLength * 4];
+        DomainTable domains = Domains;
+        Span<char> charBuffer = stackalloc char[DnsName.MaxWireLength * 4];
+        Span<byte> utf8Buffer = stackalloc byte[DnsName.MaxWireLength * 4];
         while (DnsQueryLogFormat.TryRead(data, out DnsQueryLogRecord record, out int consumed))
         {
             data = data[consumed..];
-            ReadOnlySpan<char> text = DnsNameWire.TryFormat(record.QuestionName, buffer, out int written) && written > 0 ? buffer[..written] : ".";
-            // Most queries repeat a small set of names, so one string for each name saves most of the memory.
-            var lookup = _names.GetAlternateLookup<ReadOnlySpan<char>>();
-            if (!lookup.TryGetValue(text, out string? domain))
-            {
-                if (_names.Count >= _capacity) _names.Clear();
-                domain = new string(text);
-                _names[domain] = domain;
-            }
-            _pending.Add(new QueryEntry(++_sequence, record.UnixSeconds, record.Source, record.QuestionType, record.Status, record.Protocol, record.ElapsedUnits,
+            ReadOnlySpan<char> text = DnsNameWire.TryFormat(record.QuestionName, charBuffer, out int written) && written > 0 ? charBuffer[..written] : ".";
+            int utf8Len;
+            if (Ascii.FromUtf16(text, utf8Buffer, out utf8Len) != OperationStatus.Done)
+                utf8Len = Encoding.UTF8.GetBytes(text, utf8Buffer);
+            Utf8StringHandle domain = domains.Acquire(utf8Buffer[..utf8Len]);
+            _pending.Add(new RingEntry(++_sequence, record.UnixSeconds, record.Source, record.QuestionType, record.Status, record.Protocol, record.ElapsedUnits,
                 record.ResponseCode, domain, record.Milliseconds));
         }
     }
@@ -219,7 +414,7 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
     {
         int added = _pending.Count;
         if (added == 0) return 0;
-        if (_ring.Length == 0) _ring = new QueryEntry[_capacity];
+        if (_ring.Length == 0) _ring = new RingEntry[_capacity];
         _pending.Sort(ByTime);
 
         // Records of the ring that are newer than the oldest new record go back into the sort.
@@ -233,45 +428,34 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
             _pending.Sort(ByTime);
         }
 
-        foreach (QueryEntry entry in _pending)
+        DomainTable domains = Domains;
+        bool evictedAny = false;
+        foreach (RingEntry entry in _pending)
         {
             if (_count < _capacity) _ring[(_start + _count++) % _capacity] = entry;
             else
             {
+                domains.Release(_ring[_start].Domain);
                 _ring[_start] = entry;
                 _start = (_start + 1) % _capacity;
+                evictedAny = true;
             }
         }
         _pending.Clear();
+        if (evictedAny) domains.CompactIfNeeded();
         return added;
     }
 
     /// <summary>Time order; the arrival number decides for records of the same millisecond, because the sort is not stable.</summary>
-    private static readonly Comparison<QueryEntry> ByTime = static (a, b) =>
+    private static readonly Comparison<RingEntry> ByTime = static (a, b) =>
     {
         int order = a.UnixMilliseconds.CompareTo(b.UnixMilliseconds);
         return order != 0 ? order : a.Sequence.CompareTo(b.Sequence);
     };
 
-    /// <summary>Copies the records that the scope can see and that the predicate accepts, newest first.</summary>
-    private List<QueryEntry> Select(UserScope scope, Func<QueryEntry, bool>? predicate, int skip, int take, out int total)
-    {
-        var result = new List<QueryEntry>(Math.Min(take, 1024));
-        total = 0;
-        lock (_lock)
-        {
-            for (int i = _count - 1; i >= 0; i--)
-            {
-                ref readonly QueryEntry entry = ref _ring[(_start + i) % _capacity];
-                if (!scope.CanSee(entry.Client) || (predicate is not null && !predicate(entry))) continue;
-                if (total++ >= skip && result.Count < take) result.Add(entry);
-            }
-        }
-        return result;
-    }
-
     /// <summary>One page of the query log, newest first.</summary>
     /// <param name="total">The number of records that match the filter.</param>
+    [SkipLocalsInit]
     public List<QueryEntry> Query(UserScope scope, QueryFilter filter, int skip, int take, out int total)
     {
         uint from = filter.From is { } f ? (uint)Math.Max(0, f.ToUnixTimeSeconds()) : 0;
@@ -281,14 +465,102 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
         // A full address selects that client only: "192.168.1.1" must not show 192.168.1.10. Other text is the start of an address.
         NetAddress exactClient = default;
         bool isExactClient = client is not null && NetAddress.TryParse(client, out exactClient);
-        bool hasPredicate = domain is not null || client is not null || filter.Type is not null || filter.Status is { Count: > 0 } || from != 0 || to != uint.MaxValue;
-        return Select(scope, !hasPredicate ? null : entry =>
-            entry.UnixSeconds >= from && entry.UnixSeconds <= to
-            && (filter.Type is null || entry.Type == filter.Type)
-            && (filter.Status is not { Count: > 0 } || filter.Status.Contains(entry.Status))
-            && (domain is null || entry.Domain.Contains(domain, StringComparison.OrdinalIgnoreCase))
-            && (client is null || (isExactClient ? entry.Client == exactClient : entry.Client.ToString().StartsWith(client, StringComparison.OrdinalIgnoreCase))),
-            skip, take, out total);
+        bool hasStatus = filter.Status is { Count: > 0 };
+
+        bool domainIsAscii = domain is not null && Ascii.IsValid(domain);
+        byte[]? rentedNeedle = null;
+        Span<byte> domainLower = domainIsAscii
+            ? (domain!.Length <= 256 ? stackalloc byte[256] : (rentedNeedle = ArrayPool<byte>.Shared.Rent(domain.Length))).Slice(0, domain.Length)
+            : default;
+        if (domainIsAscii)
+        {
+            for (int i = 0; i < domain!.Length; i++)
+            {
+                byte b = (byte)domain[i];
+                domainLower[i] = (uint)(b - 'A') <= ('Z' - 'A') ? (byte)(b | 0x20) : b;
+            }
+        }
+
+        var result = new List<QueryEntry>(Math.Min(Math.Max(take, 0), 1024));
+        total = 0;
+        try
+        {
+            Span<char> decodeBuf = stackalloc char[DnsName.MaxWireLength * 4];
+            lock (_lock)
+            {
+                DomainTable? domains = _domains;
+                for (int i = _count - 1; i >= 0; i--)
+                {
+                    ref readonly RingEntry entry = ref _ring[(_start + i) % _capacity];
+                    if (!scope.CanSee(entry.Client)) continue;
+                    if (entry.UnixSeconds < from || entry.UnixSeconds > to) continue;
+                    if (filter.Type is not null && entry.Type != filter.Type) continue;
+                    if (hasStatus && !filter.Status!.Contains(entry.Status)) continue;
+                    if (domain is not null)
+                    {
+                        ReadOnlySpan<byte> utf8 = domains!.GetUtf8(entry.Domain);
+                        if (domainIsAscii)
+                        {
+                            if (!ContainsIgnoreAsciiCase(utf8, domainLower)) continue;
+                        }
+                        else if (!ContainsUtf8IgnoreCase(utf8, domain, decodeBuf)) continue;
+                    }
+                    if (client is not null && !(isExactClient ? entry.Client == exactClient : entry.Client.ToString().StartsWith(client, StringComparison.OrdinalIgnoreCase))) continue;
+
+                    if (total++ >= skip && result.Count < take)
+                    {
+                        result.Add(new QueryEntry(entry.Sequence, entry.UnixSeconds, entry.Client, entry.Type, entry.Status, entry.Protocol,
+                            entry.ElapsedUnits, entry.ResponseCode, domains!.GetString(entry.Domain), entry.Milliseconds));
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (rentedNeedle is not null) ArrayPool<byte>.Shared.Return(rentedNeedle);
+        }
+        return result;
+    }
+
+    private static bool ContainsIgnoreAsciiCase(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> lowerNeedle)
+    {
+        if (lowerNeedle.IsEmpty) return true;
+        int limit = haystack.Length - lowerNeedle.Length;
+        if (limit < 0) return false;
+        byte first = lowerNeedle[0];
+        bool firstIsLetter = (uint)(first - 'a') <= ('z' - 'a');
+        for (int i = 0; i <= limit; i++)
+        {
+            byte b = haystack[i];
+            if (firstIsLetter ? (byte)(b | 0x20) != first : b != first) continue;
+            bool match = true;
+            for (int j = 1; j < lowerNeedle.Length; j++)
+            {
+                byte hb = haystack[i + j];
+                byte nb = lowerNeedle[j];
+                if (hb == nb) continue;
+                if ((uint)(nb - 'a') <= ('z' - 'a') && (byte)(hb | 0x20) == nb) continue;
+                match = false;
+                break;
+            }
+            if (match) return true;
+        }
+        return false;
+    }
+
+    private static bool ContainsUtf8IgnoreCase(ReadOnlySpan<byte> utf8, ReadOnlySpan<char> needle, Span<char> scratch)
+    {
+        char[]? rented = null;
+        Span<char> dst = utf8.Length <= scratch.Length ? scratch : (rented = ArrayPool<char>.Shared.Rent(utf8.Length));
+        try
+        {
+            int chars = Encoding.UTF8.GetChars(utf8, dst);
+            return dst[..chars].Contains(needle, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<char>.Shared.Return(rented);
+        }
     }
 
     /// <summary>The clients of the records that the scope can see, the one with the most queries first.</summary>
@@ -299,9 +571,9 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
         {
             for (int i = 0; i < _count; i++)
             {
-                ref readonly QueryEntry entry = ref _ring[(_start + i) % _capacity];
+                ref readonly RingEntry entry = ref _ring[(_start + i) % _capacity];
                 if (!scope.CanSee(entry.Client)) continue;
-                ref (long Queries, long Blocked, long LastSeen) value = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(clients, entry.Client, out _);
+                ref (long Queries, long Blocked, long LastSeen) value = ref CollectionsMarshal.GetValueRefOrAddDefault(clients, entry.Client, out _);
                 value.Queries++;
                 if (entry.IsBlocked) value.Blocked++;
                 value.LastSeen = Math.Max(value.LastSeen, entry.UnixMilliseconds);
@@ -322,17 +594,19 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
         var permitted = new int[bucketCount];
         var blocked = new int[bucketCount];
         var cached = new int[bucketCount];
-        var domains = new Dictionary<string, (long Permitted, long Blocked)>(StringComparer.Ordinal);
+        var domains = new Dictionary<Utf8StringHandle, (long Permitted, long Blocked)>();
         var clients = new Dictionary<NetAddress, long>();
         var types = new Dictionary<DnsRecordType, long>();
         var status = new long[16];
         long total = 0, elapsed = 0;
+        NameCount[] topPermitted;
+        NameCount[] topBlocked;
 
         lock (_lock)
         {
             for (int i = _count - 1; i >= 0; i--)
             {
-                ref readonly QueryEntry entry = ref _ring[(_start + i) % _capacity];
+                ref readonly RingEntry entry = ref _ring[(_start + i) % _capacity];
                 // The ring is in arrival order, which is close to time order: older blocks from another server can still follow.
                 if (entry.UnixSeconds < first || !scope.CanSee(entry.Client)) continue;
                 int bucket = (int)Math.Min((entry.UnixSeconds - first) / bucketSeconds, bucketCount - 1);
@@ -343,11 +617,19 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
                 if (isBlocked) blocked[bucket]++;
                 else if (entry.Status == DnsQueryStatus.Cached) cached[bucket]++;
                 else permitted[bucket]++;
-                (long Permitted, long Blocked) counts = domains.GetValueOrDefault(entry.Domain);
-                domains[entry.Domain] = isBlocked ? (counts.Permitted, counts.Blocked + 1) : (counts.Permitted + 1, counts.Blocked);
-                clients[entry.Client] = clients.GetValueOrDefault(entry.Client) + 1;
-                types[entry.Type] = types.GetValueOrDefault(entry.Type) + 1;
+                ref (long Permitted, long Blocked) counts = ref CollectionsMarshal.GetValueRefOrAddDefault(domains, entry.Domain, out _);
+                if (isBlocked) counts.Blocked++;
+                else counts.Permitted++;
+                CollectionsMarshal.GetValueRefOrAddDefault(clients, entry.Client, out _)++;
+                CollectionsMarshal.GetValueRefOrAddDefault(types, entry.Type, out _)++;
             }
+
+            // Materialize only the top-N domain strings while holding _lock so handles cannot be evicted or compacted.
+            DomainTable? domainTable = _domains;
+            topPermitted = [.. domains.Where(d => d.Value.Permitted > 0).OrderByDescending(d => d.Value.Permitted).Take(top)
+                .Select(d => new NameCount(domainTable!.GetString(d.Key), d.Value.Permitted))];
+            topBlocked = [.. domains.Where(d => d.Value.Blocked > 0).OrderByDescending(d => d.Value.Blocked).Take(top)
+                .Select(d => new NameCount(domainTable!.GetString(d.Key), d.Value.Blocked))];
         }
 
         var timeline = new TimeBucket[bucketCount];
@@ -355,8 +637,8 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
         long blockedTotal = status[(int)DnsQueryStatus.BlockedList] + status[(int)DnsQueryStatus.BlockedExact] + status[(int)DnsQueryStatus.BlockedRegex];
         return new DashboardData(total, blockedTotal, status[(int)DnsQueryStatus.Cached], status[(int)DnsQueryStatus.Forwarded] + status[(int)DnsQueryStatus.Allowed],
             status[(int)DnsQueryStatus.Local], domains.Count, clients.Count, timeline,
-            [.. domains.Where(d => d.Value.Permitted > 0).OrderByDescending(d => d.Value.Permitted).Take(top).Select(d => new NameCount(d.Key, d.Value.Permitted))],
-            [.. domains.Where(d => d.Value.Blocked > 0).OrderByDescending(d => d.Value.Blocked).Take(top).Select(d => new NameCount(d.Key, d.Value.Blocked))],
+            topPermitted,
+            topBlocked,
             [.. clients.OrderByDescending(c => c.Value).Take(top).Select(c => new NameCount(c.Key.ToString(), c.Value))],
             [.. types.OrderByDescending(t => t.Value).Select(t => new NameCount(t.Key.ToString(), t.Value))],
             [.. Enumerable.Range(0, 16).Where(i => status[i] > 0).OrderByDescending(i => status[i]).Select(i => new NameCount(((DnsQueryStatus)i).ToString(), status[i]))],
