@@ -1,6 +1,7 @@
 @page "/tools"
 @attribute [Authorize(Policy = AppRoles.Admin)]
 @implements IDisposable
+@using Tedd.DNS.Client
 
 @inject DnsServerHost Host
 @inject DnsData Data
@@ -97,7 +98,10 @@
                         }
                     </dd>
                     <dt>Upstream servers</dt>
-                    <dd class="mono">@Settings.Get(DnsConfigKeys.Upstreams, DnsConfigKeys.DefaultUpstreams)</dd>
+                    <dd>
+                        <span class="mono">@Settings.Get(DnsConfigKeys.Upstreams, DnsConfigKeys.DefaultUpstreams)</span>
+                        <span class="badge badge-muted">@(ModularDnsServer.ParseUpstreamMode(Settings.Get(DnsConfigKeys.UpstreamMode, DnsConfigKeys.UpstreamModeFailover)) switch { DnsUpstreamMode.RoundRobin => "Round-robin", DnsUpstreamMode.Parallel => "Send to all", _ => "Primary with failover" })</span>
+                    </dd>
                     <dt>Root servers</dt>
                     <dd class="mono">@(string.IsNullOrWhiteSpace(Settings.Get(DnsConfigKeys.RootServers, "")) ? "The root servers of IANA" : Settings.Get(DnsConfigKeys.RootServers, ""))</dd>
                     <dt>Blocking</dt>

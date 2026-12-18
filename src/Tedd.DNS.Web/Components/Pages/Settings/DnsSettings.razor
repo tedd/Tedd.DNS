@@ -156,7 +156,8 @@
         </SettingsRow>
         <SettingsRow Name="Servers in use" Key="@DnsConfigKeys.Upstreams" Error="@upstreams.Error">
             <HelpContent>
-                The first server gets each question. The next one is used when a server does not answer in time or answers with an error. HTTPS servers are used after all other servers.
+                With primary with failover, the first server gets each question and the next ones are used on timeout or error.
+                With round-robin, questions rotate across all servers in order. With send to all, every server is asked at the same time.
                 A change empties the answer cache.
             </HelpContent>
             <ChildContent>
@@ -192,6 +193,21 @@
                     </ol>
                 }
             </ChildContent>
+        </SettingsRow>
+        <SettingsRow Name="Request strategy" Key="@DnsConfigKeys.UpstreamMode"
+                     Help="How this server distributes outgoing questions when more than one upstream server is in use. Response times are collected for every server in all modes and shown in the advanced dashboard statistics.">
+            <div class="settings-options" role="radiogroup" aria-label="Request strategy">
+                @foreach ((string value, string title, string text) in UpstreamModeOptions)
+                {
+                    <label class="settings-option @(upstreamMode.Value == value ? "on" : "")">
+                        <input type="radio" name="dns-upstream-mode" checked="@(upstreamMode.Value == value)" @onchange="() => upstreamMode.Value = value" />
+                        <span>
+                            <span class="settings-option-title">@title</span> <code>@value</code>
+                            <span class="settings-option-text" style="display:block">@text</span>
+                        </span>
+                    </label>
+                }
+            </div>
         </SettingsRow>
     </SettingsCard>
 
@@ -570,6 +586,13 @@
         (DnsConfigKeys.ResolutionRecursive, "From the root servers", "Resolve each name itself: ask a root server, then the servers of the top-level domain, then those of the domain. No upstream resolver sees the questions; the first question for a domain is slower."),
     ];
 
+    private static readonly (string Value, string Title, string Text)[] UpstreamModeOptions =
+    [
+        (DnsConfigKeys.UpstreamModeFailover, "Primary with failover (default)", "Send each question to the first server. The next servers are tried in order only when a server does not answer in time or answers with an error."),
+        (DnsConfigKeys.UpstreamModeRoundRobin, "Round-robin", "Spread questions evenly across all servers in turn. If a server does not answer or answers with an error, the next server is tried."),
+        (DnsConfigKeys.UpstreamModeParallel, "Send to all, first answer wins", "Send each question to all servers at the same time and accept the first valid answer. All servers finish in the background so their response times are measured."),
+    ];
+
     /// <summary>One line of the root server editor.</summary>
     private sealed class RootLine
     {
@@ -589,7 +612,7 @@
     private string newRoot = "";
     private string? newRootError;
     private SettingsDraft upstreamDraft = default!, forwardDraft = default!, limitDraft = default!, engineDraft = default!;
-    private SettingsField upstreams = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, cacheStale = default!, cacheQuickReply = default!, cacheQuick = default!, cacheRefreshAge = default!, cacheKeepFresh = default!, cacheShare = default!, cacheShareWrite = default!, unhandled = default!, syncSeconds = default!;
+    private SettingsField upstreams = default!, upstreamMode = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, cacheStale = default!, cacheQuickReply = default!, cacheQuick = default!, cacheRefreshAge = default!, cacheKeepFresh = default!, cacheShare = default!, cacheShareWrite = default!, unhandled = default!, syncSeconds = default!;
     private SettingsDraft dohDraft = default!;
     private SettingsDraft emergencyDraft = default!;
     private SettingsField emergencyEnabled = default!, emergencyLevel = default!, emergencyForce = default!;
@@ -622,6 +645,7 @@
         upstreamDraft = NewDraft();
         // An absent value means the default servers, so the page shows these as selected.
         upstreams = upstreamDraft.Add(DnsConfigKeys.Upstreams, raw => FormatServers(SettingsDnsRules.SplitServers(string.IsNullOrWhiteSpace(raw) ? DnsConfigKeys.DefaultUpstreams : raw)));
+        upstreamMode = upstreamDraft.Add(DnsConfigKeys.UpstreamMode, raw => ModularDnsServer.FormatUpstreamMode(ModularDnsServer.ParseUpstreamMode(raw)));
         forwardDraft = NewDraft();
         forwarding = forwardDraft.Add(UiConfigKeys.ConditionalForwarding, raw => SettingsDnsRules.FormatForwarding(SettingsDnsRules.ParseForwarding(raw)));
         limitDraft = NewDraft();

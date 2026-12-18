@@ -107,6 +107,7 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     /// <summary>The options of every response cache of the server, changed in place when the configuration changes.</summary>
     private readonly DnsCacheOptions _cacheOptions = new();
     private string _clientKey = "";
+    private DnsUpstreamMode _upstreamMode = DnsUpstreamMode.Failover;
     /// <summary>The last value of <see cref="DnsConfigKeys.CacheFlush"/> that this server read, or null before the first read.</summary>
     private string? _cacheFlush;
     /// <summary>The response caches in the shared cache store of the storage module, or null if they are not shared.</summary>
@@ -319,18 +320,20 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
             _config.GetInt32(DnsConfigKeys.LogBufferBytes, 262_144), _config.GetInt32(DnsConfigKeys.LogResponseBytes, 512));
 
         string upstreams = _config.Get(DnsConfigKeys.Upstreams, DnsConfigKeys.DefaultUpstreams);
+        DnsUpstreamMode upstreamMode = ParseUpstreamMode(_config.Get(DnsConfigKeys.UpstreamMode, DnsConfigKeys.UpstreamModeFailover));
+        _upstreamMode = upstreamMode;
         bool cacheEnabled = _config.GetBoolean(DnsConfigKeys.CacheEnabled, true);
         // The cache settings change the shared options in place: a change keeps the cached responses.
         ApplyCacheOptions(_cacheOptions);
         ApplyEmergencyOptions();
-        string clientKey = $"{upstreams}|{cacheEnabled}";
+        string clientKey = $"{upstreams}|{upstreamMode}|{cacheEnabled}";
         if (clientKey != _clientKey)
         {
             IDnsClient replacement;
             CachingDnsClient? cache = null;
             try
             {
-                replacement = new EmergencyDnsClient(new MeasuredDnsClient(CreateClient(upstreams), _traffic), _emergency, EmergencyForward, ownsInner: true);
+                replacement = new EmergencyDnsClient(new MeasuredDnsClient(CreateClient(upstreams, upstreamMode, _traffic), _traffic), _emergency, EmergencyForward, ownsInner: true);
                 if (cacheEnabled) replacement = cache = new CachingDnsClient(replacement, _cacheOptions) { Metrics = _traffic };
             }
             catch (Exception e) when (e is FormatException or ArgumentException)
@@ -455,20 +458,44 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         if (old is not null) DisposeLater(old);
     }
 
-    /// <summary>Builds a client from a server list. Entries with an https scheme use DNS over HTTPS; several kinds are tried in order.</summary>
-    private static IDnsClient CreateClient(string servers)
+    /// <summary>Parses <see cref="DnsConfigKeys.UpstreamMode"/> into a <see cref="DnsUpstreamMode"/>.</summary>
+    public static DnsUpstreamMode ParseUpstreamMode(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        DnsConfigKeys.UpstreamModeRoundRobin or "roundrobin" => DnsUpstreamMode.RoundRobin,
+        DnsConfigKeys.UpstreamModeParallel or "all" => DnsUpstreamMode.Parallel,
+        _ => DnsUpstreamMode.Failover,
+    };
+
+    /// <summary>Formats a <see cref="DnsUpstreamMode"/> for storage in <see cref="DnsConfigKeys.UpstreamMode"/>.</summary>
+    public static string FormatUpstreamMode(DnsUpstreamMode mode) => mode switch
+    {
+        DnsUpstreamMode.RoundRobin => DnsConfigKeys.UpstreamModeRoundRobin,
+        DnsUpstreamMode.Parallel => DnsConfigKeys.UpstreamModeParallel,
+        _ => DnsConfigKeys.UpstreamModeFailover,
+    };
+
+    /// <summary>Builds a client from a server list with per-server latency metrics and the selected forwarding strategy.</summary>
+    private static IDnsClient CreateClient(string servers, DnsUpstreamMode mode = DnsUpstreamMode.Failover, DnsTrafficMetrics? metrics = null)
     {
         string[] entries = SplitList(servers);
         if (entries.Length == 0) throw new FormatException("The server list is empty.");
-        var parts = new List<IDnsClient>();
-        var plain = new DnsClientOptions();
+        var named = new List<NamedDnsClient>(entries.Length);
         foreach (string entry in entries)
         {
-            if (entry.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) parts.Add(new DohDnsClient(entry));
-            else plain.Servers.Add(DnsServerAddress.Parse(entry));
+            IDnsClient client;
+            if (entry.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                client = new DohDnsClient(entry);
+            }
+            else
+            {
+                var options = new DnsClientOptions { Attempts = 1 };
+                options.Servers.Add(DnsServerAddress.Parse(entry));
+                client = new DnsClient(options);
+            }
+            named.Add(new NamedDnsClient(entry, client));
         }
-        if (plain.Servers.Count != 0) parts.Insert(0, new DnsClient(plain));
-        return parts.Count == 1 ? parts[0] : new FailoverDnsClient([.. parts]);
+        return new UpstreamDnsClient(named, mode, metrics);
     }
 
     /// <summary>
@@ -493,11 +520,14 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(servers);
         if (servers.Trim().Equals("root", StringComparison.OrdinalIgnoreCase)) return GetRootClient();
-        return _clients.GetOrAdd(servers.Trim(), static (text, state) =>
+        string trimmed = servers.Trim();
+        DnsUpstreamMode mode = _upstreamMode;
+        string key = $"{trimmed}|{mode}";
+        return _clients.GetOrAdd(key, static (_, state) =>
         {
-            IDnsClient client = new EmergencyDnsClient(new MeasuredDnsClient(CreateClient(text), state.Traffic), state.Emergency, EmergencyForward, ownsInner: true);
+            IDnsClient client = new EmergencyDnsClient(new MeasuredDnsClient(CreateClient(state.Text, state.Mode, state.Traffic), state.Traffic), state.Emergency, EmergencyForward, ownsInner: true);
             return state.Options is not null ? new CachingDnsClient(client, state.Options) { Metrics = state.Traffic } : client;
-        }, (Options: _forwardCache is not null ? _cacheOptions : null, Emergency: _emergency, Traffic: _traffic));
+        }, (Text: trimmed, Mode: mode, Options: _forwardCache is not null ? _cacheOptions : null, Emergency: _emergency, Traffic: _traffic));
     }
 
     /// <summary>

@@ -69,6 +69,10 @@ public sealed class McpAdminWriteTools(McpData data, ScriptService scripts, IDns
                 foreach (string server in servers)
                     if (SettingsDnsRules.ValidateServer(server) is { } error) return $"{server}: {error}";
                 return null;
+            case DnsConfigKeys.UpstreamMode:
+                return value.Trim().ToLowerInvariant() is DnsConfigKeys.UpstreamModeFailover or DnsConfigKeys.UpstreamModeRoundRobin or DnsConfigKeys.UpstreamModeParallel
+                    ? null
+                    : "server.upstreamMode must be failover, round-robin, or parallel.";
             case DnsConfigKeys.Resolution:
                 return value.Trim().ToLowerInvariant() is DnsConfigKeys.ResolutionForward or DnsConfigKeys.ResolutionRecursive ? null : "server.resolution must be forward or recursive.";
             case DnsConfigKeys.RootServers:

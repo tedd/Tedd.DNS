@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -21,6 +22,10 @@ public sealed class LatencyRecorder
     private static readonly int s_shardMask = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Clamp(Environment.ProcessorCount, 1, MaxShards)) - 1;
     // The first shard starts one stride into the array: away from the array header and the object before it.
     private readonly long[] _data = CreateData();
+    private int _hasData;
+
+    /// <summary>True if no measurement has been recorded in this recorder yet.</summary>
+    public bool IsEmpty => Volatile.Read(ref _hasData) == 0;
 
     private static long[] CreateData()
     {
@@ -51,6 +56,7 @@ public sealed class LatencyRecorder
     public void Record(long nanoseconds)
     {
         if (nanoseconds < 0) nanoseconds = 0;
+        if (Volatile.Read(ref _hasData) == 0) Volatile.Write(ref _hasData, 1);
         ref long shard = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_data),
             (nuint)(uint)((Thread.GetCurrentProcessorId() & s_shardMask) + 1) * Stride);
         Interlocked.Increment(ref Unsafe.Add(ref shard, CountIndex));
@@ -201,11 +207,18 @@ public sealed class DnsTrafficMetrics
 
     [ThreadStatic] private static int t_lookupTick;
 
+    private sealed class ServerState
+    {
+        public LatencyRecorder Latency = new();
+        public long Failures;
+    }
+
     private LatencyRecorder _upstream = new(), _lookup = new();
     private long _upstreamFailures, _staleAnswers, _inserted, _replaced, _expired, _evicted;
     // Each cache lookup counts: one counter for each processor, so that lookups on many cores do not share a cache line.
     private readonly StripedCounter _lookups = new(), _hits = new();
     private readonly long[] _refreshes = new long[4], _saved = new long[4];
+    private readonly ConcurrentDictionary<string, ServerState> _servers = new(StringComparer.Ordinal);
 
     /// <summary>True for the lookups that are timed (one in <see cref="LookupSampleRate"/> on each thread).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -215,6 +228,14 @@ public sealed class DnsTrafficMetrics
     {
         Volatile.Read(ref _upstream).RecordSince(startTimestamp);
         if (failed) Interlocked.Increment(ref _upstreamFailures);
+    }
+
+    /// <summary>Records one query sent to a specific forwarding upstream DNS server.</summary>
+    public void RecordUpstreamServer(string server, long startTimestamp, bool failed)
+    {
+        ServerState state = _servers.GetOrAdd(server, static _ => new ServerState());
+        Volatile.Read(ref state.Latency).RecordSince(startTimestamp);
+        if (failed) Interlocked.Increment(ref state.Failures);
     }
 
     public void RecordLookupTime(long startTimestamp) => Volatile.Read(ref _lookup).RecordSince(startTimestamp);
@@ -241,14 +262,37 @@ public sealed class DnsTrafficMetrics
     {
         LatencyRecorder upstream = Interlocked.Exchange(ref _upstream, new LatencyRecorder());
         LatencyRecorder lookup = Interlocked.Exchange(ref _lookup, new LatencyRecorder());
+        UpstreamServerSnapshot[] servers = TakeServerSnapshots();
         return new DnsTrafficInterval(upstream.ToSnapshot(), lookup.ToSnapshot(),
             Interlocked.Exchange(ref _upstreamFailures, 0), _lookups.Exchange(), _hits.Exchange(),
             Interlocked.Exchange(ref _staleAnswers, 0), Interlocked.Exchange(ref _inserted, 0), Interlocked.Exchange(ref _replaced, 0),
             Interlocked.Exchange(ref _expired, 0), Interlocked.Exchange(ref _evicted, 0),
             new CacheFeatureCounts(Interlocked.Exchange(ref _refreshes[1], 0), Interlocked.Exchange(ref _refreshes[2], 0), Interlocked.Exchange(ref _refreshes[3], 0)),
-            new CacheFeatureCounts(Interlocked.Exchange(ref _saved[1], 0), Interlocked.Exchange(ref _saved[2], 0), Interlocked.Exchange(ref _saved[3], 0)));
+            new CacheFeatureCounts(Interlocked.Exchange(ref _saved[1], 0), Interlocked.Exchange(ref _saved[2], 0), Interlocked.Exchange(ref _saved[3], 0)),
+            servers);
+    }
+
+    private UpstreamServerSnapshot[] TakeServerSnapshots()
+    {
+        if (_servers.IsEmpty) return [];
+        List<UpstreamServerSnapshot>? list = null;
+        foreach (KeyValuePair<string, ServerState> entry in _servers)
+        {
+            ServerState state = entry.Value;
+            if (Volatile.Read(ref state.Latency).IsEmpty && Volatile.Read(ref state.Failures) == 0) continue;
+            LatencyRecorder recorder = Interlocked.Exchange(ref state.Latency, new LatencyRecorder());
+            long failures = Interlocked.Exchange(ref state.Failures, 0);
+            LatencySnapshot snapshot = recorder.ToSnapshot();
+            if (snapshot.Count == 0 && failures == 0) continue;
+            list ??= [];
+            list.Add(new UpstreamServerSnapshot(entry.Key, snapshot, failures));
+        }
+        return list is null ? [] : [.. list];
     }
 }
+
+/// <summary>The latency and failure count of one forwarding upstream DNS server in an interval.</summary>
+public sealed record UpstreamServerSnapshot(string Server, LatencySnapshot Latency, long Failures);
 
 /// <summary>The traffic of one interval.</summary>
 /// <param name="Upstream">The time of each query to the upstream servers (or of each resolution from the root servers).</param>
@@ -263,8 +307,13 @@ public sealed class DnsTrafficMetrics
 /// <param name="Evicted">Answers removed because the cache was full.</param>
 /// <param name="Refreshes">Background refreshes that started, for each feature.</param>
 /// <param name="Saved">Requests saved for each feature: answers from the cache that without it would have waited for the upstream servers.</param>
+/// <param name="UpstreamServers">The latency and failure counts of each forwarding upstream DNS server that answered or failed in this interval.</param>
 public sealed record DnsTrafficInterval(LatencySnapshot Upstream, LatencySnapshot Lookup, long UpstreamFailures, long Lookups, long Hits,
-    long StaleAnswers, long Inserted, long Replaced, long Expired, long Evicted, CacheFeatureCounts Refreshes, CacheFeatureCounts Saved);
+    long StaleAnswers, long Inserted, long Replaced, long Expired, long Evicted, CacheFeatureCounts Refreshes, CacheFeatureCounts Saved,
+    IReadOnlyList<UpstreamServerSnapshot>? UpstreamServers = null)
+{
+    public IReadOnlyList<UpstreamServerSnapshot> UpstreamServers { get; init; } = UpstreamServers ?? [];
+}
 
 /// <summary>A count for each background refresh feature of the answer cache.</summary>
 public readonly record struct CacheFeatureCounts(long KeepFresh, long Ahead, long Grace)

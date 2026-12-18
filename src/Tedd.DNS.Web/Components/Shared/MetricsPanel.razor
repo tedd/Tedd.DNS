@@ -1,6 +1,7 @@
 @using System.Globalization
 @using Tedd.DNS.Client
 @using Tedd.DNS.Modular
+@using Tedd.DNS.Web.Components.Pages.SettingsPages
 
 @* The advanced view of the dashboard: the times of the outgoing requests and of the cache lookups, and the cache over time. *@
 @if (samples.Count == 0)
@@ -73,6 +74,54 @@ else
             </div>
         </section>
     </div>
+
+    @if (serverRows.Count > 0)
+    {
+        <section class="card">
+            <div class="card-head">
+                <h2>Forwarding DNS servers</h2>
+                <span class="card-sub">response times collected for each upstream server in this time range</span>
+            </div>
+            <div class="table-wrap">
+                <table class="table metrics-table">
+                    <thead><tr><th>Server</th><th>Count</th><th>Result</th><th>Low</th><th>Average</th><th>p50</th><th>p90</th><th>p99</th><th>High</th></tr></thead>
+                    <tbody>
+                        @foreach (ServerRow row in serverRows)
+                        {
+                            <tr>
+                                <td>
+                                    <span class="legend-swatch" style="background:@row.Color;display:inline-block;margin-right:.45rem;vertical-align:middle"></span>
+                                    <span class="mono">@row.Server</span>
+                                    @if (row.ResolverName is not null)
+                                    {
+                                        <span class="muted" style="margin-left:.4rem">@row.ResolverName</span>
+                                    }
+                                </td>
+                                <td>@row.Latency.Count.ToString("N0")</td>
+                                <td>@row.Failures.ToString("N0") failed</td>
+                                <td>@Time(row.Latency.MinNanoseconds, row.Latency.Count)</td>
+                                <td>@Time(row.Latency.AverageNanoseconds, row.Latency.Count)</td>
+                                <td>@Time(row.Latency.Percentile(0.5), row.Latency.Count)</td>
+                                <td>@Time(row.Latency.Percentile(0.9), row.Latency.Count)</td>
+                                <td>@Time(row.Latency.Percentile(0.99), row.Latency.Count)</td>
+                                <td>@Time(row.Latency.MaxNanoseconds, row.Latency.Count)</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="card">
+            <div class="card-head">
+                <h2>Average response time by forwarding server</h2>
+                <span class="card-sub">@BucketText for each point</span>
+            </div>
+            <div class="card-body">
+                <LineChart Times="times" Series="serverAvgSeries" Format="Milliseconds" Label="Average response time by forwarding server" Width="1000" />
+            </div>
+        </section>
+    }
 
     <div class="grid grid-3">
         <section class="card">
@@ -172,9 +221,15 @@ else
     /// <summary>Changes when the page loads its data again; the panel then reads the history again.</summary>
     [Parameter] public long Version { get; set; }
 
+    private sealed record ServerRow(string Server, string? ResolverName, string Color, LatencySnapshot Latency, long Failures);
+
+    private static readonly string[] ServerColors =
+        ["var(--ok)", "var(--cached)", "var(--local)", "var(--violet)", "var(--accent)", "var(--blocked)"];
+
     private IReadOnlyList<DnsMetricsSample> samples = [];
     private List<DateTimeOffset> times = [];
-    private List<LineSeries> savedSeries = [], upstreamSeries = [], lookupSeries = [], sizeSeries = [], changeSeries = [], lookupCountSeries = [];
+    private List<LineSeries> savedSeries = [], upstreamSeries = [], lookupSeries = [], sizeSeries = [], changeSeries = [], lookupCountSeries = [], serverAvgSeries = [];
+    private List<ServerRow> serverRows = [];
     private LatencySnapshot totalUpstream = LatencySnapshot.Empty, totalLookup = LatencySnapshot.Empty;
     private long upstreamFailures, lookups, hits, inserted, replaced, expired, evicted, refreshes, staleAnswers;
     private CacheFeatureCounts refreshesBy, savedBy;
@@ -258,6 +313,60 @@ else
             new("From the cache", "var(--cached)", Sum(groups, t => t.Hits)),
             new("Not in the cache", "var(--ok)", Sum(groups, t => t.Lookups - t.Hits)),
         ];
+
+        // Per-forwarding-server summary and average response time series.
+        var byServer = new Dictionary<string, (List<LatencySnapshot> Snapshots, long Failures)>(StringComparer.Ordinal);
+        foreach (DnsMetricsSample sample in samples)
+        {
+            foreach (UpstreamServerSnapshot entry in sample.Traffic.UpstreamServers)
+            {
+                if (!byServer.TryGetValue(entry.Server, out var agg))
+                    agg = ([], 0);
+                if (entry.Latency.Count > 0) agg.Snapshots.Add(entry.Latency);
+                agg.Failures += entry.Failures;
+                byServer[entry.Server] = agg;
+            }
+        }
+        serverRows = [];
+        serverAvgSeries = [];
+        int colorIndex = 0;
+        foreach (string serverName in byServer.Keys.OrderBy(static s => s, StringComparer.OrdinalIgnoreCase))
+        {
+            var agg = byServer[serverName];
+            LatencySnapshot merged = LatencySnapshot.Merge(agg.Snapshots);
+            string color = ServerColors[colorIndex++ % ServerColors.Length];
+            serverRows.Add(new ServerRow(serverName, SettingsDnsRules.ResolverOf(serverName), color, merged, agg.Failures));
+
+            var bucketPoints = new List<double?>(count);
+            for (int b = 0; b < count; b++)
+            {
+                List<DnsMetricsSample> group = groups[b];
+                if (group.Count == 0)
+                {
+                    bucketPoints.Add(null);
+                    continue;
+                }
+                List<LatencySnapshot>? bucketSnaps = null;
+                foreach (DnsMetricsSample s in group)
+                {
+                    foreach (UpstreamServerSnapshot entry in s.Traffic.UpstreamServers)
+                    {
+                        if (entry.Server == serverName && entry.Latency.Count > 0)
+                        {
+                            bucketSnaps ??= [];
+                            bucketSnaps.Add(entry.Latency);
+                        }
+                    }
+                }
+                if (bucketSnaps is null) bucketPoints.Add(null);
+                else
+                {
+                    LatencySnapshot mergedBucket = LatencySnapshot.Merge(bucketSnaps);
+                    bucketPoints.Add(mergedBucket.Count > 0 ? mergedBucket.AverageNanoseconds : null);
+                }
+            }
+            serverAvgSeries.Add(new LineSeries(serverName, color, bucketPoints));
+        }
     }
 
     private static List<double?> Latency(List<LatencySnapshot?> points, Func<LatencySnapshot, double> value) =>

@@ -675,6 +675,13 @@ public static class DnsConfigKeys
     /// <summary>The upstream servers for <see cref="IDnsScriptHost.ForwardClient"/>. Default <see cref="DefaultUpstreams"/>.</summary>
     public const string Upstreams = "server.upstreams";
     /// <summary>
+    /// How queries are sent when multiple upstream servers are configured:
+    /// <see cref="UpstreamModeFailover"/> (default, primary with failover),
+    /// <see cref="UpstreamModeRoundRobin"/> (rotate across servers), or
+    /// <see cref="UpstreamModeParallel"/> (send to all and accept the first valid answer).
+    /// </summary>
+    public const string UpstreamMode = "server.upstreamMode";
+    /// <summary>
     /// The resolution mode of <see cref="IDnsScriptHost.Client"/>: "forward" (default) sends the questions to the
     /// upstream servers; "recursive" resolves them from the root servers.
     /// </summary>
@@ -810,6 +817,12 @@ public static class DnsConfigKeys
     public const string ResolutionForward = "forward";
     /// <summary>The value of <see cref="Resolution"/> for the resolution from the root servers.</summary>
     public const string ResolutionRecursive = "recursive";
+    /// <summary>The value of <see cref="UpstreamMode"/> for primary with failover (the default).</summary>
+    public const string UpstreamModeFailover = "failover";
+    /// <summary>The value of <see cref="UpstreamMode"/> for round-robin across upstream servers.</summary>
+    public const string UpstreamModeRoundRobin = "round-robin";
+    /// <summary>The value of <see cref="UpstreamMode"/> for sending to all upstream servers and accepting the first valid answer.</summary>
+    public const string UpstreamModeParallel = "parallel";
     /// <summary>The default of <see cref="RecursionMinimiseLabels"/>: the root, the top-level domain, and the domain below it.</summary>
     public const int DefaultMinimiseLabels = 3;
     /// <summary>The default of <see cref="CacheStaleSeconds"/>: one day.</summary>
