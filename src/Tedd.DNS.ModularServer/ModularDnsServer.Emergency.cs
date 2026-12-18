@@ -21,8 +21,8 @@ public sealed partial class ModularDnsServer
     private void ApplyEmergencyOptions()
     {
         DnsEmergencyOptions options = _emergency.Options;
-        bool enabled = _config.GetBoolean(DnsConfigKeys.EmergencyEnabled, false);
-        int level = ParseEmergencyLevel(_config.Get(DnsConfigKeys.EmergencyLevel, "1"));
+        bool enabled = _config.GetBoolean(DnsConfigKeys.EmergencyEnabled, DnsConfigKeys.DefaultEmergencyEnabled);
+        int level = ParseEmergencyLevel(_config.Get(DnsConfigKeys.EmergencyLevel, DnsConfigKeys.DefaultEmergencyLevel));
         bool force = _config.GetBoolean(DnsConfigKeys.EmergencyForce, false);
         if (enabled == options.Enabled && level == options.Level && force == options.Force) return;
         if (force && enabled && !options.Force)

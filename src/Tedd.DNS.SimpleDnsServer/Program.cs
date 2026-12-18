@@ -52,7 +52,7 @@ if (configuration.GetValue("Cache:Enabled", true))
         MaxEntries = configuration.GetValue("Cache:MaxEntries", 100_000),
         StaleSeconds = configuration.GetValue("Cache:StaleSeconds", 86_400L),
         QuickReplyStaleSeconds = configuration.GetValue("Cache:QuickReply", false) ? configuration.GetValue("Cache:QuickReplySeconds", 3_600L) : 0,
-        RefreshAgeSeconds = configuration.GetValue("Cache:QuickReply", false) ? configuration.GetValue("Cache:RefreshAgeSeconds", 3_600L) : 0,
+        RefreshAgeSeconds = configuration.GetValue("Cache:RefreshAgeSeconds", 3_600L),
     });
     upstreamClient = cache;
 }

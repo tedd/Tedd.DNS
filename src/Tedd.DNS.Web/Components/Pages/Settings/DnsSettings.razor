@@ -300,8 +300,15 @@
                 </div>
             </SettingsRow>
         }
+        <SettingsRow Name="Early refresh of answers older than" For="cache-refresh-age" Key="@DnsConfigKeys.CacheRefreshAgeSeconds" Error="@cacheRefreshAge.Error"
+                     Help="Early refresh: an answer that is not expired but was stored longer ago than this is sent from the cache at once, and a new answer is fetched in the background, so that often used names stay fresh. Works with and without quick reply. 0 turns this off.">
+            <div class="settings-inline">
+                <input id="cache-refresh-age" class="input @(cacheRefreshAge.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheRefreshAge.Value" @bind:event="oninput" />
+                <span class="settings-unit">seconds (0 to 3155760000)</span>
+            </div>
+        </SettingsRow>
         <SettingsRow Name="Quick reply" Key="@DnsConfigKeys.CacheQuickReply"
-                     Help="Send the answer from the cache at once, and ask the upstream servers for a new answer in the background for the next question. This applies to an answer that expired a short time ago, and to an answer that is older than the refresh age.">
+                     Help="Send the answer from the cache at once, and ask the upstream servers for a new answer in the background for the next question. This applies to an answer that expired a short time ago.">
             <Toggle Value="cacheQuickReply.IsOn" ValueChanged="value => cacheQuickReply.IsOn = value" Label="Quick reply">@(cacheQuickReply.IsOn ? "On" : "Off")</Toggle>
         </SettingsRow>
         @if (cacheQuickReply.IsOn)
@@ -311,13 +318,6 @@
                 <div class="settings-inline">
                     <input id="cache-quick" class="input @(cacheQuick.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheQuick.Value" @bind:event="oninput" />
                     <span class="settings-unit">seconds (1 to 3155760000)</span>
-                </div>
-            </SettingsRow>
-            <SettingsRow Name="Refresh answers older than" For="cache-refresh-age" Key="@DnsConfigKeys.CacheRefreshAgeSeconds" Error="@cacheRefreshAge.Error"
-                         Help="An answer that is not expired but was stored longer ago than this is sent from the cache, and a new answer is fetched in the background. 0 turns this off.">
-                <div class="settings-inline">
-                    <input id="cache-refresh-age" class="input @(cacheRefreshAge.Error is null ? "" : "invalid")" inputmode="numeric" autocomplete="off" @bind="cacheRefreshAge.Value" @bind:event="oninput" />
-                    <span class="settings-unit">seconds (0 to 3155760000)</span>
                 </div>
             </SettingsRow>
         }
@@ -621,13 +621,13 @@
         cacheStale = engineDraft.Number(DnsConfigKeys.CacheStaleSeconds, DnsConfigKeys.DefaultCacheStaleSeconds);
         cacheQuickReply = engineDraft.ServerSwitch(DnsConfigKeys.CacheQuickReply, false);
         cacheQuick = engineDraft.Number(DnsConfigKeys.CacheQuickReplySeconds, 3_600);
-        cacheRefreshAge = engineDraft.Number(DnsConfigKeys.CacheRefreshAgeSeconds, 3_600);
+        cacheRefreshAge = engineDraft.Number(DnsConfigKeys.CacheRefreshAgeSeconds, DnsConfigKeys.DefaultCacheRefreshAgeSeconds);
         cacheShare = engineDraft.ServerSwitch(DnsConfigKeys.CacheShare, true);
         cacheShareWrite = engineDraft.Number(DnsConfigKeys.CacheShareWriteSeconds, 10);
         unhandled = engineDraft.Add(DnsConfigKeys.Unhandled, raw => raw?.Trim().ToLowerInvariant() switch { "servfail" => "servfail", "drop" => "drop", _ => "refused" });
         syncSeconds = engineDraft.Number(DnsConfigKeys.SyncSeconds, 60);
         emergencyDraft = NewDraft();
-        emergencyEnabled = emergencyDraft.ServerSwitch(DnsConfigKeys.EmergencyEnabled, false);
+        emergencyEnabled = emergencyDraft.ServerSwitch(DnsConfigKeys.EmergencyEnabled, DnsConfigKeys.DefaultEmergencyEnabled);
         emergencyLevel = emergencyDraft.Add(DnsConfigKeys.EmergencyLevel, raw => ModularDnsServer.ParseEmergencyLevel(raw) switch
         {
             2 => "2",
@@ -904,11 +904,8 @@
         engineDraft.ClearErrors();
         cacheEntries.RequireNumber(16, 10_000_000);
         cacheStale.RequireNumber(0, MaxCacheSeconds);
-        if (cacheQuickReply.IsOn)
-        {
-            cacheQuick.RequireNumber(1, MaxCacheSeconds);
-            cacheRefreshAge.RequireNumber(0, MaxCacheSeconds);
-        }
+        if (cacheQuickReply.IsOn) cacheQuick.RequireNumber(1, MaxCacheSeconds);
+        cacheRefreshAge.RequireNumber(0, MaxCacheSeconds);
         if (cacheShare.IsOn) cacheShareWrite.RequireNumber(1, 86_400);
         syncSeconds.RequireNumber(1, 86_400);
         if (engineDraft.HasErrors) return;

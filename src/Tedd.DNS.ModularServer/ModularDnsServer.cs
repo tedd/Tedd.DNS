@@ -537,7 +537,8 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         options.StaleSeconds = Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheStaleSeconds, DnsConfigKeys.DefaultCacheStaleSeconds));
         bool quickReply = _config.GetBoolean(DnsConfigKeys.CacheQuickReply, false);
         options.QuickReplyStaleSeconds = quickReply ? Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheQuickReplySeconds, 3_600)) : 0;
-        options.RefreshAgeSeconds = quickReply ? Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheRefreshAgeSeconds, 3_600)) : 0;
+        // Early refresh sends only answers that are not expired, so it does not need quick reply.
+        options.RefreshAgeSeconds = Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheRefreshAgeSeconds, DnsConfigKeys.DefaultCacheRefreshAgeSeconds));
         options.CleanupSeconds = Math.Max(1, _config.GetInt64(DnsConfigKeys.CacheCleanupSeconds, 60));
     }
 

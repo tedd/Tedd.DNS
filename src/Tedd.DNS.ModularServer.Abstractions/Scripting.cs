@@ -714,8 +714,13 @@ public static class DnsConfigKeys
     public const string CacheQuickReply = "cache.quickReply";
     /// <summary>With quick reply: the longest time since expiry for an answer from the cache with a refresh. Default 3600.</summary>
     public const string CacheQuickReplySeconds = "cache.quickReplySeconds";
-    /// <summary>With quick reply: the age in seconds at which a response that is not expired gets a refresh. Default 3600. 0 is off.</summary>
+    /// <summary>
+    /// Early refresh: the age in seconds at which a cached response that is not expired is the answer and gets a refresh in
+    /// the background. Independent of quick reply. Default <see cref="DefaultCacheRefreshAgeSeconds"/>. 0 is off.
+    /// </summary>
     public const string CacheRefreshAgeSeconds = "cache.refreshAgeSeconds";
+    /// <summary>The default of <see cref="CacheRefreshAgeSeconds"/>: one hour.</summary>
+    public const long DefaultCacheRefreshAgeSeconds = 3_600;
     /// <summary>The interval in seconds of the removal of responses past their grace period. Default 60.</summary>
     public const string CacheCleanupSeconds = "cache.cleanupSeconds";
     /// <summary>
@@ -731,12 +736,16 @@ public static class DnsConfigKeys
     /// </summary>
     public const string CacheFlush = "server.cacheFlush";
     /// <summary>
-    /// "true" or "false" (default): emergency mode. The server keeps the name servers of the zones up to
+    /// "true" (default) or "false": emergency mode. The server keeps the name servers of the zones up to
     /// <see cref="EmergencyLevel"/> (and with "all" every answer) in an emergency cache without expiry, and uses them
     /// when the servers above them do not answer, for example when the servers of a top-level domain are attacked.
     /// "false" empties the emergency cache.
     /// </summary>
     public const string EmergencyEnabled = "emergency.enabled";
+    /// <summary>The default of <see cref="EmergencyEnabled"/>: on.</summary>
+    public const bool DefaultEmergencyEnabled = true;
+    /// <summary>The default of <see cref="EmergencyLevel"/>: "1", the name servers of the top-level domains.</summary>
+    public const string DefaultEmergencyLevel = "1";
     /// <summary>
     /// The depth of the emergency cache: "1" (default) the name servers of the top-level domains, "2" also those of the
     /// domains, <see cref="EmergencyLevelAll"/> the name servers of every zone and every answer, for ever.
