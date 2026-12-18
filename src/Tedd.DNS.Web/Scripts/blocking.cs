@@ -41,6 +41,134 @@ public sealed class Blocking : DnsScript
         public IValueList[] BlockWildcardLists = [], AllowWildcardLists = [], BlockRegexLists = [], AllowRegexLists = [];
     }
 
+    /// <summary>Unmanaged slot mapping a client address to a network/default group index (zero GC references).</summary>
+    private struct ResolvedSlot
+    {
+        public uint Hash; // 0 means empty.
+        public NetAddress Address;
+        public int GroupIndex; // 0 = State.Default, >0 = State.Networks[GroupIndex - 1].Groups
+    }
+
+    /// <summary>One lock-striped open-addressed partition of cached client-to-network resolutions.</summary>
+    private sealed class ResolvedShard(int maxEntries)
+    {
+        private readonly Lock _lock = new();
+        private readonly int _maxEntries = maxEntries;
+        private ResolvedSlot[] _slots = [];
+        private int _count;
+        private int _evictCursor;
+
+        public bool TryGet(uint hash, NetAddress address, out int groupIndex)
+        {
+            lock (_lock)
+            {
+                int len = _slots.Length;
+                if (len > 0)
+                {
+                    int mask = len - 1;
+                    int idx = (int)hash & mask;
+                    while (true)
+                    {
+                        ref ResolvedSlot s = ref _slots[idx];
+                        if (s.Hash == 0) break;
+                        if (s.Hash == hash && s.Address == address)
+                        {
+                            groupIndex = s.GroupIndex;
+                            return true;
+                        }
+                        idx = (idx + 1) & mask;
+                    }
+                }
+            }
+            groupIndex = 0;
+            return false;
+        }
+
+        public void Set(uint hash, NetAddress address, int groupIndex)
+        {
+            lock (_lock)
+            {
+                int len = _slots.Length;
+                if (len > 0)
+                {
+                    int mask = len - 1;
+                    int idx = (int)hash & mask;
+                    while (true)
+                    {
+                        ref ResolvedSlot s = ref _slots[idx];
+                        if (s.Hash == 0) break;
+                        if (s.Hash == hash && s.Address == address)
+                        {
+                            s.GroupIndex = groupIndex;
+                            return;
+                        }
+                        idx = (idx + 1) & mask;
+                    }
+                }
+
+                if (_count >= _maxEntries) EvictBatchLocked();
+                if (_slots.Length == 0 || (_count + 1) * 10 >= _slots.Length * 7) GrowLocked();
+
+                int insertMask = _slots.Length - 1;
+                int insertIdx = (int)hash & insertMask;
+                while (_slots[insertIdx].Hash != 0) insertIdx = (insertIdx + 1) & insertMask;
+                _slots[insertIdx] = new ResolvedSlot { Hash = hash, Address = address, GroupIndex = groupIndex };
+                _count++;
+            }
+        }
+
+        private void EvictBatchLocked()
+        {
+            int target = _maxEntries - Math.Max(1, _maxEntries / 10);
+            int len = _slots.Length;
+            if (len == 0) return;
+            int mask = len - 1;
+            int idx = _evictCursor & mask;
+            int scanned = 0;
+            while (_count > target && scanned < len)
+            {
+                if (_slots[idx].Hash != 0) RemoveAtLocked(idx);
+                else { idx = (idx + 1) & mask; scanned++; }
+            }
+            _evictCursor = idx;
+        }
+
+        private void RemoveAtLocked(int index)
+        {
+            int mask = _slots.Length - 1;
+            int hole = index;
+            int scan = (hole + 1) & mask;
+            while (_slots[scan].Hash != 0)
+            {
+                int home = (int)_slots[scan].Hash & mask;
+                if (((hole - home) & mask) < ((scan - home) & mask))
+                {
+                    _slots[hole] = _slots[scan];
+                    hole = scan;
+                }
+                scan = (scan + 1) & mask;
+            }
+            _slots[hole] = default;
+            _count--;
+        }
+
+        private void GrowLocked()
+        {
+            int newCap = _slots.Length == 0 ? 16 : _slots.Length * 2;
+            var next = new ResolvedSlot[newCap];
+            int mask = newCap - 1;
+            for (int i = 0; i < _slots.Length; i++)
+            {
+                uint h = _slots[i].Hash;
+                if (h == 0) continue;
+                int idx = (int)h & mask;
+                while (next[idx].Hash != 0) idx = (idx + 1) & mask;
+                next[idx] = _slots[i];
+            }
+            _slots = next;
+        }
+    }
+
     /// <summary>
     /// The client table: which groups apply to which client. BuildAsync makes a new State and then replaces the old
     /// one as a whole, so a request always sees a complete table.
@@ -53,12 +181,13 @@ public sealed class Blocking : DnsScript
         public (NetAddress Network, int Prefix, Group[] Groups)[] Networks = [];
         // The groups of a client that is in no host or network entry: the group "default", if it exists.
         public Group[] Default = [];
-        // The groups of each client address that sent a request, so that the network scan runs one time for each client.
-        public readonly ConcurrentDictionary<NetAddress, Group[]> Resolved = new();
+        // Bounded sharded cache of client address → group index, only created when Networks is non-empty.
+        public ResolvedShard[]? Resolved;
     }
 
-    // The largest number of entries in State.Resolved. A full table is cleared, so the memory has a limit.
-    private const int MaxResolvedClients = 50_000;
+    // The largest number of entries in State.Resolved across all shards.
+    private const int MaxResolvedClients = 65_536;
+    private const int ResolvedShardCount = 16;
     private static readonly NetAddress NullIPv4 = NetAddress.Parse("0.0.0.0");
     private static readonly NetAddress NullIPv6 = NetAddress.Parse("::");
 
@@ -175,6 +304,12 @@ public sealed class Blocking : DnsScript
             }
             // The longest prefix first, so that the most specific network wins.
             state.Networks = [.. networks.OrderByDescending(n => n.Item2)];
+            if (state.Networks.Length > 0)
+            {
+                int perShard = Math.Max(64, MaxResolvedClients / ResolvedShardCount);
+                state.Resolved = new ResolvedShard[ResolvedShardCount];
+                for (int i = 0; i < ResolvedShardCount; i++) state.Resolved[i] = new ResolvedShard(perShard);
+            }
             // Step 3: replace the old table in one step.
             _state = state;
         }
@@ -184,21 +319,40 @@ public sealed class Blocking : DnsScript
         }
     }
 
+    private static uint HashAddress(NetAddress address)
+    {
+        uint h = (uint)address.GetHashCode();
+        h ^= h >> 16;
+        h *= 0x7FEB352Du;
+        h ^= h >> 15;
+        return h == 0 ? 1u : h;
+    }
+
     /// <summary>The groups of a client: its exact address, else the most specific network that holds it, else "default".</summary>
     private static Group[] Resolve(State state, NetAddress client)
     {
-        if (state.Hosts.TryGetValue(client, out Group[]? groups) || state.Resolved.TryGetValue(client, out groups)) return groups;
+        if (state.Hosts.TryGetValue(client, out Group[]? groups)) return groups;
+        ResolvedShard[]? shards = state.Resolved;
+        if (shards is null) return state.Default;
+
+        uint hash = HashAddress(client);
+        ResolvedShard shard = shards[(int)(hash >> 24) & (ResolvedShardCount - 1)];
+        if (shard.TryGet(hash, client, out int cachedIdx))
+            return cachedIdx == 0 ? state.Default : state.Networks[cachedIdx - 1].Groups;
+
+        int groupIndex = 0;
         groups = state.Default;
-        foreach ((NetAddress network, int prefix, Group[] networkGroups) in state.Networks)
+        for (int i = 0; i < state.Networks.Length; i++)
         {
+            (NetAddress network, int prefix, Group[] networkGroups) = state.Networks[i];
             // An IPv4 network never holds an IPv6 address, and the reverse.
             if (network.Length != client.Length || !client.IsInSubnet(network, prefix)) continue;
+            groupIndex = i + 1;
             groups = networkGroups;
             break;
         }
         // Keep the result, so that the next request of this client needs no scan of the networks.
-        if (state.Resolved.Count >= MaxResolvedClients) state.Resolved.Clear();
-        state.Resolved[client] = groups;
+        shard.Set(hash, client, groupIndex);
         return groups;
     }
 

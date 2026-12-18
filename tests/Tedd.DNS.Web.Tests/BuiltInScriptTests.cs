@@ -722,4 +722,30 @@ public sealed class BuiltInScriptTests
         Assert.AreEqual(Upstream, await host.AddressAsync("workstation.corp.lan"));
         Assert.IsEmpty((await host.AskAsync(nbRev, DnsRecordType.PTR))!.Answers);
     }
+
+    [TestMethod]
+    public async Task Blocking_ResolvedClientCache_UsesBoundedStructTableAndHandlesManyClients()
+    {
+        DnsScriptSource source = BuiltInScripts.All.Single(s => s.Name == "builtin.blocking");
+        Assert.DoesNotContain("ConcurrentDictionary", source.Code, StringComparison.Ordinal);
+        ScriptCompilation compilation = ScriptCompiler.Compile(source.Name, source.Code);
+        Assert.IsTrue(compilation.Success, string.Join("; ", compilation.Diagnostics));
+        Assert.IsEmpty(compilation.Diagnostics, string.Join("; ", compilation.Diagnostics));
+
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        var open = new DnsGroup { Name = "Open" };
+        await host.Data.Groups.SaveAsync(open);
+        await host.Data.Clients.SaveAsync(new DnsClientEntry { Address = "10.20.0.0/16", GroupIds = [open.Id] });
+        await host.AddRuleAsync("ads.example");
+
+        // Many distinct clients in both the subnet (permitted) and outside (default group -> blocked).
+        for (int i = 1; i <= 200; i++)
+        {
+            Assert.AreEqual(Upstream, await host.AddressAsync("ads.example", client: $"10.20.{i / 250}.{i % 250 + 1}"));
+            Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.example", client: $"10.30.{i / 250}.{i % 250 + 1}"));
+        }
+        // Repeat lookups hit the resolved client cache.
+        Assert.AreEqual(Upstream, await host.AddressAsync("ads.example", client: "10.20.0.2"));
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.example", client: "10.30.0.2"));
+    }
 }
