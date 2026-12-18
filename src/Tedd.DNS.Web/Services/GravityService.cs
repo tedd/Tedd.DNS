@@ -439,6 +439,32 @@ public sealed class GravityService(IDnsIoModule io, DnsData data, SettingsServic
         return result;
     }
 
+    /// <summary>
+    /// The entries of each subscribed list that pass the test (<see cref="DataSearch.CreateMatcher"/>): for each list with
+    /// a match, the first <paramref name="limit"/> entries in the order of the list, and the count of all matching entries.
+    /// </summary>
+    public async Task<List<DataListEntries>> SearchEntriesAsync(Func<string, bool> matches, int limit = DataSearch.DefaultLimit, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(matches);
+        ArgumentOutOfRangeException.ThrowIfNegative(limit);
+        var result = new List<DataListEntries>();
+        foreach (SubscribedList list in await data.Lists.GetAllAsync(cancellationToken))
+        {
+            IReadOnlyList<ListEntry> entries = await io.GetListAsync(list.StoreName, cancellationToken);
+            var shown = new List<string>();
+            int count = 0;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if ((i & 0xFFFF) == 0) cancellationToken.ThrowIfCancellationRequested();
+                string value = entries[i].Value;
+                if (!matches(value)) continue;
+                if (count++ < limit) shown.Add(value);
+            }
+            if (count > 0) result.Add(new DataListEntries(list, count, shown));
+        }
+        return result;
+    }
+
     private static bool IsRegexMatch(string pattern, string name)
     {
         try

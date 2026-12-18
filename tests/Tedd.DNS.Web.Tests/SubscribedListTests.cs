@@ -227,6 +227,84 @@ public sealed class SubscribedListTests
         Assert.AreEqual(0, wildcards.EntryCount);
     }
 
+    // ----- The entry search -----
+
+    [TestMethod]
+    [DataRow(DataSearchMode.Subdomains, "Example.com.", "example.com", true)]
+    [DataRow(DataSearchMode.Subdomains, "example.com", "ADS.example.com", true)]
+    [DataRow(DataSearchMode.Subdomains, "example.com", "*.ads.example.com", true)]
+    [DataRow(DataSearchMode.Subdomains, "*.example.com", "a.example.com", true)]
+    [DataRow(DataSearchMode.Subdomains, "https://example.com/path", "a.example.com", true)]
+    [DataRow(DataSearchMode.Subdomains, "example.com", "notexample.com", false)]
+    [DataRow(DataSearchMode.Subdomains, "example.com", "example.com.net", false)]
+    [DataRow(DataSearchMode.Wildcard, "*.ads.*", "x.ADS.example.com", true)]
+    [DataRow(DataSearchMode.Wildcard, "ad?.example.com", "ad1.example.com", true)]
+    [DataRow(DataSearchMode.Wildcard, "ad?.example.com", "ad12.example.com", false)]
+    [DataRow(DataSearchMode.Wildcard, "track", "tracker.example", false)]
+    [DataRow(DataSearchMode.Wildcard, "*track*", "tracker.example", true)]
+    [DataRow(DataSearchMode.Regex, @"^ad[0-9]+\.", "AD12.example.com", true)]
+    [DataRow(DataSearchMode.Regex, @"^ad[0-9]+\.", "bad1.example.com", false)]
+    [DataRow(DataSearchMode.Regex, "track", "a.tracker.example", true)]
+    public void TheEntryTestMatches(DataSearchMode mode, string input, string entry, bool expected)
+    {
+        // The page gives the host of a web address to the subdomain test.
+        if (input.Contains("://", StringComparison.Ordinal)) input = new Uri(input).Host;
+        Func<string, bool>? matches = DataSearch.CreateMatcher(mode, input, out string? error);
+        Assert.IsNull(error);
+        Assert.IsNotNull(matches);
+        Assert.AreEqual(expected, matches(entry), $"{mode} {input} {entry}");
+    }
+
+    [TestMethod]
+    [DataRow(DataSearchMode.Subdomains, "")]
+    [DataRow(DataSearchMode.Subdomains, "not a domain")]
+    [DataRow(DataSearchMode.Wildcard, "  ")]
+    [DataRow(DataSearchMode.Regex, "")]
+    [DataRow(DataSearchMode.Regex, "(unclosed")]
+    [DataRow(DataSearchMode.Regex, @"(a)\1")]
+    public void AnInputThatCannotBeUsedHasAnError(DataSearchMode mode, string input)
+    {
+        Assert.IsNull(DataSearch.CreateMatcher(mode, input, out string? error));
+        Assert.IsFalse(string.IsNullOrEmpty(error));
+    }
+
+    [TestMethod]
+    public void TheNameModeHasNoEntryTest() =>
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => DataSearch.CreateMatcher(DataSearchMode.Name, "example.com", out _));
+
+    [TestMethod]
+    public async Task TheEntrySearchGivesTheFirstEntriesAndTheCount()
+    {
+        using var directory = new ListDirectory();
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        GravityService gravity = Service(host, new TestClock());
+        SubscribedList domains = await AddAsync(host, new SubscribedList
+        {
+            Address = directory.Write("domains.txt", "example.com\nads.example.com\nnotexample.com\nad1.example.com\nad2.example.com\nother.net\n"),
+        });
+        SubscribedList wildcards = await AddAsync(host, new SubscribedList
+        {
+            Address = directory.Write("wild.txt", "*.ads.example.com\ntrack?.example.org\n"), Format = ListFormat.Wildcard,
+        });
+        SubscribedList none = await AddAsync(host, new SubscribedList { Address = directory.Write("none.txt", "unrelated.org\n") });
+        Assert.AreEqual(3, await gravity.UpdateDueAsync());
+
+        List<DataListEntries> found = await gravity.SearchEntriesAsync(DataSearch.CreateMatcher(DataSearchMode.Subdomains, "example.com", out _)!);
+        Assert.HasCount(2, found);
+        DataListEntries inDomains = found.Single(f => f.List.Id == domains.Id);
+        Assert.AreEqual(4, inDomains.Count);
+        CollectionAssert.AreEquivalent(new[] { "example.com", "ads.example.com", "ad1.example.com", "ad2.example.com" }, inDomains.Entries.ToArray());
+        CollectionAssert.AreEqual(new[] { "*.ads.example.com" }, found.Single(f => f.List.Id == wildcards.Id).Entries.ToArray());
+        Assert.IsFalse(found.Any(f => f.List.Id == none.Id));
+
+        // The limit cuts the entries, not the count: ads, ad1, and ad2 match.
+        found = await gravity.SearchEntriesAsync(DataSearch.CreateMatcher(DataSearchMode.Wildcard, "ad?.example.com", out _)!, limit: 1);
+        Assert.AreEqual((3, 1), (found.Single().Count, found.Single().Entries.Count));
+
+        found = await gravity.SearchEntriesAsync(DataSearch.CreateMatcher(DataSearchMode.Regex, @"^track\?", out _)!);
+        Assert.AreEqual((wildcards.Id, "track?.example.org"), (found.Single().List.Id, found.Single().Entries.Single()));
+    }
+
     // ----- The difference -----
 
     [TestMethod]

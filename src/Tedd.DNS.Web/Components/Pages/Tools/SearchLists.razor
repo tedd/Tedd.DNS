@@ -4,23 +4,30 @@
 @inject DnsData Data
 @inject GravityService Gravity
 @inject SettingsService Settings
+@implements IDisposable
 
 <PageTitle>Search lists · Tedd.DNS</PageTitle>
 
 <header class="page-header">
     <div>
         <h1>Search lists</h1>
-        <p class="page-lead">Enter one domain. The page shows the rules and the subscribed lists that have it, and what the server does with it for each group.</p>
+        <p class="page-lead">Enter one domain to see the rules and the subscribed lists that have it, and what the server does with it for each group. Or find the entries of the rules and lists that are below a domain, or that match a wildcard pattern or a regular expression.</p>
     </div>
 </header>
 
 <div class="stack">
     <section class="card">
         <form class="card-body" @onsubmit="SearchAsync">
+            <div class="btn-group" role="group" aria-label="Kind of search" style="margin-bottom:.8rem">
+                @foreach (DataSearchMode m in Enum.GetValues<DataSearchMode>())
+                {
+                    <button type="button" class="btn btn-sm @(mode == m ? "active" : "")" aria-pressed="@(mode == m ? "true" : "false")" disabled="@searching" @onclick="() => SetMode(m)">@ModeLabel(m)</button>
+                }
+            </div>
             <div class="field" style="margin-bottom:0">
-                <label for="search-domain">Domain</label>
+                <label for="search-domain">@(mode switch { DataSearchMode.Wildcard => "Wildcard pattern", DataSearchMode.Regex => "Regular expression", _ => "Domain" })</label>
                 <div class="input-group">
-                    <input id="search-domain" class="input mono @(inputError is null ? "" : "invalid")" autocomplete="off" spellcheck="false" placeholder="ads.example.com" @bind="text" @bind:event="oninput" aria-describedby="search-domain-hint" />
+                    <input id="search-domain" class="input mono @(inputError is null ? "" : "invalid")" autocomplete="off" spellcheck="false" placeholder="@Placeholder" @bind="text" @bind:event="oninput" aria-describedby="search-domain-hint" />
                     <button type="submit" class="btn btn-primary" disabled="@searching">
                         @if (searching)
                         {
@@ -37,7 +44,28 @@
                 {
                     <span class="field-error" role="alert">@inputError</span>
                 }
-                <p class="field-hint" id="search-domain-hint">A full name such as <code>ads.example.com</code>. A list also matches when it has a parent domain (<code>example.com</code>). The search reads all lists, so it can take some seconds.</p>
+                <p class="field-hint" id="search-domain-hint">
+                    @switch (mode)
+                    {
+                        case DataSearchMode.Name:
+                            <text>A full name such as <code>ads.example.com</code>. A list also matches when it has a parent domain (<code>example.com</code>).</text>
+                            break;
+                        case DataSearchMode.Subdomains:
+                            <text>A domain such as <code>example.com</code>. The search finds the entries <code>example.com</code> and <code>*.example.com</code>, but not <code>notexample.com</code>.</text>
+                            break;
+                        case DataSearchMode.Wildcard:
+                            <text><code>*</code> is zero or more characters and <code>?</code> is one character. The pattern must match all of the entry: <code>ads.*</code> finds the entries that start with "ads.", and <code>*track*</code> finds the entries that contain "track".</text>
+                            break;
+                        default:
+                            <text>A .NET regular expression such as <code>^ad[0-9]+\.</code> or <code>(track|metric)s?\.</code>. It matches part of the entry unless you use <code>^</code> and <code>$</code>.</text>
+                            break;
+                    }
+                    @if (mode != DataSearchMode.Name)
+                    {
+                        <text> Case is ignored. The search compares the text of each entry: it does not expand the wildcard entries of a list or run its expressions.</text>
+                    }
+                    The search reads all lists, so it can take some seconds.
+                </p>
             </div>
         </form>
     </section>
@@ -47,7 +75,98 @@
         <div class="alert alert-danger" style="margin-bottom:0" role="alert"><Icon Name="alert" /><span>The search did not complete: @searchError</span></div>
     }
 
-    @if (result is { } r)
+    @if (entryResult is { } e)
+    {
+        <section class="card">
+            <div class="card-head"><h2>Domain rules</h2><span class="card-sub">@e.Rules.Count.ToString("N0") of your rules match <span class="mono">@e.Input</span></span></div>
+            @if (e.Rules.Count == 0)
+            {
+                <div class="card-body"><p class="muted" style="margin:0">None of your rules on the page <a href="domains">Domains</a> matches.</p></div>
+            }
+            else
+            {
+                <div class="table-wrap">
+                    <table class="table table-md">
+                        <thead>
+                            <tr>
+                                <th>Rule</th>
+                                <th>Match</th>
+                                <th>Kind</th>
+                                <th>Groups</th>
+                                <th>State</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (DomainRule rule in e.Rules)
+                            {
+                                DataRuleForm form = DataBlocking.FormOf(rule, out string shown);
+                                <tr class="@(rule.Enabled ? "" : "row-disabled")" @key="rule.Id">
+                                    <td class="cell-domain">@shown</td>
+                                    <td>@FormLabel(form)</td>
+                                    <td><span class="badge @(rule.Kind == DomainKind.Deny ? "badge-blocked" : "badge-ok")">@(rule.Kind == DomainKind.Deny ? "Deny" : "Allow")</span></td>
+                                    <td><DataGroupBadges Groups="e.Groups" Ids="rule.GroupIds" EmptyTitle="A rule without a group has no effect." /></td>
+                                    <td>@(rule.Enabled ? "On" : "Off, no effect")</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </section>
+
+        <section class="card">
+            <div class="card-head"><h2>Subscribed lists</h2><span class="card-sub">@e.Lists.Count.ToString("N0") of @e.ListCount.ToString("N0") lists have matching entries, @e.Lists.Sum(l => l.Count).ToString("N0") entries in all</span></div>
+            @if (e.Lists.Count == 0)
+            {
+                <div class="card-body"><p class="muted" style="margin:0">@(e.ListCount == 0 ? "No list is subscribed." : "No entry of a list matches.")</p></div>
+            }
+            else
+            {
+                <div class="table-wrap">
+                    <table class="table table-md">
+                        <thead>
+                            <tr>
+                                <th>List</th>
+                                <th>Kind</th>
+                                <th>Matching entries</th>
+                                <th>Groups</th>
+                                <th>State</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (DataListEntries found in e.Lists)
+                            {
+                                SubscribedList list = found.List;
+                                <tr class="@(list.Enabled ? "" : "row-disabled")" @key="list.Id">
+                                    <td>
+                                        <div class="cell-address">@list.Address</div>
+                                        @if (list.Comment.Length > 0)
+                                        {
+                                            <div class="cell-note">@list.Comment</div>
+                                        }
+                                    </td>
+                                    <td><span class="badge @(list.Kind == ListKind.Block ? "badge-blocked" : "badge-ok")">@(list.Kind == ListKind.Block ? "Block" : "Allow")</span></td>
+                                    <td class="cell-domain">
+                                        @foreach (string entry in found.Entries)
+                                        {
+                                            <div>@entry</div>
+                                        }
+                                        @if (found.Count > found.Entries.Count)
+                                        {
+                                            <div class="cell-note">The first @found.Entries.Count.ToString("N0") of @found.Count.ToString("N0") entries</div>
+                                        }
+                                    </td>
+                                    <td><DataGroupBadges Groups="e.Groups" Ids="list.GroupIds" EmptyTitle="A list without a group has no effect." /></td>
+                                    <td>@(list.Enabled ? "On" : "Off, no effect")</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </section>
+    }
+    else if (result is { } r)
     {
         @if (!Settings.IsBlockingActive)
         {
@@ -114,7 +233,7 @@
                                 DataRuleForm form = DataBlocking.FormOf(rule, out string shown);
                                 <tr class="@(rule.Enabled ? "" : "row-disabled")" @key="rule.Id">
                                     <td class="cell-domain">@shown</td>
-                                    <td>@(form switch { DataRuleForm.Exact => "Exact", DataRuleForm.Subdomains => "With subdomains", _ => "Regular expression" })</td>
+                                    <td>@FormLabel(form)</td>
                                     <td><span class="badge @(rule.Kind == DomainKind.Deny ? "badge-blocked" : "badge-ok")">@(rule.Kind == DomainKind.Deny ? "Deny" : "Allow")</span></td>
                                     <td><DataGroupBadges Groups="r.Groups" Ids="rule.GroupIds" EmptyTitle="A rule without a group has no effect." /></td>
                                     <td>@(rule.Enabled ? "On" : "Off, no effect")</td>
@@ -192,12 +311,21 @@
     else if (!searching && searchError is null)
     {
         <section class="card">
-            <EmptyState Icon="search" Title="Why is a domain blocked?" Text="Copy the domain from the query log, or type it, then select Search. The page tests your rules and reads every subscribed list." />
+            @if (mode == DataSearchMode.Name)
+            {
+                <EmptyState Icon="search" Title="Why is a domain blocked?" Text="Copy the domain from the query log, or type it, then select Search. The page tests your rules and reads every subscribed list." />
+            }
+            else
+            {
+                <EmptyState Icon="search" Title="Which entries match?" Text="Type a domain, a pattern, or an expression, then select Search. The page compares it with your rules and with the entries of every subscribed list." />
+            }
         </section>
     }
 </div>
 
 @code {
+    private sealed record EntryResult(string Input, IReadOnlyList<DnsGroup> Groups, List<DomainRule> Rules, List<DataListEntries> Lists, int ListCount);
+
     private sealed record Result(string Name, IReadOnlyList<DnsGroup> Groups, List<DomainRule> Rules, List<(DomainRule Rule, string Error)> RuleErrors,
         List<(SubscribedList List, string Match)> Lists, int ListCount, List<DataGroupVerdict> Verdicts, int LocalRecords);
 
@@ -205,12 +333,51 @@
     private string? inputError, searchError;
     private bool searching;
     private Result? result;
+    private EntryResult? entryResult;
+    private DataSearchMode mode;
+    private CancellationTokenSource? cancel;
 
     /// <summary>A domain to search for at once, from a link.</summary>
     [SupplyParameterFromQuery(Name = "domain")]
     public string? QueryDomain { get; set; }
 
-    protected override void OnInitialized() => text = QueryDomain?.Trim() ?? "";
+    /// <summary>The kind of search, from a link: name (the default), subdomains, wildcard, or regex.</summary>
+    [SupplyParameterFromQuery(Name = "mode")]
+    public string? QueryMode { get; set; }
+
+    protected override void OnInitialized()
+    {
+        text = QueryDomain?.Trim() ?? "";
+        mode = Enum.TryParse(QueryMode, ignoreCase: true, out DataSearchMode parsed) && Enum.IsDefined(parsed) ? parsed : DataSearchMode.Name;
+    }
+
+    private static string ModeLabel(DataSearchMode m) => m switch
+    {
+        DataSearchMode.Name => "Domain",
+        DataSearchMode.Subdomains => "Subdomains",
+        DataSearchMode.Wildcard => "Wildcard",
+        _ => "Regular expression",
+    };
+
+    private static string FormLabel(DataRuleForm form) => form switch { DataRuleForm.Exact => "Exact", DataRuleForm.Subdomains => "With subdomains", _ => "Regular expression" };
+
+    private string Placeholder => mode switch
+    {
+        DataSearchMode.Subdomains => "example.com",
+        DataSearchMode.Wildcard => "*.ads.example.*",
+        DataSearchMode.Regex => @"^ad[0-9]+\.",
+        _ => "ads.example.com",
+    };
+
+    private void SetMode(DataSearchMode value)
+    {
+        if (mode == value) return;
+        mode = value;
+        inputError = null;
+        searchError = null;
+        result = null;
+        entryResult = null;
+    }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
@@ -232,6 +399,11 @@
     {
         if (searching) return;
         searchError = null;
+        if (mode != DataSearchMode.Name)
+        {
+            await SearchEntriesAsync();
+            return;
+        }
         if (ToName(text) is not { } name)
         {
             inputError = "Enter a domain name such as ads.example.com.";
@@ -241,6 +413,7 @@
         text = name;
         searching = true;
         result = null;
+        entryResult = null;
         // The page shows the spinner before the lists are read.
         StateHasChanged();
         try
@@ -266,5 +439,54 @@
         {
             searching = false;
         }
+    }
+
+    private async Task SearchEntriesAsync()
+    {
+        string input = text.Trim();
+        // A person can paste a full web address for a domain search.
+        if (mode == DataSearchMode.Subdomains && ToName(input) is { } host) input = host;
+        if (DataSearch.CreateMatcher(mode, input, out string? error) is not { } matches)
+        {
+            inputError = error;
+            return;
+        }
+        inputError = null;
+        text = input;
+        searching = true;
+        result = null;
+        entryResult = null;
+        cancel?.Dispose();
+        cancel = new CancellationTokenSource();
+        CancellationToken token = cancel.Token;
+        StateHasChanged();
+        try
+        {
+            List<DnsGroup> groups = await Data.GetGroupsAsync(token);
+            List<DomainRule> rules = [.. (await Data.Domains.GetAllAsync(token))
+                .Where(rule => { DataBlocking.FormOf(rule, out string shown); return matches(shown); })
+                .OrderBy(r => r.Kind).ThenBy(r => r.Domain, StringComparer.OrdinalIgnoreCase)];
+            // The scan of the lists runs on the thread pool, so the circuit stays responsive.
+            List<DataListEntries> lists = await Task.Run(() => Gravity.SearchEntriesAsync(matches, DataSearch.DefaultLimit, token), token);
+            int listCount = (await Data.Lists.GetAllAsync(token)).Count;
+            entryResult = new EntryResult(input, groups, rules, lists, listCount);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception e)
+        {
+            searchError = e.Message;
+        }
+        finally
+        {
+            searching = false;
+        }
+    }
+
+    public void Dispose()
+    {
+        cancel?.Cancel();
+        cancel?.Dispose();
     }
 }
