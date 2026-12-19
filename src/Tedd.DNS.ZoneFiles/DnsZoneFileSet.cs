@@ -23,6 +23,7 @@ public sealed class DnsZoneFileSet
     private readonly string _paths;
     private readonly List<DnsZoneFile> _files = [];
     private readonly List<DnsZoneFileError> _errors = [];
+    private readonly Dictionary<string, IReadOnlyList<DnsZoneFile.FileStamp>> _stamps = new(PathComparer);
 
     private DnsZoneFileSet(string paths) => _paths = paths;
 
@@ -53,14 +54,28 @@ public sealed class DnsZoneFileSet
         {
             DnsZoneFile file = DnsZoneFile.Load(entry.Path, entry.Zone, defaultTtl);
             set._files.Add(file);
+            if (file.Path is not null) set._stamps[file.Path] = file.Stamps;
             if (!file.Success) continue;
             DnsName zone = file.Origin.ToLowerInvariant();
             if (!names.TryGetValue(zone, out string? first)) names[zone] = file.Path;
             else if (first is null) file.Reject($"The zone {zone.ToString(false)} exists already. This file is not used.");
             else file.Reject($"The file {first} is the zone {zone.ToString(false)} already. This file is not used.");
         }
-        set.Signature = Sign(entries, set._errors, set._files.ToDictionary(f => f.Path!, f => f.Stamps, PathComparer), fresh: false);
+        set.Signature = Sign(entries, set._errors, set._stamps, fresh: false);
         return set;
+    }
+
+    /// <summary>
+    /// Releases the parsed <see cref="Files"/> and <see cref="Errors"/> while retaining the file stamps needed by
+    /// <see cref="ReadSignature"/>. Call after copying records into a compact runtime representation so parsed
+    /// <see cref="DnsRecord"/> graphs are not pinned in Gen2.
+    /// </summary>
+    public void ReleaseFiles()
+    {
+        _files.Clear();
+        _files.TrimExcess();
+        _errors.Clear();
+        _errors.TrimExcess();
     }
 
     /// <summary>
@@ -72,7 +87,7 @@ public sealed class DnsZoneFileSet
     {
         var errors = new List<DnsZoneFileError>();
         List<Entry> entries = Find(_paths, errors);
-        return Sign(entries, errors, _files.ToDictionary(f => f.Path!, f => f.Stamps, PathComparer), fresh: true);
+        return Sign(entries, errors, _stamps, fresh: true);
     }
 
     private static string Sign(List<Entry> entries, List<DnsZoneFileError> errors, Dictionary<string, IReadOnlyList<DnsZoneFile.FileStamp>> stamps, bool fresh)

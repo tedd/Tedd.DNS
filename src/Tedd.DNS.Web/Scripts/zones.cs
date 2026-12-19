@@ -471,6 +471,7 @@ public sealed class Zones : DnsScript
                     }
                     else Host.Trace($"The zone file '{file.Path}' is not loaded: {file.Errors.Count} error(s). {file.Errors[0]}");
                 }
+                files.ReleaseFiles();
             }
             (_files, _changed) = (files, null);
             _zones = zones;

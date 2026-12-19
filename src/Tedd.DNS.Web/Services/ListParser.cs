@@ -166,7 +166,7 @@ public sealed class ListParser
             if (++seen > DetectionLines) break;
 
             if (line.StartsWith("||") || line.StartsWith("@@") || line.Contains("##", StringComparison.Ordinal) || line[0] == '/' && line.Length > 1 && line[^1] == '/' || line.EndsWith("^")) adblock++;
-            else if (line.IndexOfAny(' ', '\t') is var space and > 0 && IPAddress.TryParse(line[..space], out _)) hosts++;
+            else if (line.IndexOfAny(' ', '\t') is var space and > 0 && NetAddress.TryParse(line[..space], out _)) hosts++;
             else if (line.IndexOfAny(' ', '\t') < 0) plain++;
         }
         if (adblock > hosts && adblock > plain) return ListSyntax.Adblock;
@@ -226,7 +226,7 @@ public sealed class ListParser
     }
 
     private static bool IsHostsAddress(ReadOnlySpan<char> token) =>
-        token is "0.0.0.0" or "127.0.0.1" or "::" or "::1" or "0:0:0:0:0:0:0:0" || IPAddress.TryParse(token, out _);
+        token is "0.0.0.0" or "127.0.0.1" or "::" or "::1" or "0:0:0:0:0:0:0:0" || NetAddress.TryParse(token, out _);
 
     private LineResult ReadHostsLine(ReadOnlySpan<char> line, List<string> entries)
     {
@@ -476,6 +476,8 @@ public sealed class ListParser
         }
 
         foreach (string line in buffer) Read(line);
+        buffer.Clear();
+        buffer.TrimExcess();
         while (true)
         {
             if (lines >= maxLines)

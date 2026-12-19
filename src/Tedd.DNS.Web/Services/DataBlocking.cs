@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
 
 namespace Tedd.DNS.Web.Services;
@@ -28,7 +29,53 @@ public sealed record DataGroupVerdict(DnsGroup Group, DataVerdictKind Kind, stri
 public static class DataBlocking
 {
     private const string SubdomainPrefix = @"(\.|^)";
+    private const int MaxCachedRegexes = 4096;
     private static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(100);
+    private static readonly ConcurrentDictionary<string, CachedRegex> RegexCache = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, CachedRegex>.AlternateLookup<ReadOnlySpan<char>> RegexCacheLookup =
+        RegexCache.GetAlternateLookup<ReadOnlySpan<char>>();
+
+    private readonly record struct CachedRegex(Regex? Expression, string? Error, bool NonBacktrackingSupported);
+
+    private static CachedRegex CompileRegex(string pattern)
+    {
+        try
+        {
+            return new CachedRegex(new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking), null, true);
+        }
+        catch (NotSupportedException)
+        {
+            try
+            {
+                return new CachedRegex(new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, MatchTimeout), null, false);
+            }
+            catch (ArgumentException e)
+            {
+                return new CachedRegex(null, "The expression is not valid: " + e.Message, false);
+            }
+        }
+        catch (ArgumentException e)
+        {
+            return new CachedRegex(null, "The expression is not valid: " + e.Message, false);
+        }
+    }
+
+    private static CachedRegex GetCachedRegex(ReadOnlySpan<char> pattern)
+    {
+        if (RegexCacheLookup.TryGetValue(pattern, out CachedRegex cached)) return cached;
+        string key = pattern.ToString();
+        cached = CompileRegex(key);
+        if (RegexCache.Count >= MaxCachedRegexes) RegexCache.Clear();
+        RegexCache.TryAdd(key, cached);
+        return cached;
+    }
+
+    internal static bool IsNonBacktrackingRegexMatch(ReadOnlySpan<char> pattern, ReadOnlySpan<char> name)
+    {
+        CachedRegex cached = GetCachedRegex(pattern);
+        if (!cached.NonBacktrackingSupported || cached.Expression is null) return false;
+        return cached.Expression.IsMatch(name);
+    }
 
     /// <summary>The form of a rule. A regular expression that <see cref="DnsData.SubdomainExpression"/> made is "Subdomains".</summary>
     /// <param name="text">The domain of an exact or subdomain rule, or the expression.</param>
@@ -69,29 +116,21 @@ public static class DataBlocking
     {
         error = null;
         if (rule.Match == DomainMatch.Exact) return string.Equals(rule.Domain, name, StringComparison.OrdinalIgnoreCase);
+        CachedRegex cached = GetCachedRegex(rule.Domain);
+        if (cached.Expression is null)
+        {
+            error = cached.Error;
+            return false;
+        }
         try
         {
-            // The same options as the DNS server uses: the linear engine first, the backtracking engine with a time limit for the rest.
-            Regex expression;
-            try
-            {
-                expression = new Regex(rule.Domain, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
-            }
-            catch (NotSupportedException)
-            {
-                expression = new Regex(rule.Domain, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, MatchTimeout);
-            }
-            return expression.IsMatch(name);
-        }
-        catch (ArgumentException e)
-        {
-            error = "The expression is not valid: " + e.Message;
+            return cached.Expression.IsMatch(name);
         }
         catch (RegexMatchTimeoutException)
         {
             error = "The expression needs too much time; the server treats that as no match.";
+            return false;
         }
-        return false;
     }
 
     /// <summary>

@@ -74,9 +74,9 @@ public abstract partial class IoModuleContractTests
         });
         CollectionAssert.AreEquivalent(new[] { ("forward", "c"), ("root", "b") }, (await cache.ReadCacheAsync(0, Cancellation)).Select(r => (r.Cache, System.Text.Encoding.UTF8.GetString(r.Key))).ToArray());
 
-        Assert.AreEqual(1, await cache.DeleteCacheAsync("forward", null, Cancellation));
+        Assert.AreEqual(1, await cache.DeleteCacheAsync("forward", (IReadOnlyCollection<byte[]>?)null, Cancellation));
         Assert.AreEqual(("root", "b"), (await cache.ReadCacheAsync(0, Cancellation)).Select(r => (r.Cache, System.Text.Encoding.UTF8.GetString(r.Key))).Single());
-        await ThrowsArgumentAsync(() => cache.DeleteCacheAsync("bad name", null, Cancellation));
+        await ThrowsArgumentAsync(() => cache.DeleteCacheAsync("bad name", (IReadOnlyCollection<byte[]>?)null, Cancellation));
         await ThrowsArgumentAsync(() => cache.WriteCacheAsync([Row("bad name", Key("k"), 1)], Cancellation));
         await ThrowsArgumentAsync(() => cache.WriteCacheAsync([Row("forward", [], 1)], Cancellation));
     }
@@ -201,5 +201,72 @@ public abstract partial class IoModuleContractTests
             after = maxVersion;
         }
         Assert.HasCount(total, seen);
+    }
+
+    private sealed class TestWriteBatch(DnsCacheRow[] rows, bool keysAreUnique) : IDnsCacheWriteBatch
+    {
+        public int Count => rows.Length;
+        public bool KeysAreUnique => keysAreUnique;
+        public DnsCacheWriteRow GetRow(int index)
+        {
+            DnsCacheRow r = rows[index];
+            return new DnsCacheWriteRow(r.Cache, r.Key, r.StoredAt, r.ExpiresAt, r.Response);
+        }
+    }
+
+    private sealed class TestKeyBatch(byte[][] keys, bool keysAreUnique) : IDnsCacheKeyBatch
+    {
+        public int Count => keys.Length;
+        public bool KeysAreUnique => keysAreUnique;
+        public ReadOnlySpan<byte> GetKey(int index) => keys[index];
+    }
+
+    [TestMethod]
+    public async Task Cache_ZeroCopyBatchWriteAndDelete_RoundTripsAcrossChunks()
+    {
+        (IDnsIoModule module, IDnsCacheStore cache) = await OpenCacheAsync();
+        // 600 rows spans multiple SQL chunks (SQLite maxRows = 199), exercising DbCommand/DbParameter
+        // reuse and pooled binary buffer reuse/growth across varying key & response sizes.
+        const int count = 600;
+        var rows = new DnsCacheRow[count];
+        for (int i = 0; i < count; i++)
+        {
+            string cacheName = (i & 1) == 0 ? "forward" : "root";
+            byte[] key = new byte[8 + (i % 64)];
+            BitConverter.TryWriteBytes(key, i);
+            for (int b = 4; b < key.Length; b++) key[b] = (byte)((i + b) & 0xFF);
+            byte[] resp = new byte[16 + (i % 512)];
+            for (int b = 0; b < resp.Length; b++) resp[b] = (byte)((i * 7 + b) & 0xFF);
+            rows[i] = new DnsCacheRow(cacheName, key, 10_000 + (i / 10), 70_000 + (i / 10), resp);
+        }
+
+        long version = await cache.WriteCacheAsync(new TestWriteBatch(rows, keysAreUnique: true), Cancellation);
+        Assert.IsGreaterThan(0L, version);
+
+        IReadOnlyList<DnsCacheRow> read = await cache.ReadCacheAsync(0, Cancellation);
+        Assert.HasCount(count, read);
+        var byKey = read.ToDictionary(r => (r.Cache, BitConverter.ToInt32(r.Key)));
+        for (int i = 0; i < count; i++)
+        {
+            DnsCacheRow expected = rows[i];
+            DnsCacheRow actual = byKey[(expected.Cache, i)];
+            Assert.AreEqual(version, actual.Version);
+            Assert.AreEqual(expected.StoredAt, actual.StoredAt);
+            Assert.AreEqual(expected.ExpiresAt, actual.ExpiresAt);
+            CollectionAssert.AreEqual(expected.Key, actual.Key);
+            CollectionAssert.AreEqual(expected.Response, actual.Response);
+        }
+
+        // Delete all 300 "forward" keys via zero-copy batch delete without changing the sync token.
+        byte[][] forwardKeys = [.. rows.Where(r => r.Cache == "forward").Select(r => r.Key)];
+        await AssertChangesNothingAsync(module, async () =>
+        {
+            int deleted = await cache.DeleteCacheBatchAsync("forward", new TestKeyBatch(forwardKeys, keysAreUnique: true), Cancellation);
+            Assert.AreEqual(forwardKeys.Length, deleted);
+        });
+
+        IReadOnlyList<DnsCacheRow> remaining = await cache.ReadCacheAsync(0, Cancellation);
+        Assert.HasCount(count - forwardKeys.Length, remaining);
+        Assert.IsTrue(remaining.All(r => r.Cache == "root"));
     }
 }

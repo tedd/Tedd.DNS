@@ -85,30 +85,85 @@ internal sealed class Utf8ValueList : IReadOnlyList<string>
         return Build(count, added.Count, i => added[i], first);
     }
 
+    /// <summary>
+    /// Incrementally builds a <see cref="Utf8ValueList"/> from streamed UTF-8 spans or strings without materializing
+    /// an intermediate <see cref="ListEntry"/> array or per-entry <see cref="string"/> objects.
+    /// </summary>
+    internal sealed class Builder
+    {
+        private readonly Utf8StringStore _store = new(MaxChunkSize);
+        private readonly List<Utf8StringHandle> _handles = [];
+        private Dictionary<int, string>? _unencodable;
+
+        public void AddUtf8(ReadOnlySpan<byte> utf8)
+        {
+            if (Utf8.IsValid(utf8))
+            {
+                _handles.Add(_store.Add(utf8));
+                return;
+            }
+            AddString(Encoding.UTF8.GetString(utf8));
+        }
+
+        public void AddString(string value)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            int index = _handles.Count;
+            try
+            {
+                _handles.Add(_store.Add(value.AsSpan()));
+            }
+            catch (ArgumentException)
+            {
+                _handles.Add(default);
+                (_unencodable ??= [])[index] = value;
+            }
+        }
+
+        public Utf8ValueList Build() =>
+            _handles.Count == 0 ? Empty : new Utf8ValueList(_store, [.. _handles], _unencodable);
+    }
+
     /// <summary>A new list without the values that are equal (ordinal) to <paramref name="value"/>.</summary>
     public Utf8ValueList Without(string value)
     {
-        int kept = 0;
-        for (int i = 0; i < _handles.Length; i++)
-            if (!ValueEquals(i, value)) kept++;
-        if (kept == _handles.Length) return this;
-
-        long bytes = 0;
-        for (int i = 0; i < _handles.Length; i++)
-            if (!_handles[i].IsDefault && !ValueEquals(i, value)) bytes += _store.GetByteLength(_handles[i]);
-        var store = new Utf8StringStore(ChunkSizeFor(bytes), kept);
-        var handles = new Utf8StringHandle[kept];
-        Dictionary<int, string>? unencodable = null;
-        int n = 0;
-        for (int i = 0; i < _handles.Length; i++)
+        if (_handles.Length == 0) return this;
+        bool[] removed = ArrayPool<bool>.Shared.Rent(_handles.Length);
+        try
         {
-            if (ValueEquals(i, value)) continue;
-            Utf8StringHandle handle = _handles[i];
-            if (handle.IsDefault) (unencodable ??= [])[n] = _unencodable![i];
-            else handles[n] = store.Add(_store.GetUtf8(handle));
-            n++;
+            int kept = 0;
+            long bytes = 0;
+            for (int i = 0; i < _handles.Length; i++)
+            {
+                bool match = ValueEquals(i, value);
+                removed[i] = match;
+                if (!match)
+                {
+                    kept++;
+                    if (!_handles[i].IsDefault) bytes += _store.GetByteLength(_handles[i]);
+                }
+            }
+            if (kept == _handles.Length) return this;
+            if (kept == 0) return Empty;
+
+            var store = new Utf8StringStore(ChunkSizeFor(bytes), kept);
+            var handles = new Utf8StringHandle[kept];
+            Dictionary<int, string>? unencodable = null;
+            int n = 0;
+            for (int i = 0; i < _handles.Length; i++)
+            {
+                if (removed[i]) continue;
+                Utf8StringHandle handle = _handles[i];
+                if (handle.IsDefault) (unencodable ??= [])[n] = _unencodable![i];
+                else handles[n] = store.Add(_store.GetUtf8(handle));
+                n++;
+            }
+            return new Utf8ValueList(store, handles, unencodable);
         }
-        return new Utf8ValueList(store, handles, unencodable);
+        finally
+        {
+            ArrayPool<bool>.Shared.Return(removed);
+        }
     }
 
     private static Utf8ValueList Build(int count, int newCount, Func<int, string> newValue, Utf8ValueList? first)
@@ -175,7 +230,7 @@ internal sealed class Utf8SliceSet
     }
 
     private readonly Utf8ValueList _values;
-    private readonly List<byte[]> _chunks = [];
+    private List<byte[]>? _chunks = [];
     private Dictionary<byte[], int>? _chunkIndex = new(ReferenceEqualityComparer.Instance); // only while entries are added
     private byte[][] _chunkArray = [];
     private Bucket[] _buckets;
@@ -205,6 +260,7 @@ internal sealed class Utf8SliceSet
         int hash = Utf8Text.HashIgnoreAsciiCase(key);
         if (Find(key, hash) >= 0) return false;
 
+        _chunks ??= [.. _chunkArray];
         _chunkIndex ??= BuildChunkIndex();
         if (!_chunkIndex.TryGetValue(chunk, out int chunkIndex))
         {
@@ -222,12 +278,16 @@ internal sealed class Utf8SliceSet
     }
 
     /// <summary>Releases the data that only Add needs. Lookups keep working; a later Add rebuilds it.</summary>
-    public void TrimBuildData() => _chunkIndex = null;
+    public void TrimBuildData()
+    {
+        _chunkIndex = null;
+        _chunks = null;
+    }
 
     private Dictionary<byte[], int> BuildChunkIndex()
     {
         var index = new Dictionary<byte[], int>(ReferenceEqualityComparer.Instance);
-        for (int i = 0; i < _chunks.Count; i++) index.Add(_chunks[i], i);
+        for (int i = 0; i < _chunkArray.Length; i++) index.Add(_chunkArray[i], i);
         return index;
     }
 

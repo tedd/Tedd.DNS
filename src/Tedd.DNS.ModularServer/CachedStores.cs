@@ -2,6 +2,10 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Globalization;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Tedd.DNS.Modular;
@@ -49,45 +53,330 @@ internal sealed class ServerConfig(IDnsIoModule io) : IDnsScriptConfig
     }
 }
 
-/// <summary>A key-value store with a local copy. Readers never wait: a reload builds a new map and swaps it in.</summary>
+/// <summary>
+/// A key-value store with a local copy. The base snapshot stores all keys and values as UTF-8 bytes in one
+/// <see cref="Utf8StringStore"/> with an unmanaged open-addressed bucket table (zero per-entry managed strings in Gen2).
+/// Incremental writes (<see cref="SetAsync"/>/<see cref="RemoveAsync"/>) land in a small overlay until the next reload.
+/// </summary>
 internal sealed class CachedKeyValueStore(IDnsIoModule io, string name) : IKeyValueStore
 {
-    private sealed class Snapshot(ConcurrentDictionary<string, string> map)
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Bucket
     {
-        public readonly ConcurrentDictionary<string, string> Map = map;
-        public readonly ConcurrentDictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> Lookup = map.GetAlternateLookup<ReadOnlySpan<char>>();
+        public int Hash;
+        public Utf8StringHandle Key;
+        public Utf8StringHandle Value;
     }
 
-    private volatile Snapshot _snapshot = new(new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+    private sealed class Overlay
+    {
+        public readonly ConcurrentDictionary<string, string?> Map = new(StringComparer.Ordinal);
+        public readonly ConcurrentDictionary<string, string?>.AlternateLookup<ReadOnlySpan<char>> Lookup;
+        public Overlay() => Lookup = Map.GetAlternateLookup<ReadOnlySpan<char>>();
+    }
+
+    private sealed class Snapshot
+    {
+        private readonly Utf8StringStore? _store;
+        private readonly Bucket[] _buckets;
+        private readonly int _count;
+        private readonly Dictionary<string, string>? _unencodable;
+        private volatile Overlay? _overlay;
+
+        public Snapshot()
+        {
+            _buckets = [];
+        }
+
+        private Snapshot(Utf8StringStore store, Bucket[] buckets, int count, Dictionary<string, string>? unencodable)
+        {
+            _store = store;
+            _buckets = buckets;
+            _count = count;
+            _unencodable = unencodable;
+        }
+
+        public static Snapshot Build(IReadOnlyList<KeyValueEntry> entries)
+        {
+            if (entries.Count == 0) return new Snapshot();
+            long bytes = 0;
+            for (int i = 0; i < entries.Count; i++)
+                bytes += Encoding.UTF8.GetByteCount(entries[i].Key) + Encoding.UTF8.GetByteCount(entries[i].Value);
+            int chunkSize = (int)Math.Clamp(bytes, 1, Utf8ValueList.MaxChunkSize);
+            var store = new Utf8StringStore(chunkSize, entries.Count * 2);
+            int bucketCount = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(entries.Count * 2, 4));
+            var buckets = new Bucket[bucketCount];
+            int mask = bucketCount - 1;
+            int count = 0;
+            Dictionary<string, string>? unencodable = null;
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                string key = entries[i].Key;
+                string value = entries[i].Value;
+                Utf8StringHandle keyHandle, valHandle;
+                try
+                {
+                    keyHandle = store.Add(key.AsSpan());
+                    try
+                    {
+                        valHandle = store.Add(value.AsSpan());
+                    }
+                    catch (ArgumentException)
+                    {
+                        store.Remove(keyHandle);
+                        (unencodable ??= new Dictionary<string, string>(StringComparer.Ordinal))[key] = value;
+                        continue;
+                    }
+                }
+                catch (ArgumentException)
+                {
+                    (unencodable ??= new Dictionary<string, string>(StringComparer.Ordinal))[key] = value;
+                    continue;
+                }
+
+                ReadOnlySpan<byte> keyUtf8 = store.GetUtf8(keyHandle);
+                int hash = HashOrdinal(keyUtf8);
+                int slot = hash & mask;
+                while (true)
+                {
+                    ref Bucket b = ref buckets[slot];
+                    if (b.Key.IsDefault)
+                    {
+                        b = new Bucket { Hash = hash, Key = keyHandle, Value = valHandle };
+                        count++;
+                        break;
+                    }
+                    if (b.Hash == hash && store.GetUtf8(b.Key).SequenceEqual(keyUtf8))
+                    {
+                        store.Remove(b.Key);
+                        store.Remove(b.Value);
+                        b.Key = keyHandle;
+                        b.Value = valHandle;
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+            return new Snapshot(store, buckets, count, unencodable);
+        }
+
+        public int Count
+        {
+            get
+            {
+                Overlay? overlay = _overlay;
+                int baseCount = _count + (_unencodable?.Count ?? 0);
+                if (overlay is null || overlay.Map.IsEmpty) return baseCount;
+                int delta = 0;
+                foreach (KeyValuePair<string, string?> pair in overlay.Map)
+                {
+                    bool inBase = ContainsBase(pair.Key.AsSpan());
+                    if (pair.Value is null)
+                    {
+                        if (inBase) delta--;
+                    }
+                    else if (!inBase)
+                    {
+                        delta++;
+                    }
+                }
+                return baseCount + delta;
+            }
+        }
+
+        public void SetOverlay(string key, string? value)
+        {
+            EnsureOverlay().Map[key] = value;
+        }
+
+        private Overlay EnsureOverlay()
+        {
+            Overlay? overlay = _overlay;
+            if (overlay is not null) return overlay;
+            var created = new Overlay();
+            return Interlocked.CompareExchange(ref _overlay, created, null) ?? created;
+        }
+
+        public bool TryGetValue(string key, out string value)
+        {
+            Overlay? overlay = _overlay;
+            if (overlay is not null && overlay.Map.TryGetValue(key, out string? ov))
+            {
+                value = ov!;
+                return ov is not null;
+            }
+            return TryGetBase(key.AsSpan(), out value);
+        }
+
+        public bool TryGetValue(ReadOnlySpan<char> key, out string value)
+        {
+            Overlay? overlay = _overlay;
+            if (overlay is not null && overlay.Lookup.TryGetValue(key, out string? ov))
+            {
+                value = ov!;
+                return ov is not null;
+            }
+            return TryGetBase(key, out value);
+        }
+
+        public bool ContainsKey(ReadOnlySpan<char> key)
+        {
+            Overlay? overlay = _overlay;
+            if (overlay is not null && overlay.Lookup.TryGetValue(key, out string? ov))
+                return ov is not null;
+            return ContainsBase(key);
+        }
+
+        public KeyValuePair<string, string>[] GetAll()
+        {
+            Overlay? overlay = _overlay;
+            if (overlay is null || overlay.Map.IsEmpty)
+            {
+                int total = _count + (_unencodable?.Count ?? 0);
+                if (total == 0) return [];
+                var result = new KeyValuePair<string, string>[total];
+                int n = 0;
+                for (int i = 0; i < _buckets.Length; i++)
+                {
+                    ref readonly Bucket b = ref _buckets[i];
+                    if (!b.Key.IsDefault)
+                        result[n++] = new KeyValuePair<string, string>(_store!.GetString(b.Key), _store.GetString(b.Value));
+                }
+                if (_unencodable is not null)
+                    foreach (KeyValuePair<string, string> pair in _unencodable)
+                        result[n++] = pair;
+                return result;
+            }
+
+            ConcurrentDictionary<string, string?> map = overlay.Map;
+            var merged = new List<KeyValuePair<string, string>>(_count + map.Count);
+            for (int i = 0; i < _buckets.Length; i++)
+            {
+                ref readonly Bucket b = ref _buckets[i];
+                if (b.Key.IsDefault) continue;
+                string k = _store!.GetString(b.Key);
+                if (map.ContainsKey(k)) continue;
+                merged.Add(new KeyValuePair<string, string>(k, _store.GetString(b.Value)));
+            }
+            if (_unencodable is not null)
+                foreach (KeyValuePair<string, string> pair in _unencodable)
+                    if (!map.ContainsKey(pair.Key)) merged.Add(pair);
+            foreach (KeyValuePair<string, string?> pair in map)
+                if (pair.Value is not null) merged.Add(new KeyValuePair<string, string>(pair.Key, pair.Value));
+            return [.. merged];
+        }
+
+        [SkipLocalsInit]
+        private bool TryGetBase(ReadOnlySpan<char> key, out string value)
+        {
+            if (_count > 0)
+            {
+                int max = Utf8Text.MaxBytes(key.Length);
+                byte[]? rented = null;
+                Span<byte> buf = max <= Utf8Text.StackBytes ? stackalloc byte[max] : (rented = ArrayPool<byte>.Shared.Rent(max));
+                try
+                {
+                    if (Utf8Text.TryEncode(key, buf, out int written))
+                    {
+                        int slot = FindBucket(buf[..written]);
+                        if (slot >= 0)
+                        {
+                            value = _store!.GetString(_buckets[slot].Value);
+                            return true;
+                        }
+                        value = null!;
+                        return false;
+                    }
+                }
+                finally
+                {
+                    if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+            if (_unencodable is not null && _unencodable.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(key, out string? found))
+            {
+                value = found;
+                return true;
+            }
+            value = null!;
+            return false;
+        }
+
+        [SkipLocalsInit]
+        private bool ContainsBase(ReadOnlySpan<char> key)
+        {
+            if (_count > 0)
+            {
+                int max = Utf8Text.MaxBytes(key.Length);
+                byte[]? rented = null;
+                Span<byte> buf = max <= Utf8Text.StackBytes ? stackalloc byte[max] : (rented = ArrayPool<byte>.Shared.Rent(max));
+                try
+                {
+                    if (Utf8Text.TryEncode(key, buf, out int written))
+                        return FindBucket(buf[..written]) >= 0;
+                }
+                finally
+                {
+                    if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+            return _unencodable is not null && _unencodable.GetAlternateLookup<ReadOnlySpan<char>>().ContainsKey(key);
+        }
+
+        private int FindBucket(ReadOnlySpan<byte> keyUtf8)
+        {
+            Bucket[] buckets = _buckets;
+            int mask = buckets.Length - 1;
+            int hash = HashOrdinal(keyUtf8);
+            int slot = hash & mask;
+            while (true)
+            {
+                ref readonly Bucket b = ref buckets[slot];
+                if (b.Key.IsDefault) return -1;
+                if (b.Hash == hash && _store!.GetUtf8(b.Key).SequenceEqual(keyUtf8)) return slot;
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int HashOrdinal(ReadOnlySpan<byte> bytes)
+        {
+            uint hash = 2166136261u;
+            for (int i = 0; i < bytes.Length; i++)
+                hash = (hash ^ bytes[i]) * 16777619u;
+            return (int)hash;
+        }
+    }
+
+    private volatile Snapshot _snapshot = new();
 
     public string Name => name;
-    public int Count => _snapshot.Map.Count;
-    public string? this[string key] => _snapshot.Map.GetValueOrDefault(key);
+    public int Count => _snapshot.Count;
+    public string? this[string key] => _snapshot.TryGetValue(key, out string value) ? value : null;
 
-    public bool TryGetValue(string key, out string value) => _snapshot.Map.TryGetValue(key, out value!);
-    public bool TryGetValue(ReadOnlySpan<char> key, out string value) => _snapshot.Lookup.TryGetValue(key, out value!);
-    public bool ContainsKey(ReadOnlySpan<char> key) => _snapshot.Lookup.ContainsKey(key);
-    public IReadOnlyCollection<KeyValuePair<string, string>> GetAll() => _snapshot.Map.ToArray();
+    public bool TryGetValue(string key, out string value) => _snapshot.TryGetValue(key, out value);
+    public bool TryGetValue(ReadOnlySpan<char> key, out string value) => _snapshot.TryGetValue(key, out value);
+    public bool ContainsKey(ReadOnlySpan<char> key) => _snapshot.ContainsKey(key);
+    public IReadOnlyCollection<KeyValuePair<string, string>> GetAll() => _snapshot.GetAll();
 
     public async ValueTask SetAsync(string key, string value, CancellationToken cancellationToken = default)
     {
         await io.SetValueAsync(name, key, value, cancellationToken).ConfigureAwait(false);
-        _snapshot.Map[key] = value;
+        _snapshot.SetOverlay(key, value);
     }
 
     public async ValueTask<bool> RemoveAsync(string key, CancellationToken cancellationToken = default)
     {
         bool removed = await io.DeleteValueAsync(name, key, cancellationToken).ConfigureAwait(false);
-        _snapshot.Map.TryRemove(key, out _);
+        _snapshot.SetOverlay(key, null);
         return removed;
     }
 
     public async ValueTask ReloadAsync(CancellationToken cancellationToken = default)
     {
         IReadOnlyList<KeyValueEntry> entries = await io.GetKeyValuesAsync(name, cancellationToken).ConfigureAwait(false);
-        var map = new ConcurrentDictionary<string, string>(Environment.ProcessorCount, Math.Max(entries.Count, 16), StringComparer.Ordinal);
-        foreach (KeyValueEntry entry in entries) map[entry.Key] = entry.Value;
-        _snapshot = new Snapshot(map);
+        _snapshot = Snapshot.Build(entries);
     }
 }
 
@@ -307,8 +596,12 @@ internal sealed class CachedValueList(IDnsIoModule io, string name) : IValueList
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            IReadOnlyList<ListEntry> entries = await io.GetListAsync(name, cancellationToken).ConfigureAwait(false);
-            _snapshot = new Snapshot(Utf8ValueList.Create(entries));
+            var builder = new Utf8ValueList.Builder();
+            await io.ReadListAsync(name, builder,
+                static (b, utf8) => b.AddUtf8(utf8),
+                static (b, s) => b.AddString(s),
+                cancellationToken).ConfigureAwait(false);
+            _snapshot = new Snapshot(builder.Build());
         }
         finally
         {

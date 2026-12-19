@@ -61,9 +61,19 @@ public sealed partial class FileSystemIoModule
     {
         DnsStoreNames.Validate(store);
         KvState state = await GetKvStateAsync(StorePath(KvDirectory, store, KvExtension), cancellationToken).ConfigureAwait(false);
-        List<KeyValuePair<string, string?>> pairs = Snapshot(state, []);
-        KeyValueEntry[] entries = new KeyValueEntry[pairs.Count];
-        for (int i = 0; i < entries.Length; i++) entries[i] = new KeyValueEntry(i + 1, pairs[i].Key, pairs[i].Value!);
+        KeyValueEntry[] entries;
+        lock (state)
+        {
+            int count = state.Live.Count;
+            if (count == 0) return [];
+            entries = new KeyValueEntry[count];
+            int i = 0;
+            foreach ((string key, (long sequence, string value)) in state.Live)
+                entries[i++] = new KeyValueEntry(sequence, key, value);
+        }
+        Array.Sort(entries, static (a, b) => a.Id.CompareTo(b.Id));
+        for (int i = 0; i < entries.Length; i++)
+            entries[i] = new KeyValueEntry(i + 1, entries[i].Key, entries[i].Value);
         return entries;
     }
 

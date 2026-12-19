@@ -1,3 +1,7 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
 using Tedd.DNS.Modular;
 
@@ -197,34 +201,97 @@ public sealed class SubscribedListService(IDnsIoModule io, DnsData data, Setting
     /// </summary>
     public static (List<string> Remove, List<string> Add) Delta(IReadOnlyList<ListEntry> stored, IReadOnlyList<string> wanted)
     {
-        // State per wanted key: 0 = not seen in stored, 1 = seen once (keep), 2 = seen 2+ times (remove & re-add once).
-        var state = new Dictionary<string, byte>(wanted.Count, StringComparer.Ordinal);
-        for (int i = 0; i < wanted.Count; i++) state[wanted[i]] = 0;
+        var acc = new DeltaAccumulator(wanted);
+        for (int i = 0; i < stored.Count; i++) acc.Observe(stored[i].Value);
+        return acc.Finish();
+    }
 
-        HashSet<string>? removed = null;
-        for (int i = 0; i < stored.Count; i++)
+    private static async Task<(List<string> Remove, List<string> Add)> DeltaAsync(IDnsIoModule io, string storeName, IReadOnlyList<string> wanted, CancellationToken cancellationToken)
+    {
+        var acc = new DeltaAccumulator(wanted);
+        await io.ReadListAsync(storeName, acc,
+            static (a, utf8) => a.ObserveUtf8(utf8),
+            static (a, value) => a.Observe(value),
+            cancellationToken);
+        return acc.Finish();
+    }
+
+    private sealed class DeltaAccumulator
+    {
+        // State per wanted key: 0 = not seen in stored, 1 = seen once (keep), 2 = seen 2+ times (remove & re-add once).
+        private readonly Dictionary<string, byte> _state;
+        private readonly Dictionary<string, byte>.AlternateLookup<ReadOnlySpan<char>> _lookup;
+        private HashSet<string>? _removedSet;
+        private List<string>? _removedList;
+
+        public DeltaAccumulator(IReadOnlyList<string> wanted)
         {
-            string value = stored[i].Value;
-            if (!state.TryGetValue(value, out byte s))
+            _state = new Dictionary<string, byte>(wanted.Count, StringComparer.Ordinal);
+            for (int i = 0; i < wanted.Count; i++) _state[wanted[i]] = 0;
+            _lookup = _state.GetAlternateLookup<ReadOnlySpan<char>>();
+        }
+
+        public void Observe(string value)
+        {
+            ref byte s = ref CollectionsMarshal.GetValueRefOrNullRef(_state, value);
+            if (Unsafe.IsNullRef(ref s))
             {
-                (removed ??= new HashSet<string>(StringComparer.Ordinal)).Add(value);
+                AddRemoved(value);
             }
             else if (s == 0)
             {
-                state[value] = 1;
+                s = 1;
             }
             else if (s == 1)
             {
-                state[value] = 2;
-                (removed ??= new HashSet<string>(StringComparer.Ordinal)).Add(value);
+                s = 2;
+                AddRemoved(value);
             }
         }
 
-        var add = new List<string>();
-        foreach (KeyValuePair<string, byte> pair in state)
-            if (pair.Value != 1) add.Add(pair.Key);
+        [SkipLocalsInit]
+        public void ObserveUtf8(ReadOnlySpan<byte> utf8)
+        {
+            int maxChars = Encoding.UTF8.GetMaxCharCount(utf8.Length);
+            char[]? rented = null;
+            Span<char> chars = maxChars <= 512 ? stackalloc char[512] : (rented = ArrayPool<char>.Shared.Rent(maxChars));
+            try
+            {
+                int written = Encoding.UTF8.GetChars(utf8, chars);
+                ReadOnlySpan<char> text = chars[..written];
+                if (!_lookup.TryGetValue(text, out byte s))
+                {
+                    AddRemoved(new string(text));
+                }
+                else if (s == 0)
+                {
+                    _lookup[text] = 1;
+                }
+                else if (s == 1)
+                {
+                    _lookup[text] = 2;
+                    AddRemoved(new string(text));
+                }
+            }
+            finally
+            {
+                if (rented is not null) ArrayPool<char>.Shared.Return(rented);
+            }
+        }
 
-        return (removed is null ? [] : [.. removed], add);
+        private void AddRemoved(string value)
+        {
+            _removedSet ??= new HashSet<string>(StringComparer.Ordinal);
+            if (_removedSet.Add(value)) (_removedList ??= []).Add(value);
+        }
+
+        public (List<string> Remove, List<string> Add) Finish()
+        {
+            var add = new List<string>();
+            foreach (KeyValuePair<string, byte> pair in _state)
+                if (pair.Value != 1) add.Add(pair.Key);
+            return (_removedList ?? [], add);
+        }
     }
 
     private enum Outcome
@@ -271,7 +338,7 @@ public sealed class SubscribedListService(IDnsIoModule io, DnsData data, Setting
                 (invalid, syntax) = (parsed.Ignored, parsed.Syntax);
                 if (wanted.Count == 0 && invalid > 0) throw new InvalidOperationException($"No entry was found; {invalid:N0} lines were ignored. Does the address give {FormatName(list.Format)} in the syntax \"{ListParser.Describe(syntax)}\"?");
 
-                (List<string> remove, List<string> add) = Delta(await io.GetListAsync(list.StoreName, linked.Token), wanted);
+                (List<string> remove, List<string> add) = await DeltaAsync(io, list.StoreName, wanted, linked.Token);
                 // The write of a large list can take longer than the rest of the claim, so the claim starts again here.
                 // If the claim is gone, another server works on this list and this result must not be written.
                 claim = await RenewClaimAsync(list.Id, claim, cancellationToken) ?? throw new InvalidOperationException("Another server took the download of this list.");
@@ -471,43 +538,129 @@ public sealed class SubscribedListService(IDnsIoModule io, DnsData data, Setting
         for (string? current = domain; current is not null; current = current.IndexOf('.') is var dot and >= 0 ? current[(dot + 1)..] : null) candidates.Add(current);
         foreach (SubscribedList list in await data.Lists.GetAllAsync(cancellationToken))
         {
-            IReadOnlyList<ListEntry> rawEntries = await io.GetListAsync(list.StoreName, cancellationToken);
             string? match = list.Format switch
             {
-                ListFormat.Wildcard => new DnsWildcardSet(rawEntries.Select(static e => e.Value)).FindMatch(domain),
-                ListFormat.Regex => FindRegexMatch(rawEntries, domain),
-                _ => FindMostSpecificDomainMatch(rawEntries, candidates),
+                ListFormat.Wildcard => await FindWildcardMatchAsync(list.StoreName, domain, cancellationToken),
+                ListFormat.Regex => await FindRegexMatchAsync(list.StoreName, domain, cancellationToken),
+                _ => await FindMostSpecificDomainMatchAsync(list.StoreName, candidates, cancellationToken),
             };
             if (match is not null) result.Add((list, match));
         }
         return result;
     }
 
-    private static string? FindMostSpecificDomainMatch(IReadOnlyList<ListEntry> entries, List<string> candidates)
+    private async Task<string?> FindWildcardMatchAsync(string storeName, string domain, CancellationToken cancellationToken)
     {
-        int bestIndex = int.MaxValue;
-        for (int i = 0; i < entries.Count; i++)
+        var patterns = new List<string>();
+        await io.ReadListAsync(storeName, patterns,
+            static (p, utf8) => p.Add(Encoding.UTF8.GetString(utf8)),
+            static (p, value) => p.Add(value),
+            cancellationToken);
+        return patterns.Count == 0 ? null : new DnsWildcardSet(patterns).FindMatch(domain);
+    }
+
+    private sealed class DomainMatchState(List<string> candidates)
+    {
+        public readonly List<string> Candidates = candidates;
+        public int BestIndex = int.MaxValue;
+
+        public void Check(ReadOnlySpan<char> value)
         {
-            string value = entries[i].Value;
-            int limit = Math.Min(bestIndex, candidates.Count);
+            if (BestIndex == 0) return;
+            int limit = Math.Min(BestIndex, Candidates.Count);
             for (int c = 0; c < limit; c++)
             {
-                if (string.Equals(value, candidates[c], StringComparison.OrdinalIgnoreCase))
+                if (value.Equals(Candidates[c].AsSpan(), StringComparison.OrdinalIgnoreCase))
                 {
-                    bestIndex = c;
-                    if (bestIndex == 0) return candidates[0];
+                    BestIndex = c;
                     break;
                 }
             }
         }
-        return bestIndex < candidates.Count ? candidates[bestIndex] : null;
+
+        [SkipLocalsInit]
+        public void CheckUtf8(ReadOnlySpan<byte> utf8)
+        {
+            if (BestIndex == 0) return;
+            int maxChars = Encoding.UTF8.GetMaxCharCount(utf8.Length);
+            char[]? rented = null;
+            Span<char> chars = maxChars <= 512 ? stackalloc char[512] : (rented = ArrayPool<char>.Shared.Rent(maxChars));
+            try
+            {
+                int written = Encoding.UTF8.GetChars(utf8, chars);
+                Check(chars[..written]);
+            }
+            finally
+            {
+                if (rented is not null) ArrayPool<char>.Shared.Return(rented);
+            }
+        }
     }
 
-    private static string? FindRegexMatch(IReadOnlyList<ListEntry> entries, string domain)
+    private async Task<string?> FindMostSpecificDomainMatchAsync(string storeName, List<string> candidates, CancellationToken cancellationToken)
     {
-        for (int i = 0; i < entries.Count; i++)
-            if (IsRegexMatch(entries[i].Value, domain)) return entries[i].Value;
-        return null;
+        var state = new DomainMatchState(candidates);
+        await io.ReadListAsync(storeName, state,
+            static (s, utf8) => s.CheckUtf8(utf8),
+            static (s, value) => s.Check(value.AsSpan()),
+            cancellationToken);
+        return state.BestIndex < candidates.Count ? candidates[state.BestIndex] : null;
+    }
+
+    private sealed class RegexMatchState(string domain)
+    {
+        public readonly string Domain = domain;
+        public string? Match;
+
+        public void Check(string pattern)
+        {
+            if (Match is null && DataBlocking.IsNonBacktrackingRegexMatch(pattern.AsSpan(), Domain.AsSpan()))
+                Match = pattern;
+        }
+
+        [SkipLocalsInit]
+        public void CheckUtf8(ReadOnlySpan<byte> utf8)
+        {
+            if (Match is not null) return;
+            int maxChars = Encoding.UTF8.GetMaxCharCount(utf8.Length);
+            char[]? rented = null;
+            Span<char> chars = maxChars <= 512 ? stackalloc char[512] : (rented = ArrayPool<char>.Shared.Rent(maxChars));
+            try
+            {
+                int written = Encoding.UTF8.GetChars(utf8, chars);
+                ReadOnlySpan<char> pattern = chars[..written];
+                if (DataBlocking.IsNonBacktrackingRegexMatch(pattern, Domain.AsSpan()))
+                    Match = new string(pattern);
+            }
+            finally
+            {
+                if (rented is not null) ArrayPool<char>.Shared.Return(rented);
+            }
+        }
+    }
+
+    private async Task<string?> FindRegexMatchAsync(string storeName, string domain, CancellationToken cancellationToken)
+    {
+        var state = new RegexMatchState(domain);
+        await io.ReadListAsync(storeName, state,
+            static (s, utf8) => s.CheckUtf8(utf8),
+            static (s, value) => s.Check(value),
+            cancellationToken);
+        return state.Match;
+    }
+
+    private sealed class EntrySearchState(Func<string, bool> matches, int limit, CancellationToken cancellationToken)
+    {
+        public readonly List<string> Shown = [];
+        public int Count;
+        private int _seen;
+
+        public void Check(string value)
+        {
+            if ((_seen++ & 0xFFFF) == 0) cancellationToken.ThrowIfCancellationRequested();
+            if (!matches(value)) return;
+            if (Count++ < limit) Shown.Add(value);
+        }
     }
 
     /// <summary>
@@ -521,31 +674,14 @@ public sealed class SubscribedListService(IDnsIoModule io, DnsData data, Setting
         var result = new List<DataListEntries>();
         foreach (SubscribedList list in await data.Lists.GetAllAsync(cancellationToken))
         {
-            IReadOnlyList<ListEntry> entries = await io.GetListAsync(list.StoreName, cancellationToken);
-            var shown = new List<string>();
-            int count = 0;
-            for (int i = 0; i < entries.Count; i++)
-            {
-                if ((i & 0xFFFF) == 0) cancellationToken.ThrowIfCancellationRequested();
-                string value = entries[i].Value;
-                if (!matches(value)) continue;
-                if (count++ < limit) shown.Add(value);
-            }
-            if (count > 0) result.Add(new DataListEntries(list, count, shown));
+            var state = new EntrySearchState(matches, limit, cancellationToken);
+            await io.ReadListAsync(list.StoreName, state,
+                static (s, utf8) => s.Check(Encoding.UTF8.GetString(utf8)),
+                static (s, value) => s.Check(value),
+                cancellationToken);
+            if (state.Count > 0) result.Add(new DataListEntries(list, state.Count, state.Shown));
         }
         return result;
-    }
-
-    private static bool IsRegexMatch(string pattern, string name)
-    {
-        try
-        {
-            return new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking).IsMatch(name);
-        }
-        catch (Exception e) when (e is ArgumentException or NotSupportedException)
-        {
-            return false;
-        }
     }
 
     /// <summary>Looks for lists that are due: first after <see cref="StartDelay"/>, then at each <see cref="PollInterval"/>.</summary>

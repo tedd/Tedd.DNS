@@ -48,9 +48,9 @@ public sealed class DnsWildcardSet
     {
         ArgumentNullException.ThrowIfNull(values);
         _values = values;
-        var seen = new Utf8SliceSet(values);
+        var seen = new Utf8SliceSet(values, values.Count);
         var builder = new WildcardSetBuilder(MatchOptions);
-        var patterns = new List<PatternSlice>();
+        var patterns = new List<PatternSlice>(values.Count);
         Utf8Text.ForEachDecoded(values, (handle, value) =>
         {
             ReadOnlySpan<char> normalized = Normalize(value);

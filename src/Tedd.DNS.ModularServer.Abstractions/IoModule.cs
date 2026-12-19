@@ -37,7 +37,7 @@ public static class DnsSyncTokens
     public const string Config = "config";
     /// <summary>Changes when a script is saved or deleted.</summary>
     public const string Scripts = "scripts";
-    /// <summary>Changes when <see cref="IDnsCacheStore.WriteCacheAsync"/> stores responses. Its version is the version of the written rows.</summary>
+    /// <summary>Changes when <see cref="IDnsCacheStore.WriteCacheAsync(IReadOnlyList{DnsCacheRow}, CancellationToken)"/> stores responses. Its version is the version of the written rows.</summary>
     public const string Cache = "cache";
     /// <summary>The prefix of the token of a key-value store: <c>kv:&lt;store&gt;</c>.</summary>
     public const string KeyValuePrefix = "kv:";
@@ -47,6 +47,12 @@ public static class DnsSyncTokens
     public static string ForKeyValue(string store) => KeyValuePrefix + store;
     public static string ForList(string store) => ListPrefix + store;
 }
+
+/// <summary>A delegate that receives one list value as zero-copy UTF-8 bytes from <see cref="IDnsIoModule.ReadListAsync{TState}"/>.</summary>
+public delegate void DnsListUtf8Action<in TState>(TState state, ReadOnlySpan<byte> value);
+
+/// <summary>A delegate that receives one list value as a UTF-16 string from <see cref="IDnsIoModule.ReadListAsync{TState}"/>.</summary>
+public delegate void DnsListStringAction<in TState>(TState state, string value);
 
 /// <summary>
 /// All persistent input and output of the modular server: configuration, scripts, key-value stores, value lists,
@@ -121,6 +127,18 @@ public interface IDnsIoModule : IAsyncDisposable
 
     ValueTask<IReadOnlyList<ListEntry>> GetListAsync(string store, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Streams all values of the list in insertion order without materializing a <see cref="ListEntry"/> array
+    /// or per-row <see cref="string"/> objects when supported by the module.
+    /// </summary>
+    async ValueTask ReadListAsync<TState>(string store, TState state, DnsListUtf8Action<TState> onUtf8, DnsListStringAction<TState> onString, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(onUtf8);
+        ArgumentNullException.ThrowIfNull(onString);
+        IReadOnlyList<ListEntry> entries = await GetListAsync(store, cancellationToken).ConfigureAwait(false);
+        for (int i = 0; i < entries.Count; i++) onString(state, entries[i].Value);
+    }
+
     ValueTask<long> GetListCountAsync(string store, CancellationToken cancellationToken = default);
 
     /// <summary>Appends values. A list can hold the same value more than once.</summary>
@@ -178,6 +196,42 @@ public readonly record struct DnsCacheRow(string Cache, byte[] Key, long StoredA
 /// <summary>A delegate that receives one cached row as zero-copy spans from <see cref="IDnsCacheStore.ReadCacheAsync{TState}"/>.</summary>
 public delegate void DnsCacheRowAction<in TState>(TState state, string cache, ReadOnlySpan<byte> key, long storedAt, long expiresAt, ReadOnlySpan<byte> response, long version);
 
+/// <summary>Zero-copy view of one cached DNS response row for <see cref="IDnsCacheWriteBatch"/>.</summary>
+public readonly ref struct DnsCacheWriteRow(string cache, ReadOnlySpan<byte> key, long storedAt, long expiresAt, ReadOnlySpan<byte> response)
+{
+    public readonly string Cache = cache;
+    public readonly ReadOnlySpan<byte> Key = key;
+    public readonly long StoredAt = storedAt;
+    public readonly long ExpiresAt = expiresAt;
+    public readonly ReadOnlySpan<byte> Response = response;
+}
+
+/// <summary>Zero-copy indexed batch of cache rows passed to <see cref="IDnsCacheStore.WriteCacheAsync(IDnsCacheWriteBatch, CancellationToken)"/>.</summary>
+public interface IDnsCacheWriteBatch
+{
+    /// <summary>The number of rows in the batch.</summary>
+    int Count { get; }
+
+    /// <summary>True when the caller guarantees that no two rows in the batch have the same cache and key.</summary>
+    bool KeysAreUnique { get; }
+
+    /// <summary>Returns the row at <paramref name="index"/> as zero-copy spans.</summary>
+    DnsCacheWriteRow GetRow(int index);
+}
+
+/// <summary>Zero-copy indexed batch of binary cache keys passed to <see cref="IDnsCacheStore.DeleteCacheBatchAsync"/>.</summary>
+public interface IDnsCacheKeyBatch
+{
+    /// <summary>The number of keys in the batch.</summary>
+    int Count { get; }
+
+    /// <summary>True when the caller guarantees that all keys in the batch are distinct.</summary>
+    bool KeysAreUnique { get; }
+
+    /// <summary>Returns the binary key at <paramref name="index"/> as a zero-copy span.</summary>
+    ReadOnlySpan<byte> GetKey(int index);
+}
+
 /// <summary>
 /// A shared store for the response cache of the servers of a cluster. A storage module that implements this interface in
 /// addition to <see cref="IDnsIoModule"/> lets the servers keep their cached responses over a restart and share them.
@@ -197,6 +251,24 @@ public interface IDnsCacheStore
     /// <param name="rows">Rows with different cache and key. <see cref="DnsCacheRow.Version"/> is ignored.</param>
     /// <returns>The version of the written rows, or 0 if <paramref name="rows"/> is empty.</returns>
     ValueTask<long> WriteCacheAsync(IReadOnlyList<DnsCacheRow> rows, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Adds or replaces a batch of rows provided as zero-copy spans without allocating per-row arrays.
+    /// </summary>
+    /// <returns>The version of the written rows, or 0 if <paramref name="rows"/> is empty.</returns>
+    ValueTask<long> WriteCacheAsync(IDnsCacheWriteBatch rows, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        int count = rows.Count;
+        if (count == 0) return new(0L);
+        var materialized = new DnsCacheRow[count];
+        for (int i = 0; i < count; i++)
+        {
+            DnsCacheWriteRow row = rows.GetRow(i);
+            materialized[i] = new DnsCacheRow(row.Cache, row.Key.ToArray(), row.StoredAt, row.ExpiresAt, row.Response.ToArray());
+        }
+        return WriteCacheAsync(materialized, cancellationToken);
+    }
 
     /// <summary>
     /// Reads rows with a version later than <paramref name="afterVersion"/>, in ascending version order. A module can return
@@ -225,6 +297,23 @@ public interface IDnsCacheStore
     /// <param name="keys">The keys to delete, or null for all rows of the cache.</param>
     /// <returns>The number of deleted rows.</returns>
     ValueTask<int> DeleteCacheAsync(string cache, IReadOnlyCollection<byte[]>? keys, CancellationToken cancellationToken = default);
+
+    /// <summary>Deletes rows of one cache whose keys are provided as zero-copy spans. The token keeps its version.</summary>
+    /// <returns>The number of deleted rows.</returns>
+    ValueTask<int> DeleteCacheBatchAsync(string cache, IDnsCacheKeyBatch keys, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        int count = keys.Count;
+        if (count == 0)
+        {
+            DnsStoreNames.Validate(cache);
+            return new(0);
+        }
+        var materialized = new byte[count][];
+        for (int i = 0; i < count; i++)
+            materialized[i] = keys.GetKey(i).ToArray();
+        return DeleteCacheAsync(cache, materialized, cancellationToken);
+    }
 
     /// <summary>Deletes the rows that expired before <paramref name="expiredBefore"/> (Unix milliseconds). The token keeps its version.</summary>
     /// <returns>The number of deleted rows.</returns>
@@ -340,8 +429,14 @@ public static class DnsStoreNames
     public static byte[] ValidateBinaryKey(byte[] key)
     {
         ArgumentNullException.ThrowIfNull(key);
-        if (key.Length is 0 or > MaxKeyLength) throw new ArgumentException($"A key must have 1 to {MaxKeyLength} octets.");
+        ValidateBinaryKey(key.AsSpan());
         return key;
+    }
+
+    /// <summary>Throws for a binary key that is empty or too long.</summary>
+    public static void ValidateBinaryKey(ReadOnlySpan<byte> key)
+    {
+        if (key.Length is 0 or > MaxKeyLength) throw new ArgumentException($"A key must have 1 to {MaxKeyLength} octets.");
     }
 
     /// <summary>Throws for a list value that has a line break. Line breaks separate the values in the filesystem module.</summary>

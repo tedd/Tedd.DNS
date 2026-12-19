@@ -30,6 +30,103 @@ public sealed partial class FileSystemIoModule
         return entries;
     }
 
+    /// <summary>Streams UTF-8 lines directly from disk in 64 KiB pooled chunks without allocating per-line strings or a full-file array.</summary>
+    public async ValueTask ReadListAsync<TState>(string store, TState state, DnsListUtf8Action<TState> onUtf8, DnsListStringAction<TState> onString, CancellationToken cancellationToken = default)
+    {
+        DnsStoreNames.Validate(store);
+        ArgumentNullException.ThrowIfNull(onUtf8);
+        ArgumentNullException.ThrowIfNull(onString);
+        string path = StorePath(ListsDirectory, store, ListExtension);
+        if (!File.Exists(path)) return;
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        byte[]? carry = null;
+        int carryLen = 0;
+        try
+        {
+            await using FileStream stream = new(path, new FileStreamOptions
+            {
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.ReadWrite | FileShare.Delete,
+                Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
+            });
+            bool firstChunk = true;
+            while (true)
+            {
+                int read = await stream.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+                if (read == 0) break;
+                int pos = 0;
+                if (firstChunk)
+                {
+                    firstChunk = false;
+                    if (read >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF)
+                        pos = 3;
+                }
+                while (pos < read)
+                {
+                    int relEnd = buffer.AsSpan(pos, read - pos).IndexOf((byte)'\n');
+                    if (relEnd < 0)
+                    {
+                        int rem = read - pos;
+                        EnsureCarry(ref carry, carryLen + rem);
+                        Buffer.BlockCopy(buffer, pos, carry!, carryLen, rem);
+                        carryLen += rem;
+                        break;
+                    }
+                    int end = pos + relEnd;
+                    if (carryLen > 0)
+                    {
+                        int piece = end - pos;
+                        if (piece > 0)
+                        {
+                            EnsureCarry(ref carry, carryLen + piece);
+                            Buffer.BlockCopy(buffer, pos, carry!, carryLen, piece);
+                            carryLen += piece;
+                        }
+                        int stop = carryLen > 0 && carry![carryLen - 1] == (byte)'\r' ? carryLen - 1 : carryLen;
+                        onUtf8(state, carry.AsSpan(0, stop));
+                        carryLen = 0;
+                    }
+                    else
+                    {
+                        int stop = end > pos && buffer[end - 1] == (byte)'\r' ? end - 1 : end;
+                        onUtf8(state, buffer.AsSpan(pos, stop - pos));
+                    }
+                    pos = end + 1;
+                }
+            }
+            if (carryLen > 0)
+            {
+                int stop = carry![carryLen - 1] == (byte)'\r' ? carryLen - 1 : carryLen;
+                onUtf8(state, carry.AsSpan(0, stop));
+            }
+        }
+        catch (FileNotFoundException)
+        {
+        }
+        catch (DirectoryNotFoundException)
+        {
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            if (carry is not null) ArrayPool<byte>.Shared.Return(carry);
+        }
+    }
+
+    private static void EnsureCarry(ref byte[]? carry, int required)
+    {
+        if (carry is not null && carry.Length >= required) return;
+        byte[] next = ArrayPool<byte>.Shared.Rent(Math.Max(required, 1024));
+        if (carry is not null)
+        {
+            Buffer.BlockCopy(carry, 0, next, 0, carry.Length);
+            ArrayPool<byte>.Shared.Return(carry);
+        }
+        carry = next;
+    }
+
     /// <summary>Counts the lines of the list file by streaming in pooled chunks without loading the whole file.</summary>
     public async ValueTask<long> GetListCountAsync(string store, CancellationToken cancellationToken = default)
     {

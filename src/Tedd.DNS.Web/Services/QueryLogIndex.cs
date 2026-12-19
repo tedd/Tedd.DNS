@@ -230,6 +230,11 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
             long alloc = _store.AllocatedBytes;
             if (alloc > 0 && _store.DeadBytes * 4 >= alloc)
                 _store.Compact(0.25);
+            if (_buckets.Length > 1024 && _count < _buckets.Length / 8)
+            {
+                int target = Math.Max(1024, (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(_count * 4, 1024)));
+                if (target < _buckets.Length) ResizeBuckets(target);
+            }
         }
 
         public void Dispose() => _store.Dispose();
@@ -255,9 +260,10 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
             _count--;
         }
 
-        private void GrowBuckets()
+        private void GrowBuckets() => ResizeBuckets(_buckets.Length == 0 ? 64 : _buckets.Length * 2);
+
+        private void ResizeBuckets(int newCap)
         {
-            int newCap = _buckets.Length == 0 ? 64 : _buckets.Length * 2;
             var next = new Bucket[newCap];
             int mask = newCap - 1;
             for (int i = 0; i < _buckets.Length; i++)
@@ -442,6 +448,7 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
             }
         }
         _pending.Clear();
+        if (_pending.Capacity > 65_536) _pending.Capacity = 4_096;
         if (evictedAny) domains.CompactIfNeeded();
         return added;
     }
@@ -606,7 +613,8 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
         var permitted = new int[bucketCount];
         var blocked = new int[bucketCount];
         var cached = new int[bucketCount];
-        var domains = new Dictionary<Utf8StringHandle, (long Permitted, long Blocked)>(Math.Min(_domains?.Count ?? 0, 1024));
+        int domainHint = Math.Clamp(_domains?.Count ?? 64, 64, _capacity);
+        var domains = new Dictionary<Utf8StringHandle, (long Permitted, long Blocked)>(domainHint);
         var clients = new Dictionary<NetAddress, long>(64);
         var types = new Dictionary<DnsRecordType, long>(16);
         var status = new long[16];
@@ -649,10 +657,37 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
             status[(int)DnsQueryStatus.Local], domains.Count, clients.Count, timeline,
             topPermitted,
             topBlocked,
-            [.. clients.OrderByDescending(c => c.Value).Take(top).Select(c => new NameCount(c.Key.ToString(), c.Value))],
+            TopClients(clients, top),
             [.. types.OrderByDescending(t => t.Value).Select(t => new NameCount(t.Key.ToString(), t.Value))],
             [.. Enumerable.Range(0, 16).Where(i => status[i] > 0).OrderByDescending(i => status[i]).Select(i => new NameCount(((DnsQueryStatus)i).ToString(), status[i]))],
             total == 0 ? 0 : elapsed / 10.0 / total);
+    }
+
+    private static NameCount[] TopClients(Dictionary<NetAddress, long> clients, int top)
+    {
+        if (top <= 0 || clients.Count == 0) return [];
+        var heap = new PriorityQueue<(NetAddress Client, long Count), long>(top + 1);
+        foreach (KeyValuePair<NetAddress, long> kv in clients)
+        {
+            long count = kv.Value;
+            if (heap.Count < top)
+            {
+                heap.Enqueue((kv.Key, count), count);
+            }
+            else if (heap.TryPeek(out _, out long minCount) && count > minCount)
+            {
+                heap.EnqueueDequeue((kv.Key, count), count);
+            }
+        }
+        int n = heap.Count;
+        if (n == 0) return [];
+        var result = new NameCount[n];
+        for (int i = n - 1; i >= 0; i--)
+        {
+            (NetAddress client, long count) = heap.Dequeue();
+            result[i] = new NameCount(client.ToString(), count);
+        }
+        return result;
     }
 
     private static NameCount[] TopDomains(Dictionary<Utf8StringHandle, (long Permitted, long Blocked)> domains, DomainTable table, int top, bool blockedOnly)

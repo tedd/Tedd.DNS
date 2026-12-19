@@ -165,7 +165,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
         ArgumentException.ThrowIfNullOrWhiteSpace(configuration);
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         SqlDialect dialect = Dialect;
-        State state = new(GetConnectionString(configuration), dialect, new Statements(dialect), new ConcurrentDictionary<string, long>(StringComparer.Ordinal));
+        State state = new(GetConnectionString(configuration), dialect, new Statements(dialect), new ConcurrentDictionary<string, (long Id, object Boxed)>(StringComparer.Ordinal));
         for (int attempt = 1; ; attempt++)
         {
             try
@@ -430,6 +430,29 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
         }, cancellationToken);
     }
 
+    /// <summary>Streams all values of the list directly from the data reader without buffering a <see cref="ListEntry"/> list.</summary>
+    public async ValueTask ReadListAsync<TState>(string store, TState state, DnsListUtf8Action<TState> onUtf8, DnsListStringAction<TState> onString, CancellationToken cancellationToken = default)
+    {
+        DnsStoreNames.Validate(store);
+        ArgumentNullException.ThrowIfNull(onUtf8);
+        ArgumentNullException.ThrowIfNull(onString);
+        await RunAsync(async session =>
+        {
+            long? storeId = await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
+            if (storeId is null) return 0;
+            DbCommand command = session.CreateCommand(session.Sql.ListSelect, 0);
+            await using (command.ConfigureAwait(false))
+            {
+                session.AddFormattedParameter(command, session.Sql.ParamStoreId, SqlColumnType.Int64, storeId.Value);
+                DbDataReader reader = await command.ExecuteReaderAsync(session.CancellationToken).ConfigureAwait(false);
+                await using (reader.ConfigureAwait(false))
+                    while (await reader.ReadAsync(session.CancellationToken).ConfigureAwait(false))
+                        onString(state, reader.GetString(1));
+            }
+            return 0;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <inheritdoc />
     public ValueTask<long> GetListCountAsync(string store, CancellationToken cancellationToken = default)
     {
@@ -669,14 +692,20 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
         }
         if (unique.Count == 0) return 0;
 
-        Dictionary<string, object> storeIds = new(StringComparer.Ordinal);
-        foreach (DnsCacheRow row in unique)
-            if (!storeIds.ContainsKey(row.Cache))
-                storeIds[row.Cache] = await GetOrCreateStoreIdAsync(row.Cache, cancellationToken).ConfigureAwait(false);
+        string? lastEnsuredCache = null;
+        for (int i = 0; i < unique.Count; i++)
+        {
+            string cache = unique[i].Cache;
+            if (!ReferenceEquals(cache, lastEnsuredCache))
+            {
+                await GetOrCreateStoreIdAsync(cache, cancellationToken).ConfigureAwait(false);
+                lastEnsuredCache = cache;
+            }
+        }
 
         return await WriteAsync(DnsSyncTokens.Cache, async session =>
         {
-            long version = Convert.ToInt64(await session.ScalarAsync(session.Sql.SyncGet, [new("name", SqlColumnType.Name, DnsSyncTokens.Cache)]).ConfigureAwait(false), CultureInfo.InvariantCulture);
+            long version = Convert.ToInt64(await session.ScalarSingleParamAsync(session.Sql.SyncGet, session.Sql.ParamName, SqlColumnType.Name, DnsSyncTokens.Cache).ConfigureAwait(false), CultureInfo.InvariantCulture);
             object boxedVersion = version;
             SqlDialect dialect = session.State.Dialect;
             int maxRows = Math.Max(1, Math.Min(dialect.MaxRowsPerStatement, (dialect.MaxParameters - 1) / CacheRowColumns.Length));
@@ -686,41 +715,286 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
             string[] storedAtParams = GetFormattedRowParameters(dialect, CacheRowColumns[2], neededRows);
             string[] expiresAtParams = GetFormattedRowParameters(dialect, CacheRowColumns[3], neededRows);
             string[] responseParams = GetFormattedRowParameters(dialect, CacheRowColumns[4], neededRows);
-            string versionParam = dialect.ParameterName("version");
-            int start = 0;
-            while (start < unique.Count)
+            string versionParam = session.Sql.ParamVersion;
+            ConcurrentDictionary<string, (long Id, object Boxed)> storeIds = session.State.StoreIds;
+            string? lastCache = null;
+            object? lastBoxedStoreId = null;
+            long lastTs = 0;
+            object? lastBoxedTs = null;
+
+            DbCommand? activeCommand = null;
+            DbParameter[]? activeParams = null;
+            int activeCount = 0;
+            try
             {
-                int count = 0;
-                long characters = 0;
-                while (start + count < unique.Count && count < maxRows)
+                int start = 0;
+                while (start < unique.Count)
                 {
-                    long size = unique[start + count].Key.Length + unique[start + count].Response.Length + 64;
-                    if (count > 0 && characters + size > MaxCharactersPerStatement) break;
-                    characters += size;
-                    count++;
-                }
-                count = SelectBucketCount(count, maxRows);
-                string sql = _rowStatements.GetOrAdd((CacheTable, true, count), static (key, d) =>
-                    d.Upsert(CacheTable, CacheSharedColumns, CacheRowColumns, CacheKeyColumns, key.Rows), dialect);
-                DbCommand command = session.CreateCommand(sql, BulkCommandTimeoutSeconds);
-                await using (command.ConfigureAwait(false))
-                {
-                    session.AddFormattedParameter(command, versionParam, SqlColumnType.Int64, boxedVersion);
-                    for (int row = 0; row < count; row++)
+                    int count = 0;
+                    long characters = 0;
+                    while (start + count < unique.Count && count < maxRows)
                     {
-                        DnsCacheRow value = unique[start + row];
-                        session.AddFormattedParameter(command, storeIdParams[row], CacheRowTypes[0], storeIds[value.Cache]);
-                        session.AddFormattedParameter(command, keyParams[row], CacheRowTypes[1], value.Key);
-                        session.AddFormattedParameter(command, storedAtParams[row], CacheRowTypes[2], value.StoredAt);
-                        session.AddFormattedParameter(command, expiresAtParams[row], CacheRowTypes[3], value.ExpiresAt);
-                        session.AddFormattedParameter(command, responseParams[row], CacheRowTypes[4], value.Response);
+                        long size = unique[start + count].Key.Length + unique[start + count].Response.Length + 64;
+                        if (count > 0 && characters + size > MaxCharactersPerStatement) break;
+                        characters += size;
+                        count++;
                     }
-                    await command.ExecuteNonQueryAsync(session.CancellationToken).ConfigureAwait(false);
+                    count = SelectBucketCount(count, maxRows);
+                    if (count != activeCount)
+                    {
+                        if (activeCommand is not null) await activeCommand.DisposeAsync().ConfigureAwait(false);
+                        string sql = _rowStatements.GetOrAdd((CacheTable, true, count), static (key, d) =>
+                            d.Upsert(CacheTable, CacheSharedColumns, CacheRowColumns, CacheKeyColumns, key.Rows), dialect);
+                        activeCommand = session.CreateCommand(sql, BulkCommandTimeoutSeconds);
+                        activeParams = new DbParameter[count * 5];
+                        activeCount = count;
+                        session.AddFormattedParameter(activeCommand, versionParam, SqlColumnType.Int64, boxedVersion);
+                        for (int row = 0; row < count; row++)
+                        {
+                            DnsCacheRow value = unique[start + row];
+                            object boxedStoreId = GetCachedBoxedStoreId(storeIds, value.Cache, ref lastCache, ref lastBoxedStoreId);
+                            int p = row * 5;
+                            activeParams[p] = session.CreateFormattedParameter(activeCommand, storeIdParams[row], CacheRowTypes[0], boxedStoreId);
+                            activeParams[p + 1] = session.CreateFormattedParameter(activeCommand, keyParams[row], CacheRowTypes[1], value.Key);
+                            activeParams[p + 2] = session.CreateFormattedParameter(activeCommand, storedAtParams[row], CacheRowTypes[2], BoxTimestamp(value.StoredAt, ref lastTs, ref lastBoxedTs));
+                            activeParams[p + 3] = session.CreateFormattedParameter(activeCommand, expiresAtParams[row], CacheRowTypes[3], BoxTimestamp(value.ExpiresAt, ref lastTs, ref lastBoxedTs));
+                            activeParams[p + 4] = session.CreateFormattedParameter(activeCommand, responseParams[row], CacheRowTypes[4], value.Response);
+                        }
+                    }
+                    else
+                    {
+                        DbParameter[] parameters = activeParams!;
+                        for (int row = 0; row < count; row++)
+                        {
+                            DnsCacheRow value = unique[start + row];
+                            object boxedStoreId = GetCachedBoxedStoreId(storeIds, value.Cache, ref lastCache, ref lastBoxedStoreId);
+                            int p = row * 5;
+                            parameters[p].Value = boxedStoreId;
+                            parameters[p + 1].Value = value.Key;
+                            dialect.ConfigureParameter(parameters[p + 1], CacheRowTypes[1]);
+                            parameters[p + 2].Value = BoxTimestamp(value.StoredAt, ref lastTs, ref lastBoxedTs);
+                            parameters[p + 3].Value = BoxTimestamp(value.ExpiresAt, ref lastTs, ref lastBoxedTs);
+                            parameters[p + 4].Value = value.Response;
+                            dialect.ConfigureParameter(parameters[p + 4], CacheRowTypes[4]);
+                        }
+                    }
+                    await activeCommand!.ExecuteNonQueryAsync(session.CancellationToken).ConfigureAwait(false);
+                    start += count;
                 }
-                start += count;
+            }
+            finally
+            {
+                if (activeCommand is not null) await activeCommand.DisposeAsync().ConfigureAwait(false);
             }
             return (true, version);
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Upserts a zero-copy batch of cache rows in multi-row statements in one transaction, reusing commands, parameters,
+    /// and pooled binary buffers (when supported by the dialect) to avoid per-row allocations.
+    /// </summary>
+    public async ValueTask<long> WriteCacheAsync(IDnsCacheWriteBatch rows, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        int total = rows.Count;
+        if (total == 0) return 0;
+        if (!rows.KeysAreUnique)
+        {
+            var materialized = new DnsCacheRow[total];
+            for (int i = 0; i < total; i++)
+            {
+                DnsCacheWriteRow row = rows.GetRow(i);
+                materialized[i] = new DnsCacheRow(row.Cache, row.Key.ToArray(), row.StoredAt, row.ExpiresAt, row.Response.ToArray());
+            }
+            return await WriteCacheAsync(materialized, cancellationToken).ConfigureAwait(false);
+        }
+
+        string? lastEnsuredCache = null;
+        for (int i = 0; i < total; i++)
+        {
+            string cache = ValidateWriteBatchRow(rows, i);
+            if (!ReferenceEquals(cache, lastEnsuredCache))
+            {
+                await GetOrCreateStoreIdAsync(cache, cancellationToken).ConfigureAwait(false);
+                lastEnsuredCache = cache;
+            }
+        }
+
+        return await WriteAsync(DnsSyncTokens.Cache, async session =>
+        {
+            long version = Convert.ToInt64(await session.ScalarSingleParamAsync(session.Sql.SyncGet, session.Sql.ParamName, SqlColumnType.Name, DnsSyncTokens.Cache).ConfigureAwait(false), CultureInfo.InvariantCulture);
+            object boxedVersion = version;
+            SqlDialect dialect = session.State.Dialect;
+            bool supportsBinarySize = dialect.SupportsBinaryParameterSize;
+            int maxRows = Math.Max(1, Math.Min(dialect.MaxRowsPerStatement, (dialect.MaxParameters - 1) / CacheRowColumns.Length));
+            int neededRows = Math.Min(maxRows, total);
+            string[] storeIdParams = GetFormattedRowParameters(dialect, CacheRowColumns[0], neededRows);
+            string[] keyParams = GetFormattedRowParameters(dialect, CacheRowColumns[1], neededRows);
+            string[] storedAtParams = GetFormattedRowParameters(dialect, CacheRowColumns[2], neededRows);
+            string[] expiresAtParams = GetFormattedRowParameters(dialect, CacheRowColumns[3], neededRows);
+            string[] responseParams = GetFormattedRowParameters(dialect, CacheRowColumns[4], neededRows);
+            string versionParam = session.Sql.ParamVersion;
+            ConcurrentDictionary<string, (long Id, object Boxed)> storeIds = session.State.StoreIds;
+            string? lastCache = null;
+            object? lastBoxedStoreId = null;
+            long lastTs = 0;
+            object? lastBoxedTs = null;
+
+            byte[]?[]? keyBufs = null;
+            byte[]?[]? respBufs = null;
+            if (supportsBinarySize)
+            {
+                keyBufs = ArrayPool<byte[]?>.Shared.Rent(neededRows);
+                respBufs = ArrayPool<byte[]?>.Shared.Rent(neededRows);
+                Array.Clear(keyBufs, 0, neededRows);
+                Array.Clear(respBufs, 0, neededRows);
+            }
+
+            DbCommand? activeCommand = null;
+            DbParameter[]? activeParams = null;
+            int activeCount = 0;
+            try
+            {
+                int start = 0;
+                while (start < total)
+                {
+                    int count = 0;
+                    long characters = 0;
+                    while (start + count < total && count < maxRows)
+                    {
+                        DnsCacheWriteRow row = rows.GetRow(start + count);
+                        long size = row.Key.Length + row.Response.Length + 64;
+                        if (count > 0 && characters + size > MaxCharactersPerStatement) break;
+                        characters += size;
+                        count++;
+                    }
+                    count = SelectBucketCount(count, maxRows);
+                    if (count != activeCount)
+                    {
+                        if (activeCommand is not null) await activeCommand.DisposeAsync().ConfigureAwait(false);
+                        string sql = _rowStatements.GetOrAdd((CacheTable, true, count), static (key, d) =>
+                            d.Upsert(CacheTable, CacheSharedColumns, CacheRowColumns, CacheKeyColumns, key.Rows), dialect);
+                        activeCommand = session.CreateCommand(sql, BulkCommandTimeoutSeconds);
+                        activeParams = new DbParameter[count * 5];
+                        activeCount = count;
+                        session.AddFormattedParameter(activeCommand, versionParam, SqlColumnType.Int64, boxedVersion);
+                        for (int row = 0; row < count; row++)
+                        {
+                            DnsCacheWriteRow value = rows.GetRow(start + row);
+                            object boxedStoreId = GetCachedBoxedStoreId(storeIds, value.Cache, ref lastCache, ref lastBoxedStoreId);
+                            byte[] keyVal = supportsBinarySize ? CopyToPooled(value.Key, ref keyBufs![row]) : value.Key.ToArray();
+                            byte[] respVal = supportsBinarySize ? CopyToPooled(value.Response, ref respBufs![row]) : value.Response.ToArray();
+                            int keySize = supportsBinarySize ? value.Key.Length : -1;
+                            int respSize = supportsBinarySize ? value.Response.Length : -1;
+                            int p = row * 5;
+                            activeParams[p] = session.CreateFormattedParameter(activeCommand, storeIdParams[row], CacheRowTypes[0], boxedStoreId);
+                            activeParams[p + 1] = session.CreateFormattedParameter(activeCommand, keyParams[row], CacheRowTypes[1], keyVal, keySize);
+                            activeParams[p + 2] = session.CreateFormattedParameter(activeCommand, storedAtParams[row], CacheRowTypes[2], BoxTimestamp(value.StoredAt, ref lastTs, ref lastBoxedTs));
+                            activeParams[p + 3] = session.CreateFormattedParameter(activeCommand, expiresAtParams[row], CacheRowTypes[3], BoxTimestamp(value.ExpiresAt, ref lastTs, ref lastBoxedTs));
+                            activeParams[p + 4] = session.CreateFormattedParameter(activeCommand, responseParams[row], CacheRowTypes[4], respVal, respSize);
+                        }
+                    }
+                    else
+                    {
+                        DbParameter[] parameters = activeParams!;
+                        for (int row = 0; row < count; row++)
+                        {
+                            DnsCacheWriteRow value = rows.GetRow(start + row);
+                            object boxedStoreId = GetCachedBoxedStoreId(storeIds, value.Cache, ref lastCache, ref lastBoxedStoreId);
+                            int p = row * 5;
+                            parameters[p].Value = boxedStoreId;
+                            if (supportsBinarySize)
+                            {
+                                parameters[p + 1].Value = CopyToPooled(value.Key, ref keyBufs![row]);
+                                parameters[p + 1].Size = value.Key.Length;
+                                parameters[p + 2].Value = BoxTimestamp(value.StoredAt, ref lastTs, ref lastBoxedTs);
+                                parameters[p + 3].Value = BoxTimestamp(value.ExpiresAt, ref lastTs, ref lastBoxedTs);
+                                parameters[p + 4].Value = CopyToPooled(value.Response, ref respBufs![row]);
+                                parameters[p + 4].Size = value.Response.Length;
+                            }
+                            else
+                            {
+                                parameters[p + 1].Value = value.Key.ToArray();
+                                dialect.ConfigureParameter(parameters[p + 1], CacheRowTypes[1]);
+                                parameters[p + 2].Value = BoxTimestamp(value.StoredAt, ref lastTs, ref lastBoxedTs);
+                                parameters[p + 3].Value = BoxTimestamp(value.ExpiresAt, ref lastTs, ref lastBoxedTs);
+                                parameters[p + 4].Value = value.Response.ToArray();
+                                dialect.ConfigureParameter(parameters[p + 4], CacheRowTypes[4]);
+                            }
+                        }
+                    }
+                    await activeCommand!.ExecuteNonQueryAsync(session.CancellationToken).ConfigureAwait(false);
+                    start += count;
+                }
+            }
+            finally
+            {
+                if (activeCommand is not null) await activeCommand.DisposeAsync().ConfigureAwait(false);
+                ReturnPooledBuffers(keyBufs, neededRows);
+                ReturnPooledBuffers(respBufs, neededRows);
+            }
+            return (true, version);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static string ValidateWriteBatchRow(IDnsCacheWriteBatch rows, int index)
+    {
+        DnsCacheWriteRow row = rows.GetRow(index);
+        DnsStoreNames.Validate(row.Cache);
+        DnsStoreNames.ValidateBinaryKey(row.Key);
+        return row.Cache;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static object GetCachedBoxedStoreId(ConcurrentDictionary<string, (long Id, object Boxed)> storeIds, string cache, ref string? lastCache, ref object? lastBoxed)
+    {
+        if (ReferenceEquals(cache, lastCache)) return lastBoxed!;
+        object boxed = storeIds[cache].Boxed;
+        lastCache = cache;
+        lastBoxed = boxed;
+        return boxed;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static object BoxTimestamp(long value, ref long lastValue, ref object? lastBoxed)
+    {
+        if (lastBoxed is not null && value == lastValue) return lastBoxed;
+        object boxed = value;
+        lastValue = value;
+        lastBoxed = boxed;
+        return boxed;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static byte[] CopyToPooled(ReadOnlySpan<byte> src, ref byte[]? buffer)
+    {
+        if (src.IsEmpty) return [];
+        byte[]? buf = buffer;
+        if (buf is null || buf.Length < src.Length)
+        {
+            if (buf is not null) ArrayPool<byte>.Shared.Return(buf);
+            buf = ArrayPool<byte>.Shared.Rent(src.Length);
+            buffer = buf;
+        }
+        src.CopyTo(buf);
+        return buf;
+    }
+
+    private static void ReturnPooledBuffers(byte[]?[]? buffers, int count)
+    {
+        if (buffers is null) return;
+        for (int i = 0; i < count; i++)
+        {
+            byte[]? b = buffers[i];
+            if (b is not null)
+            {
+                ArrayPool<byte>.Shared.Return(b);
+                buffers[i] = null;
+            }
+        }
+        ArrayPool<byte[]?>.Shared.Return(buffers);
     }
 
     /// <summary>Reads at most about <see cref="CachePageSize"/> rows: whole versions only, so that the next call continues after the last version.</summary>
@@ -772,7 +1046,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
                 DbCommand pageCmd = session.CreateCommand(session.Sql.CachePage);
                 await using (pageCmd.ConfigureAwait(false))
                 {
-                    session.AddParameter(pageCmd, new("after", SqlColumnType.Int64, afterVersion));
+                    session.AddFormattedParameter(pageCmd, session.Sql.ParamAfter, SqlColumnType.Int64, afterVersion);
                     DbDataReader reader = await pageCmd.ExecuteReaderAsync(session.CancellationToken).ConfigureAwait(false);
                     await using (reader.ConfigureAwait(false))
                     {
@@ -823,7 +1097,7 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
                     DbCommand verCmd = session.CreateCommand(session.Sql.CacheVersion);
                     await using (verCmd.ConfigureAwait(false))
                     {
-                        session.AddParameter(verCmd, new("version", SqlColumnType.Int64, currentVersion));
+                        session.AddFormattedParameter(verCmd, session.Sql.ParamVersion, SqlColumnType.Int64, currentVersion);
                         DbDataReader reader = await verCmd.ExecuteReaderAsync(session.CancellationToken).ConfigureAwait(false);
                         await using (reader.ConfigureAwait(false))
                         {
@@ -934,7 +1208,8 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
             {
                 long? storeId = await TryGetStoreIdAsync(session, cache).ConfigureAwait(false);
                 if (storeId is null) return 0;
-                return await session.ExecuteAsync(session.Sql.CacheDeleteStore, [new("store_id", SqlColumnType.Int64, storeId.Value)], BulkCommandTimeoutSeconds).ConfigureAwait(false);
+                object boxedStoreId = session.State.StoreIds[cache].Boxed;
+                return await session.ExecuteSingleParamAsync(session.Sql.CacheDeleteStore, session.Sql.ParamStoreId, SqlColumnType.Int64, boxedStoreId, BulkCommandTimeoutSeconds).ConfigureAwait(false);
             }, cancellationToken).ConfigureAwait(false);
         List<byte[]> list = [];
         HashSet<byte[]> seen = new(ByteArrayComparer.Instance);
@@ -952,21 +1227,137 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
             SqlDialect dialect = session.State.Dialect;
             int maxKeys = Math.Min(500, dialect.MaxParameters - 1);
             string[] keyParams = GetFormattedRowParameters(dialect, "k", Math.Min(maxKeys, list.Count));
-            string storeIdParam = dialect.ParameterName("store_id");
-            object boxedStoreId = storeId.Value;
-            int start = 0;
-            while (start < list.Count)
+            string storeIdParam = session.Sql.ParamStoreId;
+            object boxedStoreId = session.State.StoreIds[cache].Boxed;
+
+            DbCommand? activeCommand = null;
+            DbParameter[]? activeParams = null;
+            int activeCount = 0;
+            try
             {
-                int count = SelectBucketCount(Math.Min(maxKeys, list.Count - start), maxKeys);
-                string sql = GetInStatement(session.State, "DELETE FROM [dns_cache] WHERE [store_id] = @store_id AND [k] IN ", "k", count);
-                DbCommand command = session.CreateCommand(sql, BulkCommandTimeoutSeconds);
-                await using (command.ConfigureAwait(false))
+                int start = 0;
+                while (start < list.Count)
                 {
-                    session.AddFormattedParameter(command, storeIdParam, SqlColumnType.Int64, boxedStoreId);
-                    for (int i = 0; i < count; i++) session.AddFormattedParameter(command, keyParams[i], SqlColumnType.BinaryKey, list[start + i]);
-                    deleted += await command.ExecuteNonQueryAsync(session.CancellationToken).ConfigureAwait(false);
+                    int count = SelectBucketCount(Math.Min(maxKeys, list.Count - start), maxKeys);
+                    if (count != activeCount)
+                    {
+                        if (activeCommand is not null) await activeCommand.DisposeAsync().ConfigureAwait(false);
+                        string sql = GetInStatement(session.State, "DELETE FROM [dns_cache] WHERE [store_id] = @store_id AND [k] IN ", "k", count);
+                        activeCommand = session.CreateCommand(sql, BulkCommandTimeoutSeconds);
+                        activeParams = new DbParameter[count];
+                        activeCount = count;
+                        session.AddFormattedParameter(activeCommand, storeIdParam, SqlColumnType.Int64, boxedStoreId);
+                        for (int i = 0; i < count; i++)
+                            activeParams[i] = session.CreateFormattedParameter(activeCommand, keyParams[i], SqlColumnType.BinaryKey, list[start + i]);
+                    }
+                    else
+                    {
+                        DbParameter[] parameters = activeParams!;
+                        for (int i = 0; i < count; i++)
+                        {
+                            parameters[i].Value = list[start + i];
+                            dialect.ConfigureParameter(parameters[i], SqlColumnType.BinaryKey);
+                        }
+                    }
+                    deleted += await activeCommand!.ExecuteNonQueryAsync(session.CancellationToken).ConfigureAwait(false);
+                    start += count;
                 }
-                start += count;
+            }
+            finally
+            {
+                if (activeCommand is not null) await activeCommand.DisposeAsync().ConfigureAwait(false);
+            }
+            return deleted;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes rows of one cache whose keys are provided as zero-copy spans, reusing commands, parameters, and pooled binary buffers.</summary>
+    public async ValueTask<int> DeleteCacheBatchAsync(string cache, IDnsCacheKeyBatch keys, CancellationToken cancellationToken = default)
+    {
+        DnsStoreNames.Validate(cache);
+        ArgumentNullException.ThrowIfNull(keys);
+        int total = keys.Count;
+        if (total == 0) return 0;
+        if (!keys.KeysAreUnique)
+        {
+            var materialized = new byte[total][];
+            for (int i = 0; i < total; i++) materialized[i] = keys.GetKey(i).ToArray();
+            return await DeleteCacheAsync(cache, materialized, cancellationToken).ConfigureAwait(false);
+        }
+        for (int i = 0; i < total; i++)
+            DnsStoreNames.ValidateBinaryKey(keys.GetKey(i));
+
+        return await RunAsync(async session =>
+        {
+            long? storeId = await TryGetStoreIdAsync(session, cache).ConfigureAwait(false);
+            if (storeId is null) return 0;
+            int deleted = 0;
+            SqlDialect dialect = session.State.Dialect;
+            bool supportsBinarySize = dialect.SupportsBinaryParameterSize;
+            int maxKeys = Math.Min(500, dialect.MaxParameters - 1);
+            int neededKeys = Math.Min(maxKeys, total);
+            string[] keyParams = GetFormattedRowParameters(dialect, "k", neededKeys);
+            string storeIdParam = session.Sql.ParamStoreId;
+            object boxedStoreId = session.State.StoreIds[cache].Boxed;
+
+            byte[]?[]? keyBufs = null;
+            if (supportsBinarySize)
+            {
+                keyBufs = ArrayPool<byte[]?>.Shared.Rent(neededKeys);
+                Array.Clear(keyBufs, 0, neededKeys);
+            }
+
+            DbCommand? activeCommand = null;
+            DbParameter[]? activeParams = null;
+            int activeCount = 0;
+            try
+            {
+                int start = 0;
+                while (start < total)
+                {
+                    int count = SelectBucketCount(Math.Min(maxKeys, total - start), maxKeys);
+                    if (count != activeCount)
+                    {
+                        if (activeCommand is not null) await activeCommand.DisposeAsync().ConfigureAwait(false);
+                        string sql = GetInStatement(session.State, "DELETE FROM [dns_cache] WHERE [store_id] = @store_id AND [k] IN ", "k", count);
+                        activeCommand = session.CreateCommand(sql, BulkCommandTimeoutSeconds);
+                        activeParams = new DbParameter[count];
+                        activeCount = count;
+                        session.AddFormattedParameter(activeCommand, storeIdParam, SqlColumnType.Int64, boxedStoreId);
+                        for (int i = 0; i < count; i++)
+                        {
+                            ReadOnlySpan<byte> key = keys.GetKey(start + i);
+                            byte[] keyVal = supportsBinarySize ? CopyToPooled(key, ref keyBufs![i]) : key.ToArray();
+                            int keySize = supportsBinarySize ? key.Length : -1;
+                            activeParams[i] = session.CreateFormattedParameter(activeCommand, keyParams[i], SqlColumnType.BinaryKey, keyVal, keySize);
+                        }
+                    }
+                    else
+                    {
+                        DbParameter[] parameters = activeParams!;
+                        for (int i = 0; i < count; i++)
+                        {
+                            ReadOnlySpan<byte> key = keys.GetKey(start + i);
+                            if (supportsBinarySize)
+                            {
+                                parameters[i].Value = CopyToPooled(key, ref keyBufs![i]);
+                                parameters[i].Size = key.Length;
+                            }
+                            else
+                            {
+                                parameters[i].Value = key.ToArray();
+                                dialect.ConfigureParameter(parameters[i], SqlColumnType.BinaryKey);
+                            }
+                        }
+                    }
+                    deleted += await activeCommand!.ExecuteNonQueryAsync(session.CancellationToken).ConfigureAwait(false);
+                    start += count;
+                }
+            }
+            finally
+            {
+                if (activeCommand is not null) await activeCommand.DisposeAsync().ConfigureAwait(false);
+                ReturnPooledBuffers(keyBufs, neededKeys);
             }
             return deleted;
         }, cancellationToken).ConfigureAwait(false);
@@ -974,8 +1365,8 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
 
     /// <inheritdoc />
     public async ValueTask<long> PurgeCacheAsync(long expiredBefore, CancellationToken cancellationToken = default) =>
-        await RunAsync(async session => (long)await session.ExecuteAsync(session.Sql.CachePurge,
-            [new("before", SqlColumnType.Int64, expiredBefore)], BulkCommandTimeoutSeconds).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+        await RunAsync(async session => (long)await session.ExecuteSingleParamAsync(session.Sql.CachePurge,
+            session.Sql.ParamBefore, SqlColumnType.Int64, expiredBefore, BulkCommandTimeoutSeconds).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
 
     // ----- Maintenance -----
 
@@ -1090,9 +1481,8 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
                     await using (transaction.ConfigureAwait(false))
                     {
                         Session session = new(state, connection, transaction, cancellationToken);
-                        Parameter[] name = [new("name", SqlColumnType.Name, token)];
-                        if (await session.ExecuteAsync(state.Sql.SyncUpdate, name).ConfigureAwait(false) == 0)
-                            await session.ExecuteAsync(state.Sql.SyncInsert, name).ConfigureAwait(false);
+                        if (await session.ExecuteSingleParamAsync(state.Sql.SyncUpdate, state.Sql.ParamName, SqlColumnType.Name, token).ConfigureAwait(false) == 0)
+                            await session.ExecuteSingleParamAsync(state.Sql.SyncInsert, state.Sql.ParamName, SqlColumnType.Name, token).ConfigureAwait(false);
                         (bool commit, T result) = await body(session).ConfigureAwait(false);
                         if (commit) await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                         else await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
@@ -1110,18 +1500,18 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
 
     private async ValueTask<long?> TryGetStoreIdAsync(Session session, string store)
     {
-        if (session.State.StoreIds.TryGetValue(store, out long id)) return id;
-        object? found = await session.ScalarAsync(session.Sql.StoreGet, [new("name", SqlColumnType.Name, store)]).ConfigureAwait(false);
+        if (session.State.StoreIds.TryGetValue(store, out (long Id, object Boxed) cached)) return cached.Id;
+        object? found = await session.ScalarSingleParamAsync(session.Sql.StoreGet, session.Sql.ParamName, SqlColumnType.Name, store).ConfigureAwait(false);
         if (found is null or DBNull) return null;
-        id = Convert.ToInt64(found, CultureInfo.InvariantCulture);
-        session.State.StoreIds[store] = id;
+        long id = Convert.ToInt64(found, CultureInfo.InvariantCulture);
+        session.State.StoreIds[store] = (id, id);
         return id;
     }
 
     private async ValueTask<long> GetOrCreateStoreIdAsync(string store, CancellationToken cancellationToken)
     {
         State state = GetState();
-        if (state.StoreIds.TryGetValue(store, out long cached)) return cached;
+        if (state.StoreIds.TryGetValue(store, out (long Id, object Boxed) cached)) return cached.Id;
         for (int attempt = 1; ; attempt++)
         {
             try
@@ -1132,9 +1522,9 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
                     Session session = new(state, connection, null, cancellationToken);
                     long? existing = await TryGetStoreIdAsync(session, store).ConfigureAwait(false);
                     if (existing is not null) return existing.Value;
-                    await session.ExecuteAsync(state.Sql.StoreInsert, [new("name", SqlColumnType.Name, store)]).ConfigureAwait(false);
-                    long id = Convert.ToInt64(await session.ScalarAsync(state.Sql.StoreGet, [new("name", SqlColumnType.Name, store)]).ConfigureAwait(false), CultureInfo.InvariantCulture);
-                    state.StoreIds[store] = id;
+                    await session.ExecuteSingleParamAsync(state.Sql.StoreInsert, state.Sql.ParamName, SqlColumnType.Name, store).ConfigureAwait(false);
+                    long id = Convert.ToInt64(await session.ScalarSingleParamAsync(state.Sql.StoreGet, state.Sql.ParamName, SqlColumnType.Name, store).ConfigureAwait(false), CultureInfo.InvariantCulture);
+                    state.StoreIds[store] = (id, id);
                     return id;
                 }
             }
@@ -1330,11 +1720,17 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
     private readonly record struct Parameter(string Name, SqlColumnType Type, object Value);
 
     /// <summary>The connection string, the statements, and the store-name cache. A new call of <see cref="InitializeAsync"/> replaces the object.</summary>
-    private sealed record State(string ConnectionString, SqlDialect Dialect, Statements Sql, ConcurrentDictionary<string, long> StoreIds);
+    private sealed record State(string ConnectionString, SqlDialect Dialect, Statements Sql, ConcurrentDictionary<string, (long Id, object Boxed)> StoreIds);
 
     /// <summary>The statements that do not depend on the number of rows.</summary>
     private sealed class Statements(SqlDialect dialect)
     {
+        public readonly string ParamName = dialect.ParameterName("name");
+        public readonly string ParamStoreId = dialect.ParameterName("store_id");
+        public readonly string ParamVersion = dialect.ParameterName("version");
+        public readonly string ParamAfter = dialect.ParameterName("after");
+        public readonly string ParamBefore = dialect.ParameterName("before");
+
         public readonly string ConfigSelect = dialect.Format("SELECT [k], [v] FROM [dns_config]");
         public readonly string ConfigDelete = dialect.Format("DELETE FROM [dns_config] WHERE [k] = @k");
         public readonly string ConfigUpsert = dialect.Upsert("dns_config", [], ["k", "v"], [new("k", SqlColumnType.Name)], 1);
@@ -1396,6 +1792,9 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
             => AddFormattedParameter(command, state.Dialect.ParameterName(parameter.Name), parameter.Type, parameter.Value, size);
 
         public void AddFormattedParameter(DbCommand command, string formattedName, SqlColumnType type, object value, int size = -1)
+            => _ = CreateFormattedParameter(command, formattedName, type, value, size);
+
+        public DbParameter CreateFormattedParameter(DbCommand command, string formattedName, SqlColumnType type, object value, int size = -1)
         {
             DbParameter p = command.CreateParameter();
             p.ParameterName = formattedName;
@@ -1411,6 +1810,27 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
             if (size >= 0) p.Size = size;
             state.Dialect.ConfigureParameter(p, type);
             command.Parameters.Add(p);
+            return p;
+        }
+
+        public async ValueTask<int> ExecuteSingleParamAsync(string sql, string formattedName, SqlColumnType type, object value, int timeoutSeconds = 0)
+        {
+            DbCommand command = CreateCommand(sql, timeoutSeconds);
+            await using (command.ConfigureAwait(false))
+            {
+                AddFormattedParameter(command, formattedName, type, value);
+                return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        public async ValueTask<object?> ScalarSingleParamAsync(string sql, string formattedName, SqlColumnType type, object value)
+        {
+            DbCommand command = CreateCommand(sql, 0);
+            await using (command.ConfigureAwait(false))
+            {
+                AddFormattedParameter(command, formattedName, type, value);
+                return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
         private DbCommand CreateCommand(string sql, Parameter[] parameters, int timeoutSeconds)

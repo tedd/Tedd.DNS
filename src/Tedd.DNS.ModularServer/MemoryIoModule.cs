@@ -187,6 +187,19 @@ public sealed class MemoryIoModule : IDnsIoModule, IDnsCacheStore
         lock (_lock) return new(_lists.TryGetValue(store, out List<ListEntry>? list) ? [.. list] : []);
     }
 
+    public ValueTask ReadListAsync<TState>(string store, TState state, DnsListUtf8Action<TState> onUtf8, DnsListStringAction<TState> onString, CancellationToken cancellationToken = default)
+    {
+        DnsStoreNames.Validate(store);
+        ArgumentNullException.ThrowIfNull(onUtf8);
+        ArgumentNullException.ThrowIfNull(onString);
+        lock (_lock)
+        {
+            if (_lists.TryGetValue(store, out List<ListEntry>? list))
+                for (int i = 0; i < list.Count; i++) onString(state, list[i].Value);
+        }
+        return default;
+    }
+
     public ValueTask<long> GetListCountAsync(string store, CancellationToken cancellationToken = default)
     {
         DnsStoreNames.Validate(store);

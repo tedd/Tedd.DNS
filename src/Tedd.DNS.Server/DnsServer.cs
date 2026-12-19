@@ -104,12 +104,15 @@ public sealed class DelegateDnsHandler : DnsMessageHandler
 /// </summary>
 public sealed class DnsServer : IAsyncDisposable
 {
+    private static readonly int MaxPooledUdpSessions = Math.Clamp(Environment.ProcessorCount * 32, 64, 512);
+
     private sealed class UdpListener
     {
         public required Socket Socket;
         public required NetEndPoint Local;
         public required AddressFamily Family;
         public readonly ConcurrentQueue<UdpSession> Pool = new();
+        public int PoolCount;
         /// <summary>Held while a send starts. See <see cref="SendResponse"/>.</summary>
         public readonly Lock SendLock = new();
     }
@@ -344,13 +347,28 @@ public sealed class DnsServer : IAsyncDisposable
     // ---- UDP ----
 
     private UdpSession RentSession(UdpListener listener)
-        => listener.Pool.TryDequeue(out UdpSession? session) ? session : new UdpSession
+    {
+        if (listener.Pool.TryDequeue(out UdpSession? session))
+        {
+            Interlocked.Decrement(ref listener.PoolCount);
+            return session;
+        }
+        return new UdpSession
         {
             Listener = listener,
             Request = GC.AllocateUninitializedArray<byte>(Math.Max(512, _options.MaxUdpRequestSize), pinned: true),
             Response = GC.AllocateUninitializedArray<byte>(Math.Clamp(_options.MaxUdpResponseSize, 512, DnsMessage.MaxLength), pinned: true),
             Remote = new SocketAddress(listener.Family),
         };
+    }
+
+    private static void ReturnSession(UdpListener listener, UdpSession session)
+    {
+        if (Interlocked.Increment(ref listener.PoolCount) <= MaxPooledUdpSessions)
+            listener.Pool.Enqueue(session);
+        else
+            Interlocked.Decrement(ref listener.PoolCount);
+    }
 
     private async Task UdpReceiveLoopAsync(UdpListener listener)
     {
@@ -367,7 +385,7 @@ public sealed class DnsServer : IAsyncDisposable
             catch (ObjectDisposedException) { break; }
             catch (SocketException e)
             {
-                listener.Pool.Enqueue(session);
+                ReturnSession(listener, session);
                 if (stop.IsCancellationRequested || e.SocketErrorCode is SocketError.OperationAborted or SocketError.Interrupted) break;
                 // An oversized datagram or a transient network error: continue to serve.
                 if (e.SocketErrorCode != SocketError.MessageSize) Report(e, "UDP receive");
@@ -379,7 +397,7 @@ public sealed class DnsServer : IAsyncDisposable
             if (length < DnsHeader.Size || (session.Request[2] & 0x80) != 0 || Volatile.Read(ref _udpInFlight) >= _options.MaxConcurrentUdpRequests)
             {
                 Interlocked.Increment(ref _dropped);
-                listener.Pool.Enqueue(session);
+                ReturnSession(listener, session);
                 continue;
             }
 
@@ -412,7 +430,7 @@ public sealed class DnsServer : IAsyncDisposable
                     if (e is not (OperationCanceledException or ObjectDisposedException)) Report(e, "UDP send");
                 }
                 Interlocked.Decrement(ref _udpInFlight);
-                listener.Pool.Enqueue(session);
+                ReturnSession(listener, session);
             }
             else
             {
@@ -483,7 +501,7 @@ public sealed class DnsServer : IAsyncDisposable
         finally
         {
             Interlocked.Decrement(ref _udpInFlight);
-            listener.Pool.Enqueue(session);
+            ReturnSession(listener, session);
         }
     }
 
@@ -514,7 +532,7 @@ public sealed class DnsServer : IAsyncDisposable
                 client.Dispose();
                 continue;
             }
-            _ = Task.Run(() => ServeConnectionAsync(client, endpoint));
+            ThreadPool.UnsafeQueueUserWorkItem(static state => _ = state.Server.ServeConnectionAsync(state.Client, state.Endpoint), (Server: this, Client: client, Endpoint: endpoint), preferLocal: false);
         }
     }
 
@@ -544,15 +562,14 @@ public sealed class DnsServer : IAsyncDisposable
                 await ssl.AuthenticateAsServerAsync(endpoint.TlsOptions, idle.Token).ConfigureAwait(false);
             }
 
-            byte[] lengthPrefix = new byte[2];
             while (true)
             {
                 idle.CancelAfter(_options.TcpIdleTimeout);
                 // A clean close by the client ends the loop: zero octets where a length prefix starts.
-                int first = await stream.ReadAsync(lengthPrefix.AsMemory(0, 2), idle.Token).ConfigureAwait(false);
+                int first = await stream.ReadAsync(request.AsMemory(0, 2), idle.Token).ConfigureAwait(false);
                 if (first == 0) break;
-                if (first == 1) await stream.ReadExactlyAsync(lengthPrefix.AsMemory(1, 1), idle.Token).ConfigureAwait(false);
-                int length = BinaryPrimitives.ReadUInt16BigEndian(lengthPrefix);
+                if (first == 1) await stream.ReadExactlyAsync(request.AsMemory(1, 1), idle.Token).ConfigureAwait(false);
+                int length = BinaryPrimitives.ReadUInt16BigEndian(request);
                 if (length < DnsHeader.Size) break;
                 if (request.Length < length)
                 {
@@ -567,14 +584,14 @@ public sealed class DnsServer : IAsyncDisposable
                     continue;
                 }
 
-                // The response buffer is rented for each request so that an idle connection holds no 64 KiB buffer.
-                byte[] response = ArrayPool<byte>.Shared.Rent(2 + DnsMessage.MaxLength);
+                // Rent 64 KiB (SOH, avoiding the 128 KiB LOH bucket) per request so idle connections hold no large buffer.
+                byte[] response = ArrayPool<byte>.Shared.Rent(65536);
                 try
                 {
                     int responseLength;
                     try
                     {
-                        responseLength = await _handler.HandleAsync(context, request.AsMemory(0, length), response.AsMemory(2, DnsMessage.MaxLength), _stop.Token).ConfigureAwait(false);
+                        responseLength = await _handler.HandleAsync(context, request.AsMemory(0, length), response.AsMemory(0, DnsMessage.MaxLength), _stop.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (_stop.IsCancellationRequested)
                     {
@@ -583,16 +600,26 @@ public sealed class DnsServer : IAsyncDisposable
                     catch (Exception e)
                     {
                         Report(e, "DNS request handler");
-                        responseLength = DnsResponses.WriteEmpty(request.AsSpan(0, length), response.AsSpan(2), DnsResponseCode.ServerFailure);
+                        responseLength = DnsResponses.WriteEmpty(request.AsSpan(0, length), response, DnsResponseCode.ServerFailure);
                     }
                     if (responseLength <= 0)
                     {
                         Interlocked.Increment(ref _dropped);
                         continue;
                     }
-                    BinaryPrimitives.WriteUInt16BigEndian(response, (ushort)responseLength);
                     idle.CancelAfter(_options.TcpIdleTimeout);
-                    await stream.WriteAsync(response.AsMemory(0, 2 + responseLength), idle.Token).ConfigureAwait(false);
+                    if (responseLength <= response.Length - 2)
+                    {
+                        response.AsSpan(0, responseLength).CopyTo(response.AsSpan(2));
+                        BinaryPrimitives.WriteUInt16BigEndian(response, (ushort)responseLength);
+                        await stream.WriteAsync(response.AsMemory(0, 2 + responseLength), idle.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        BinaryPrimitives.WriteUInt16BigEndian(request, (ushort)responseLength);
+                        await stream.WriteAsync(request.AsMemory(0, 2), idle.Token).ConfigureAwait(false);
+                        await stream.WriteAsync(response.AsMemory(0, responseLength), idle.Token).ConfigureAwait(false);
+                    }
                     await stream.FlushAsync(idle.Token).ConfigureAwait(false);
                     Interlocked.Increment(ref _responses);
                 }
