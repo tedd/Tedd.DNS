@@ -7,7 +7,7 @@
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
-    <PackageReference Include="MSTest" Version="4.0.2" />
+    <PackageReference Include="MSTest" Version="4.5.3" />
     <ProjectReference Include="..\..\src\Tedd.DNS.Web\Tedd.DNS.Web.csproj" />
   </ItemGroup>
 

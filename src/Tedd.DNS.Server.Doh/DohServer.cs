@@ -230,18 +230,18 @@ public sealed class DohServer : IAsyncDisposable
     {
         for (int attempt = 0; ; attempt++)
         {
-            using var tcp = new System.Net.Sockets.Socket(address.AddressFamily, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
-            tcp.Bind(new IPEndPoint(address, 0));
-            int port = ((IPEndPoint)tcp.LocalEndPoint!).Port;
+            using var udp = new System.Net.Sockets.Socket(address.AddressFamily, System.Net.Sockets.SocketType.Dgram, System.Net.Sockets.ProtocolType.Udp);
+            udp.Bind(new IPEndPoint(address, 0));
+            int port = ((IPEndPoint)udp.LocalEndPoint!).Port;
             try
             {
-                using var udp = new System.Net.Sockets.Socket(address.AddressFamily, System.Net.Sockets.SocketType.Dgram, System.Net.Sockets.ProtocolType.Udp);
-                udp.Bind(new IPEndPoint(address, port));
+                using var tcp = new System.Net.Sockets.Socket(address.AddressFamily, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+                tcp.Bind(new IPEndPoint(address, port));
                 return port;
             }
             catch (System.Net.Sockets.SocketException) when (attempt < 20)
             {
-                // The UDP port is in use or reserved: try another port.
+                // The TCP port is in use or reserved: try another port.
             }
         }
     }

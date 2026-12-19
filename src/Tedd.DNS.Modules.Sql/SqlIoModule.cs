@@ -1133,8 +1133,23 @@ public abstract class SqlIoModule : IDnsIoModule, IDnsCacheStore, IDnsMaintenanc
         }, cancellationToken);
     }
 
-    private static int ReadBytesPooled(DbDataReader reader, int ordinal, ref byte[] buffer)
+    /// <summary>True when <see cref="DbDataReader.GetBytes"/> can read BLOB columns directly into a pooled buffer.</summary>
+    protected virtual bool SupportsPooledGetBytes => true;
+
+    private int ReadBytesPooled(DbDataReader reader, int ordinal, ref byte[] buffer)
     {
+        if (!SupportsPooledGetBytes)
+        {
+            byte[] data = (byte[])reader.GetValue(ordinal);
+            if (data.Length == 0) return 0;
+            if (data.Length > buffer.Length)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+                buffer = ArrayPool<byte>.Shared.Rent(data.Length);
+            }
+            data.CopyTo(buffer, 0);
+            return data.Length;
+        }
         long length = reader.GetBytes(ordinal, 0, null, 0, 0);
         if (length <= 0) return 0;
         int len = (int)length;

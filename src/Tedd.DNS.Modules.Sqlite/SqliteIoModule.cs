@@ -37,6 +37,11 @@ public sealed class SqliteIoModule : SqlIoModule
     /// <inheritdoc />
     protected override SqlDialect Dialect => SqliteDialect.Instance;
 
+    // Microsoft.Data.Sqlite.SqliteDataReader.GetBytes routes through GetStream -> sqlite3_table_column_metadata,
+    // which is not implemented by Tedd.SQLite3.PCLRaw; GetValue reads sqlite3_column_blob directly.
+    /// <inheritdoc />
+    protected override bool SupportsPooledGetBytes => false;
+
     /// <inheritdoc />
     protected override string GetConnectionString(string configuration)
     {

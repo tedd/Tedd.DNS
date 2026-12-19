@@ -6,7 +6,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="MSTest" Version="4.0.2" />
+    <PackageReference Include="MSTest" Version="4.5.3" />
     <ProjectReference Include="..\..\src\Tedd.DNS.Modules.FileSystem\Tedd.DNS.Modules.FileSystem.csproj" />
     <ProjectReference Include="..\..\src\Tedd.DNS.Modules.MySql\Tedd.DNS.Modules.MySql.csproj" />
     <ProjectReference Include="..\..\src\Tedd.DNS.Modules.PostgreSql\Tedd.DNS.Modules.PostgreSql.csproj" />
