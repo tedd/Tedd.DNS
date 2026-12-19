@@ -6,6 +6,8 @@ namespace Tedd.DNS.Modules.Tests;
 [TestClass]
 public sealed class SqliteIoModuleTests : IoModuleContractTests
 {
+    static SqliteIoModuleTests() => SqliteIoModule.EnsureProviderRegistered();
+
     private static readonly string Root = Path.Combine(WorkRoot, "sqlite");
     private string _file = "";
 

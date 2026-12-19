@@ -1,5 +1,6 @@
 using System.IO.Compression;
-using Tedd.SQLite3;
+using Microsoft.Data.Sqlite;
+using Tedd.DNS.Modules.Sqlite;
 
 namespace Tedd.DNS.Web.Tests;
 
@@ -40,9 +41,24 @@ public sealed class PiHoleImportTests
 
     private static byte[] Gravity(string sql)
     {
-        using var db = new SqliteConnection();
-        db.Execute(sql);
-        return db.ExportImage(4096).ToArray();
+        SqliteIoModule.EnsureProviderRegistered();
+        string tempFile = Path.Combine(Path.GetTempPath(), $"tedd-dns-pihole-test-{Guid.NewGuid():N}.db");
+        try
+        {
+            using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = tempFile, Pooling = false }.ToString()))
+            {
+                db.Open();
+                using SqliteCommand cmd = db.CreateCommand();
+                cmd.CommandText = sql;
+                cmd.ExecuteNonQuery();
+            }
+            return File.ReadAllBytes(tempFile);
+        }
+        finally
+        {
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); }
+            catch (IOException) { }
+        }
     }
 
     private static byte[] Zip(params (string Name, byte[] Content)[] entries)

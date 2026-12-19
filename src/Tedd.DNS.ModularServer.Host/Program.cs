@@ -4,11 +4,12 @@ using Tedd.DNS.Modular;
 
 // The modular DNS server as a console program.
 //
+//   Tedd.DNS.ModularServer.Host
 //   Tedd.DNS.ModularServer.Host --module sqlite --config "Data Source=dns.db"
 //   Tedd.DNS.ModularServer.Host --module filesystem --config /var/lib/tedd-dns --listen "127.0.0.1:5335"
 //
-// The storage module and its configuration string are the only required settings. Listen addresses, upstream
-// servers, scripts, and data come from the store. Options given here change the store (--set, --import-script)
+// Defaults to the SQLite storage module at data/tedd-dns.db. Listen addresses, upstream servers, scripts,
+// and data come from the store. Options given here change the store (--set, --import-script)
 // or replace a stored value for this process only (--listen, --doh).
 
 string? module = Environment.GetEnvironmentVariable("TEDD_DNS_MODULE");
@@ -61,11 +62,25 @@ for (int i = 0; i < args.Length; i++)
 DnsIoModules.Register("memory", () => new MemoryIoModule());
 DnsIoModules.RegisterFromDirectory(AppContext.BaseDirectory);
 
-if (string.IsNullOrWhiteSpace(module) || (configuration is null && !module.Equals("memory", StringComparison.OrdinalIgnoreCase)))
+if (string.IsNullOrWhiteSpace(module))
+    module = "sqlite";
+
+if (string.IsNullOrWhiteSpace(configuration))
 {
-    Console.Error.WriteLine("A storage module (--module) and its configuration string (--config) are required.");
-    PrintUsage();
-    return 2;
+    string dataDirectory = Path.Combine(Directory.GetCurrentDirectory(), "data");
+    configuration = module.ToLowerInvariant() switch
+    {
+        "sqlite" => Path.Combine(dataDirectory, "tedd-dns.db"),
+        "filesystem" or "file" or "fs" => dataDirectory,
+        "memory" => "",
+        _ => null,
+    };
+    if (configuration is null)
+    {
+        Console.Error.WriteLine($"The storage module '{module}' requires a configuration string (--config or TEDD_DNS_CONFIG).");
+        PrintUsage();
+        return 2;
+    }
 }
 
 using ILoggerFactory loggerFactory = LoggerFactory.Create(builder => builder
@@ -159,11 +174,12 @@ return 0;
 static void PrintUsage()
 {
     Console.WriteLine("""
-        Usage: Tedd.DNS.ModularServer.Host --module <name> --config <text> [options]
+        Usage: Tedd.DNS.ModularServer.Host [options]
 
-          -m, --module <name>      Storage module: filesystem, sqlite, sqlserver, mysql, postgresql, memory.
+          -m, --module <name>      Storage module: sqlite (default), filesystem, sqlserver, mysql, postgresql, memory.
                                    Environment variable: TEDD_DNS_MODULE.
-          -c, --config <text>      The directory (filesystem) or the connection string (databases).
+          -c, --config <text>      The database file or connection string, or the directory (filesystem).
+                                   Default: data/tedd-dns.db (sqlite) or data (filesystem).
                                    Environment variable: TEDD_DNS_CONFIG.
           -l, --listen <list>      Listen endpoints for this process, in place of the stored value "server.listen".
                                    Examples: "*", "127.0.0.1:5335", "[::1]:5335", "tls://*:853", "if:eth0".

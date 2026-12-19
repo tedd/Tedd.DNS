@@ -1,7 +1,7 @@
 using System.IO.Compression;
 using System.Text.RegularExpressions;
-using Tedd.SQLite3;
-using Tedd.SQLite3.Storage;
+using Microsoft.Data.Sqlite;
+using Tedd.DNS.Modules.Sqlite;
 
 namespace Tedd.DNS.Web.Services;
 
@@ -98,10 +98,14 @@ public sealed class PiHoleImportService(DnsData data)
     /// <exception cref="InvalidOperationException">The data is not a gravity database.</exception>
     public static TeleporterFile ReadGravity(byte[] database)
     {
+        SqliteIoModule.EnsureProviderRegistered();
         var file = new TeleporterFile();
+        string tempFile = Path.Combine(Path.GetTempPath(), $"tedd-dns-pihole-{Guid.NewGuid():N}.db");
         try
         {
-            using SqliteConnection db = SqliteConnection.FromImage(new DatabaseImage(database));
+            File.WriteAllBytes(tempFile, database);
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = tempFile, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+            db.Open();
             HashSet<string> tables = [.. Query(db, "SELECT name FROM sqlite_master WHERE type IN ('table','view')").Select(r => Text(r[0]))];
             if (!tables.Contains("adlist") || !tables.Contains("domainlist") || !tables.Contains("group"))
                 throw new InvalidOperationException("The gravity.db has not the tables of Pi-hole (adlist, domainlist, group).");
@@ -110,11 +114,11 @@ public sealed class PiHoleImportService(DnsData data)
                 !tables.Contains(table) ? [] : Query(db, $"SELECT {column}, group_id FROM {table} ORDER BY group_id")
                     .GroupBy(r => Integer(r[0])).ToDictionary(g => g.Key, g => g.Select(r => Integer(r[1])).Distinct().ToList());
 
-            foreach (IReadOnlyList<SqliteValue> row in Query(db, "SELECT id, name, description, enabled FROM \"group\" ORDER BY id"))
+            foreach (object?[] row in Query(db, "SELECT id, name, description, enabled FROM \"group\" ORDER BY id"))
                 file.Groups.Add(new PiHoleGroup(Integer(row[0]), Text(row[1]).Trim(), Text(row[2]).Trim(), Flag(row[3])));
 
             Dictionary<long, List<long>> listGroups = Members("adlist_by_group", "adlist_id");
-            foreach (IReadOnlyList<SqliteValue> row in Query(db, "SELECT id, address, enabled, comment, type FROM adlist ORDER BY id"))
+            foreach (object?[] row in Query(db, "SELECT id, address, enabled, comment, type FROM adlist ORDER BY id"))
             {
                 string address = Text(row[1]).Trim();
                 if (ValidateListAddress(address) is { } error)
@@ -127,7 +131,7 @@ public sealed class PiHoleImportService(DnsData data)
             }
 
             Dictionary<long, List<long>> ruleGroups = Members("domainlist_by_group", "domainlist_id");
-            foreach (IReadOnlyList<SqliteValue> row in Query(db, "SELECT id, type, domain, enabled, comment FROM domainlist ORDER BY id"))
+            foreach (object?[] row in Query(db, "SELECT id, type, domain, enabled, comment FROM domainlist ORDER BY id"))
             {
                 string text = Text(row[2]).Trim();
                 (DomainKind kind, DomainMatch match)? form = Integer(row[1]) switch
@@ -159,7 +163,7 @@ public sealed class PiHoleImportService(DnsData data)
             if (tables.Contains("client"))
             {
                 Dictionary<long, List<long>> clientGroups = Members("client_by_group", "client_id");
-                foreach (IReadOnlyList<SqliteValue> row in Query(db, "SELECT id, ip, comment FROM client ORDER BY id"))
+                foreach (object?[] row in Query(db, "SELECT id, ip, comment FROM client ORDER BY id"))
                 {
                     string text = Text(row[1]).Trim();
                     // Pi-hole also identifies a client by its MAC address, its host name, or an interface (":eth0"). The DNS server sees only the address.
@@ -180,6 +184,11 @@ public sealed class PiHoleImportService(DnsData data)
         {
             throw new InvalidOperationException("The gravity.db in the file cannot be read: " + e.Message);
         }
+        finally
+        {
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); }
+            catch (IOException) { }
+        }
         return file;
     }
 
@@ -191,32 +200,40 @@ public sealed class PiHoleImportService(DnsData data)
         return uri?.IsFile == true || address.StartsWith('/') ? "The list is a file on the Pi-hole computer." : "The address is not an http or https address.";
     }
 
-    private static List<IReadOnlyList<SqliteValue>> Query(SqliteConnection db, string sql)
+    private static List<object?[]> Query(SqliteConnection db, string sql)
     {
-        using SqliteStatement statement = db.Prepare(sql, out _) ?? throw new InvalidOperationException("The query has no statement: " + sql);
-        var rows = new List<IReadOnlyList<SqliteValue>>();
-        while (statement.Step() == SqliteResult.Row) rows.Add([.. statement.CurrentRow]);
+        using SqliteCommand command = db.CreateCommand();
+        command.CommandText = sql;
+        using SqliteDataReader reader = command.ExecuteReader();
+        var rows = new List<object?[]>();
+        int fieldCount = reader.FieldCount;
+        while (reader.Read())
+        {
+            object?[] values = new object?[fieldCount];
+            for (int i = 0; i < fieldCount; i++) values[i] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+            rows.Add(values);
+        }
         return rows;
     }
 
-    private static string Text(SqliteValue value) => value.StorageClass switch
+    private static string Text(object? value) => value switch
     {
-        SqliteStorageClass.Null => "",
-        SqliteStorageClass.Text => value.AsText(),
-        SqliteStorageClass.Integer => value.AsInteger().ToString(System.Globalization.CultureInfo.InvariantCulture),
-        SqliteStorageClass.Real => value.AsReal().ToString(System.Globalization.CultureInfo.InvariantCulture),
-        _ => "",
+        null or DBNull => "",
+        string text => text,
+        long integer => integer.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        double real => real.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        _ => Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture) ?? "",
     };
 
-    private static long Integer(SqliteValue value) => value.StorageClass switch
+    private static long Integer(object? value) => value switch
     {
-        SqliteStorageClass.Integer => value.AsInteger(),
-        SqliteStorageClass.Real => (long)value.AsReal(),
-        SqliteStorageClass.Text when long.TryParse(value.AsText(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long number) => number,
+        long integer => integer,
+        double real => (long)real,
+        string text when long.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long number) => number,
         _ => 0,
     };
 
-    private static bool Flag(SqliteValue value) => value.StorageClass == SqliteStorageClass.Null || Integer(value) != 0;
+    private static bool Flag(object? value) => value is null or DBNull || Integer(value) != 0;
 
     // ----- Plan and import -----
 

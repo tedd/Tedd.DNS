@@ -253,6 +253,12 @@ docker run -d --name tedd-dns --restart unless-stopped \
 docker logs tedd-dns        # shows the setup key
 ```
 
+Mount `/data` on permanent storage when using the default SQLite store (`/data/tedd-dns.db`, which holds all configuration,
+users, certificates, scripts, lists, cache, and DNS query logs) or the `filesystem` store. No separate `/logs` volume is
+needed: application logs go to `stdout`/`stderr` (`docker logs`), and DNS query logs are stored inside the data store.
+See [INSTALL.md](INSTALL.md#persistent-storage-and-directories) for details (including optional read-only `/zones` mounts
+and UID `1654` permissions).
+
 For DNS over HTTPS, also publish `-p 443:443/tcp -p 443:443/udp` (UDP for HTTP/3), and turn it on in **Settings > DNS**.
 
 **Windows** (PowerShell, with the .NET 10 SDK)
@@ -358,7 +364,7 @@ The current version is 0.5.0.
 - The MySQL storage module is tested against MySQL 8.4, not yet against MariaDB. The PostgreSQL storage module
   compiles and passes the dialect tests, but it is not yet tested against a database server.
 - The storage modules for databases use the packages MySqlConnector, Npgsql, Microsoft.Data.SqlClient, and
-  Microsoft.Data.Sqlite. The script editor uses BlazorMonaco. The libraries have no such dependencies.
+  Tedd.SQLite3 (with Tedd.SQLite3.PCLRaw and Microsoft.Data.Sqlite.Core). The script editor uses BlazorMonaco. The libraries have no such dependencies.
 
 ## License
 

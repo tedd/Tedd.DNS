@@ -7,6 +7,7 @@ This document is about **the server**: the DNS server product with its web inter
 - [First-time setup](#first-time-setup) (the same on all platforms)
 - [Windows](#windows)
 - [Docker](#docker)
+- [Persistent storage and directories](#persistent-storage-and-directories)
 - [Kubernetes](#kubernetes)
 - [Configuration reference](#configuration-reference)
 - [Use the server in your network](#use-the-server-in-your-network)
@@ -341,6 +342,25 @@ docker run -d --name tedd-dns --restart unless-stopped \
 The server creates its tables in an empty database. See the [storage modules](#storage-modules). For MySQL, the
 script of [Linux: one command](#linux-one-command) makes the database, the user, and this configuration for you.
 
+## Persistent storage and directories
+
+Everything Tedd.DNS persists lives in its storage module. When running in a container, only `/data` needs permanent
+storage (and only when using the default SQLite store or the `filesystem` store).
+
+| Path / Stream | Permanent storage needed? | What is stored there |
+|---|---|---|
+| `/data` (Windows/local: `data/` below content root) | **Yes** (for `sqlite` and `filesystem`; not needed for SQL Server, MySQL, or PostgreSQL) | All persistent state: the SQLite database (`/data/tedd-dns.db` plus its `-wal`/`-shm` sidecar files) or filesystem store files. Contains configuration, users, DataProtection cookie keys, TLS certificates, C# scripts, block/allow lists, local DNS records, shared cache, and **DNS query logs**. |
+| Application logs (`stdout` / `stderr`) | **No separate `/logs` directory** | Application and diagnostic logs are written to `stdout`/`stderr` and collected by your container runtime (`docker logs`, `kubectl logs`, or a configured log driver). As a Windows service, warnings and errors go to the Windows Event Log. DNS query logs are stored inside the data store (`/data/tedd-dns.db` or your database), not in separate log files. |
+| Optional zone files (e.g. `/zones`) | **Optional (read-only)** | Only needed if you serve external BIND zone files from disk under **Zones > Paths** (mount read-only, for example `-v /srv/zones:/zones:ro`). |
+
+Permissions and filesystem notes for `/data`:
+
+- The container runs as non-root user `app` (UID `1654`). Docker named volumes (`-v tedd-dns-data:/data`) inherit ownership
+  automatically. For a host bind mount, grant write access to UID `1654`: `sudo chown 1654 /srv/tedd-dns`. In Kubernetes,
+  set `securityContext.fsGroup: 1654`.
+- With SQLite (the default), `/data` **must be on local disk**, not on NFS/SMB or a shared multi-node network volume,
+  because SQLite uses write-ahead logging (WAL).
+
 ## Kubernetes
 
 The folder [`deploy/kubernetes`](deploy/kubernetes) contains one manifest for a single server with SQLite on a
@@ -438,19 +458,19 @@ The standard keys of ASP.NET Core (`ASPNETCORE_URLS`, `HTTP_PORTS`, `HTTPS_PORTS
 ### `Tedd.DNS.ModularServer.Host`
 
 ```
-Tedd.DNS.ModularServer.Host --module <name> --config <text> [options]
+Tedd.DNS.ModularServer.Host [options]
 ```
 
-| Option | Environment variable | Meaning |
-|---|---|---|
-| `-m`, `--module` | `TEDD_DNS_MODULE` | The storage module. Required. |
-| `-c`, `--config` | `TEDD_DNS_CONFIG` | The configuration string of the module. Required. |
-| `-l`, `--listen` | `TEDD_DNS_LISTEN` | DNS listen endpoints for this process. |
-| `--doh` | `TEDD_DNS_DOH` | DNS over HTTPS endpoints for this process. |
-| `--node` | `TEDD_DNS_NODE` | The name of this server in a cluster. |
-| `--set key=value` | | Store a configuration value before start. |
-| `--import-script <file>` | | Store a C# script file before start. |
-| `--stats <seconds>` | | Interval of the statistics line. `0` turns it off. |
+| Option | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `-m`, `--module` | `TEDD_DNS_MODULE` | `sqlite` | The storage module. |
+| `-c`, `--config` | `TEDD_DNS_CONFIG` | `data/tedd-dns.db` (`sqlite`), `data` (`filesystem`) | The configuration string of the module. Required for server databases (`sqlserver`, `mysql`, `postgresql`). |
+| `-l`, `--listen` | `TEDD_DNS_LISTEN` | stored value | DNS listen endpoints for this process. |
+| `--doh` | `TEDD_DNS_DOH` | stored value | DNS over HTTPS endpoints for this process. |
+| `--node` | `TEDD_DNS_NODE` | machine name | The name of this server in a cluster. |
+| `--set key=value` | | | Store a configuration value before start. |
+| `--import-script <file>` | | | Store a C# script file before start. |
+| `--stats <seconds>` | | `60` | Interval of the statistics line. `0` turns it off. |
 
 ### Listen endpoints
 
