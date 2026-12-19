@@ -170,6 +170,10 @@ public sealed class RecursiveDnsClient : IDnsClient
 
     // ----- Request -----
 
+    private static readonly DnsRecordType[] AddressTypesV4 = [DnsRecordType.A];
+    private static readonly DnsRecordType[] AddressTypesV4V6 = [DnsRecordType.A, DnsRecordType.AAAA];
+
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> QueryAsync(ReadOnlyMemory<byte> query, Memory<byte> responseBuffer, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -210,8 +214,15 @@ public sealed class RecursiveDnsClient : IDnsClient
             response.Authorities.AddRange(result.Authority);
             if (!dnssecOk)
             {
-                response.Answers.RemoveAll(r => IsDnssecType(r.Type) && r.Type != question.Type);
-                response.Authorities.RemoveAll(r => IsDnssecType(r.Type));
+                for (int i = response.Answers.Count - 1; i >= 0; i--)
+                {
+                    DnsRecordType t = response.Answers[i].Type;
+                    if (IsDnssecType(t) && t != question.Type) response.Answers.RemoveAt(i);
+                }
+                for (int i = response.Authorities.Count - 1; i >= 0; i--)
+                {
+                    if (IsDnssecType(response.Authorities[i].Type)) response.Authorities.RemoveAt(i);
+                }
             }
         }
         return response.Write(responseBuffer.Span);
@@ -220,6 +231,7 @@ public sealed class RecursiveDnsClient : IDnsClient
     private static bool IsDnssecType(DnsRecordType type) => type is DnsRecordType.RRSIG or DnsRecordType.NSEC or DnsRecordType.NSEC3;
 
     /// <summary>Resolves a name and follows the CNAME records to other zones.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<Resolution> ResolveAsync(DnsName name, DnsRecordType type, Context context, CancellationToken cancellationToken)
     {
         var answers = new List<DnsRecord>();
@@ -231,20 +243,38 @@ public sealed class RecursiveDnsClient : IDnsClient
             if (step.ResponseCode is not (DnsResponseCode.NoError or DnsResponseCode.NameError)) return new Resolution(step.ResponseCode, answers, []);
 
             // DNAME records above the name come first; then the chain from the name in this answer.
-            foreach (DnsRecord record in step.Answers)
+            for (int i = 0; i < step.Answers.Count; i++)
+            {
+                DnsRecord record = step.Answers[i];
                 if (record.Type == DnsRecordType.DNAME && current.IsSubdomainOf(record.Name) && current != record.Name) AddWithSignatures(answers, step, record.Name, DnsRecordType.DNAME);
+            }
             DnsName target = current;
             bool final = false;
             for (int i = 0; i <= _options.MaxCnameChain; i++)
             {
-                if (step.Answers.Exists(r => r.Name == target && (r.Type == type || type == DnsRecordType.ANY)))
+                bool hasMatch = false;
+                DnsRecord? cname = null;
+                for (int j = 0; j < step.Answers.Count; j++)
                 {
-                    if (type == DnsRecordType.ANY) foreach (DnsRecord r in step.Answers.Where(r => r.Name == target)) AddOnce(answers, r);
+                    DnsRecord r = step.Answers[j];
+                    if (r.Name != target) continue;
+                    if (r.Type == type || type == DnsRecordType.ANY) { hasMatch = true; break; }
+                    if (cname is null && r.Type == DnsRecordType.CNAME) cname = r;
+                }
+                if (hasMatch)
+                {
+                    if (type == DnsRecordType.ANY)
+                    {
+                        for (int j = 0; j < step.Answers.Count; j++)
+                        {
+                            DnsRecord r = step.Answers[j];
+                            if (r.Name == target) AddOnce(answers, r);
+                        }
+                    }
                     else AddWithSignatures(answers, step, target, type);
                     final = true;
                     break;
                 }
-                DnsRecord? cname = step.Answers.Find(r => r.Name == target && r.Type == DnsRecordType.CNAME);
                 if (cname?.Data is not NameRecordData data) break;
                 AddWithSignatures(answers, step, target, DnsRecordType.CNAME);
                 target = data.Target;
@@ -254,8 +284,14 @@ public sealed class RecursiveDnsClient : IDnsClient
             if (target == current || step.ResponseCode == DnsResponseCode.NameError)
             {
                 // A negative answer for the end of the chain: the SOA record and the denial records of its zone.
-                List<DnsRecord> authority = step.Authorities.FindAll(r => r.Type is DnsRecordType.SOA or DnsRecordType.NSEC or DnsRecordType.NSEC3
-                    || r.Data is RrsigRecordData { TypeCovered: DnsRecordType.SOA or DnsRecordType.NSEC or DnsRecordType.NSEC3 });
+                var authority = new List<DnsRecord>();
+                for (int i = 0; i < step.Authorities.Count; i++)
+                {
+                    DnsRecord r = step.Authorities[i];
+                    if (r.Type is DnsRecordType.SOA or DnsRecordType.NSEC or DnsRecordType.NSEC3
+                        || r.Data is RrsigRecordData { TypeCovered: DnsRecordType.SOA or DnsRecordType.NSEC or DnsRecordType.NSEC3 })
+                        authority.Add(r);
+                }
                 return new Resolution(step.ResponseCode, answers, authority);
             }
             if (hop >= _options.MaxCnameChain) throw new DnsClientException($"The CNAME chain of {name} is longer than {_options.MaxCnameChain}.");
@@ -265,13 +301,19 @@ public sealed class RecursiveDnsClient : IDnsClient
 
     private static void AddOnce(List<DnsRecord> list, DnsRecord record)
     {
-        if (!list.Exists(r => r.Name == record.Name && r.Type == record.Type && r.Data.Equals(record.Data))) list.Add(record);
+        for (int i = 0; i < list.Count; i++)
+        {
+            DnsRecord r = list[i];
+            if (r.Name == record.Name && r.Type == record.Type && r.Data.Equals(record.Data)) return;
+        }
+        list.Add(record);
     }
 
     private static void AddWithSignatures(List<DnsRecord> list, DnsMessage step, DnsName owner, DnsRecordType type)
     {
-        foreach (DnsRecord record in step.Answers)
+        for (int i = 0; i < step.Answers.Count; i++)
         {
+            DnsRecord record = step.Answers[i];
             if (record.Name != owner) continue;
             if (record.Type == type || record.Data is RrsigRecordData rrsig && rrsig.TypeCovered == type) AddOnce(list, record);
         }
@@ -281,6 +323,7 @@ public sealed class RecursiveDnsClient : IDnsClient
     /// Asks the servers that are authoritative for the name, from the closest known zone down through the referrals.
     /// Type DS goes to the servers of the parent zone. Returns the answer of the authoritative servers.
     /// </summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<DnsMessage> ResolveAtAuthorityAsync(DnsName name, DnsRecordType type, Context context, CancellationToken cancellationToken)
     {
         bool parentSide = type == DnsRecordType.DS && !name.IsRoot;
@@ -331,8 +374,16 @@ public sealed class RecursiveDnsClient : IDnsClient
                     nxdomainRetry = full = true;
                     continue;
                 }
-                List<DnsRecord> cut = response.Answers.FindAll(r => r.Type == DnsRecordType.NS && r.Name == stepName);
-                if (response.IsAuthoritative && cut.Count != 0 && (!parentSide || stepName != name))
+                List<DnsRecord>? cut = null;
+                if (response.IsAuthoritative && (!parentSide || stepName != name))
+                {
+                    for (int i = 0; i < response.Answers.Count; i++)
+                    {
+                        DnsRecord r = response.Answers[i];
+                        if (r.Type == DnsRecordType.NS && r.Name == stepName) (cut ??= []).Add(r);
+                    }
+                }
+                if (cut is not null)
                 {
                     // The same servers serve the parent and the child zone.
                     zone = await EnterZoneAsync(stepName, cut, response, zone, context, cancellationToken).ConfigureAwait(false);
@@ -343,12 +394,18 @@ public sealed class RecursiveDnsClient : IDnsClient
                 revealed = next;
                 continue;
             }
-            if (response.IsAuthoritative || response.Answers.Count != 0 || response.ResponseCode == DnsResponseCode.NameError
-                || response.Authorities.Exists(r => r.Type == DnsRecordType.SOA))
+            if (response.IsAuthoritative || response.Answers.Count != 0 || response.ResponseCode == DnsResponseCode.NameError || HasRecordType(response.Authorities, DnsRecordType.SOA))
                 return response;
             throw new DnsClientException($"The servers of {Display(zone.Name)} gave no answer and no referral for {name}.");
         }
         throw new DnsClientException($"The resolution of {name} took more than {MaxSteps} steps.");
+    }
+
+    private static bool HasRecordType(List<DnsRecord> records, DnsRecordType type)
+    {
+        for (int i = 0; i < records.Count; i++)
+            if (records[i].Type == type) return true;
+        return false;
     }
 
     /// <summary>
@@ -359,13 +416,20 @@ public sealed class RecursiveDnsClient : IDnsClient
     {
         child = default;
         nameServers = null;
-        if (response.ResponseCode != DnsResponseCode.NoError || response.Answers.Exists(r => r.Type != DnsRecordType.RRSIG)) return false;
-        foreach (DnsRecord record in response.Authorities)
+        if (response.ResponseCode != DnsResponseCode.NoError) return false;
+        for (int i = 0; i < response.Answers.Count; i++)
+            if (response.Answers[i].Type != DnsRecordType.RRSIG) return false;
+        for (int i = 0; i < response.Authorities.Count; i++)
         {
+            DnsRecord record = response.Authorities[i];
             if (record.Type != DnsRecordType.NS || record.Name == zone || !record.Name.IsSubdomainOf(zone) || !anchor.IsSubdomainOf(record.Name)) continue;
             child = record.Name;
-            DnsName owner = child;
-            nameServers = response.Authorities.FindAll(r => r.Type == DnsRecordType.NS && r.Name == owner);
+            nameServers = [record];
+            for (int j = i + 1; j < response.Authorities.Count; j++)
+            {
+                DnsRecord other = response.Authorities[j];
+                if (other.Type == DnsRecordType.NS && other.Name == child) nameServers.Add(other);
+            }
             return true;
         }
         return false;
@@ -427,27 +491,27 @@ public sealed class RecursiveDnsClient : IDnsClient
     }
 
     /// <summary>Stores a delegation from a referral and returns the zone with the addresses of its servers.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<Zone> EnterZoneAsync(DnsName child, List<DnsRecord> nameServers, DnsMessage response, Zone parent, Context context, CancellationToken cancellationToken)
     {
         long now = Now;
         uint maxTtl = _options.StepCache?.MaxTtl ?? 86_400;
-        uint ttl = Math.Clamp(nameServers.Min(r => r.Ttl), 5, Math.Max(5u, maxTtl));
-        DnsName[] names = [.. nameServers.Select(r => r.Data).OfType<NameRecordData>().Select(d => d.Target).Distinct()];
+        uint minTtl = uint.MaxValue;
+        var nameList = new List<DnsName>(nameServers.Count);
+        for (int i = 0; i < nameServers.Count; i++)
+        {
+            DnsRecord r = nameServers[i];
+            if (r.Ttl < minTtl) minTtl = r.Ttl;
+            if (r.Data is NameRecordData n && !nameList.Contains(n.Target)) nameList.Add(n.Target);
+        }
+        uint ttl = Math.Clamp(minTtl, 5, Math.Max(5u, maxTtl));
+        DnsName[] names = [.. nameList];
         if (names.Length == 0) throw new DnsClientException($"The referral for {child} has no name server.");
 
         // Glue: addresses of the name servers, only for names inside the zone that answered.
         var addresses = new List<IPEndPoint>();
-        foreach (DnsRecord record in response.Additionals.Concat(response.Answers))
-        {
-            if (!record.Name.IsSubdomainOf(parent.Name) || !names.Contains(record.Name)) continue;
-            IPEndPoint? endPoint = record.Data switch
-            {
-                ARecordData a => new IPEndPoint(a.Address, 53),
-                AaaaRecordData aaaa => new IPEndPoint(aaaa.Address, 53),
-                _ => null,
-            };
-            if (endPoint is not null && UsesFamily(endPoint) && !addresses.Contains(endPoint)) addresses.Add(endPoint);
-        }
+        CollectGlue(response.Additionals, parent.Name, names, addresses);
+        CollectGlue(response.Answers, parent.Name, names, addresses);
 
         Zone zone = _zones.GetOrAdd(child.Clone(), CreateZone);
         Volatile.Write(ref zone.LastUsed, now);
@@ -466,7 +530,24 @@ public sealed class RecursiveDnsClient : IDnsClient
         return zone;
     }
 
+    private void CollectGlue(List<DnsRecord> records, DnsName parentName, DnsName[] names, List<IPEndPoint> addresses)
+    {
+        for (int i = 0; i < records.Count; i++)
+        {
+            DnsRecord record = records[i];
+            if (!record.Name.IsSubdomainOf(parentName) || Array.IndexOf(names, record.Name) < 0) continue;
+            IPEndPoint? endPoint = record.Data switch
+            {
+                ARecordData a => new IPEndPoint(a.Address, 53),
+                AaaaRecordData aaaa => new IPEndPoint(aaaa.Address, 53),
+                _ => null,
+            };
+            if (endPoint is not null && UsesFamily(endPoint) && !addresses.Contains(endPoint)) addresses.Add(endPoint);
+        }
+    }
+
     /// <summary>Looks up the addresses of the name servers of a glueless delegation until one has an address.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<List<IPEndPoint>> ResolveNameServersAsync(DnsName zone, DnsName[] names, Context context, CancellationToken cancellationToken)
     {
         if (context.GluelessDepth >= _options.MaxGluelessDepth)
@@ -482,7 +563,8 @@ public sealed class RecursiveDnsClient : IDnsClient
                 if (name.IsSubdomainOf(zone) || !context.Resolving.Add(name)) continue;
                 try
                 {
-                    foreach (DnsRecordType type in _options.UseIPv6 ? [DnsRecordType.A, DnsRecordType.AAAA] : new[] { DnsRecordType.A })
+                    DnsRecordType[] queryTypes = _options.UseIPv6 ? AddressTypesV4V6 : AddressTypesV4;
+                    foreach (DnsRecordType type in queryTypes)
                     {
                         Resolution result = await ResolveAsync(name, type, context, cancellationToken).ConfigureAwait(false);
                         foreach (DnsRecord record in result.Answers)
@@ -513,6 +595,7 @@ public sealed class RecursiveDnsClient : IDnsClient
     }
 
     /// <summary>Sends one step query to the servers of a zone through the shared partitioned step cache.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<DnsMessage> QueryZoneAsync(Zone zone, DnsName name, DnsRecordType type, Context context, CancellationToken cancellationToken)
     {
         if (++context.Queries > _options.MaxQueriesPerRequest)
@@ -568,6 +651,7 @@ public sealed class RecursiveDnsClient : IDnsClient
     }
 
     /// <summary>Sends a step query directly to the servers of one zone, the fastest first.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> QueryZoneServersAsync(Zone zone, ReadOnlyMemory<byte> query, Memory<byte> responseBuffer, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref _serverQueries);
@@ -723,7 +807,7 @@ public sealed class RecursiveDnsClient : IDnsClient
 
     /// <summary>Updates the smoothed response time of a server. A failure counts as twice the timeout.</summary>
     private void RecordTime(IPEndPoint server, double milliseconds)
-        => _serverTimes.AddOrUpdate(server, milliseconds, (_, old) => old * 0.7 + milliseconds * 0.3);
+        => _serverTimes.AddOrUpdate(server, static (_, ms) => ms, static (_, old, ms) => old * 0.7 + ms * 0.3, milliseconds);
 
     /// <summary>The servers by smoothed response time; a server without a time gets a small random time, so that each is tried.</summary>
     private IPEndPoint[] Order(IPEndPoint[] servers)

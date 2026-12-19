@@ -133,7 +133,7 @@ public sealed class DnsKeyRecordData : StructuredRecordData
     {
         get
         {
-            if (_keyTag < 0) _keyTag = Dnssec.ComputeKeyTag(ToArray());
+            if (_keyTag < 0) _keyTag = Dnssec.ComputeKeyTag(Flags, Protocol, Algorithm, PublicKey);
             return (ushort)_keyTag;
         }
     }

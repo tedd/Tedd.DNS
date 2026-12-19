@@ -15,10 +15,30 @@
 // The script runs before the zones (order 12000) and the blocking (order 20000), so a local record is never blocked.
 public sealed class LocalRecords : DnsScript
 {
+    private readonly struct PackedRecord
+    {
+        public readonly byte[] OwnerWire;
+        public readonly DnsRecordType Type;
+        public readonly DnsClass Class;
+        public readonly uint Ttl;
+        public readonly byte[] Rdata;
+        public readonly DnsName? CnameTarget;
+
+        public PackedRecord(DnsRecord record)
+        {
+            OwnerWire = record.Name.Wire.ToArray();
+            Type = record.Type;
+            Class = record.Class;
+            Ttl = record.Ttl;
+            Rdata = record.Data.ToArray();
+            CnameTarget = record.Type == DnsRecordType.CNAME && record.Data is NameRecordData n ? n.Target : (DnsName?)null;
+        }
+    }
+
     private IValueList _list = null!;
     // Name in lower case without the last period → the records of the name. Build replaces the whole table, so a
     // request always sees a complete set of records.
-    private volatile Dictionary<string, DnsRecord[]> _records = new(StringComparer.OrdinalIgnoreCase);
+    private volatile Dictionary<string, PackedRecord[]> _records = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Runs one time when the script is loaded: opens the list of the records and builds the table.</summary>
     public override async ValueTask StartupAsync(CancellationToken cancellationToken)
@@ -78,47 +98,74 @@ public sealed class LocalRecords : DnsScript
                 parsed.Add(new DnsRecord(reverseName, record.Ttl, new NameRecordData(DnsRecordType.PTR, record.Name)));
             }
         }
-        _records = parsed.GroupBy(r => Key(r.Name), StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.OrdinalIgnoreCase);
+        _records = parsed.GroupBy(r => Key(r.Name), StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Select(static r => new PackedRecord(r)).ToArray(), StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>Runs for each request. A name without local records goes on to the next script.</summary>
     public override ValueTask OnRequestAsync(DnsScriptRequest request, DnsScriptResponse response, CancellationToken cancellationToken)
     {
         // One read of the field: a Build at the same time does not change the table that this request uses.
-        Dictionary<string, DnsRecord[]> records = _records;
+        Dictionary<string, PackedRecord[]> records = _records;
         if (records.Count == 0 || !request.HasQuestion || request.QuestionClass != DnsClass.IN) return default;
         // The alternate lookup finds the name without a new string for each request.
-        if (!records.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(request.QuestionName, out DnsRecord[]? found)) return default;
+        if (!records.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(request.QuestionName, out PackedRecord[]? found)) return default;
         return AnswerAsync(request, response, records, found, cancellationToken);
     }
 
-    /// <summary>Makes the answer from the records of the name synchronously when local; only awaits upstream for external CNAME targets.</summary>
-    private ValueTask AnswerAsync(DnsScriptRequest request, DnsScriptResponse response, Dictionary<string, DnsRecord[]> records, DnsRecord[] found, CancellationToken cancellationToken)
+    /// <summary>Makes the answer from the records of the name synchronously directly on the wire buffer; only awaits upstream for external CNAME targets.</summary>
+    private ValueTask AnswerAsync(DnsScriptRequest request, DnsScriptResponse response, Dictionary<string, PackedRecord[]> records, PackedRecord[] found, CancellationToken cancellationToken)
     {
+        ReadOnlySpan<byte> reqBytes = request.Data.Span;
         DnsRecordType type = request.QuestionType;
-        DnsMessage reply = DnsMessage.CreateResponse(request.Message);
-        reply.IsAuthoritative = true;
-        reply.RecursionAvailable = true;
+        bool hasEdns = DnsMessageInfo.TryGetEdns(reqBytes, out DnsEdnsView edns);
+
+        DnsMessageWriter writer = DnsMessageWriter.CreateResponse(
+            response.Buffer.Span,
+            request.Header,
+            DnsResponseCode.NoError,
+            DnsHeaderFlags.AuthoritativeAnswer | DnsHeaderFlags.RecursionAvailable);
+        if (!writer.TryCopyQuestions(reqBytes)) return default;
 
         var lookup = records.GetAlternateLookup<ReadOnlySpan<char>>();
         Span<char> targetBuf = stackalloc char[DnsNameWire.MaxPresentationLength];
 
         // At most 8 CNAME records in a chain, so that a loop (a CNAME to a CNAME to the first name) ends.
-        DnsRecord[]? current = found;
+        PackedRecord[]? current = found;
         for (int hop = 0; hop < 8 && current is not null; hop++)
         {
             // A question for the CNAME record itself, or for all types (ANY), gets the records as they are: no follow.
-            DnsRecord? alias = type is DnsRecordType.CNAME or DnsRecordType.ANY ? null : Array.Find(current, r => r.Type == DnsRecordType.CNAME);
-            if (alias is null)
+            int aliasIndex = -1;
+            if (type is not (DnsRecordType.CNAME or DnsRecordType.ANY))
+            {
+                for (int i = 0; i < current.Length; i++)
+                {
+                    if (current[i].Type == DnsRecordType.CNAME && current[i].CnameTarget.HasValue)
+                    {
+                        aliasIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            if (aliasIndex < 0)
             {
                 // The records of the asked type. None: an empty answer with NOERROR.
-                foreach (DnsRecord record in current)
-                    if (record.Type == type || type == DnsRecordType.ANY) reply.Answers.Add(record);
+                for (int i = 0; i < current.Length; i++)
+                {
+                    ref readonly PackedRecord r = ref current[i];
+                    if (r.Type != type && type != DnsRecordType.ANY) continue;
+                    if (r.Type is DnsRecordType.CNAME or DnsRecordType.PTR or DnsRecordType.NS)
+                        writer.TryAddNameRecord(DnsSection.Answer, r.OwnerWire, r.Type, r.Ttl, r.Rdata);
+                    else
+                        writer.TryAddRecord(DnsSection.Answer, r.OwnerWire, r.Type, r.Class, r.Ttl, r.Rdata);
+                }
                 break;
             }
+
             // Put the CNAME record in the answer, then continue with the records of its target.
-            reply.Answers.Add(alias);
-            DnsName target = ((NameRecordData)alias.Data).Target;
+            ref readonly PackedRecord alias = ref current[aliasIndex];
+            writer.TryAddNameRecord(DnsSection.Answer, alias.OwnerWire, DnsRecordType.CNAME, alias.Ttl, alias.Rdata);
+            DnsName target = alias.CnameTarget!.Value;
             if (DnsNameWire.TryFormat(target.Wire, targetBuf, out int written, false)
                 && lookup.TryGetValue(targetBuf[..written], out current))
             {
@@ -126,9 +173,16 @@ public sealed class LocalRecords : DnsScript
             }
 
             // The target is not local: chase the rest of the chain asynchronously upstream.
-            return FinishExternalCnameAsync(reply, response, target, type, cancellationToken);
+            if (hasEdns) writer.TryAddOpt(1232, dnssecOk: edns.DnssecOk);
+            int partialLen = writer.Complete();
+            DnsMessage partial = DnsMessage.Parse(response.Buffer.Span[..partialLen]);
+            return FinishExternalCnameAsync(partial, response, target, type, cancellationToken);
         }
-        response.SetMessage(reply, DnsQueryStatus.Local);
+
+        if (hasEdns) writer.TryAddOpt(1232, dnssecOk: edns.DnssecOk);
+        response.Length = writer.Complete();
+        response.Status = DnsQueryStatus.Local;
+        response.Handled = true;
         return default;
     }
 

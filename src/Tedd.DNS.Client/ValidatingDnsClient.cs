@@ -44,6 +44,7 @@ public sealed class ValidatingDnsClient : IDnsClient
     public long IndeterminateCount => Interlocked.Read(ref _indeterminate);
 
     /// <summary>Resolves a question and validates the response, whatever the result. For scripts that decide per answer.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<DnssecResult> ResolveAsync(DnsName name, DnsRecordType type, CancellationToken cancellationToken = default)
     {
         DnssecResult result = await Validator.QueryAsync(name, type, cancellationToken).ConfigureAwait(false);
@@ -51,6 +52,7 @@ public sealed class ValidatingDnsClient : IDnsClient
         return result;
     }
 
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> QueryAsync(ReadOnlyMemory<byte> query, Memory<byte> responseBuffer, CancellationToken cancellationToken = default)
     {
         if (!DnsMessage.TryParse(query.Span, out DnsMessage? request) || request.Questions.Count != 1 || request.OpCode != DnsOpCode.Query || request.CheckingDisabled)
@@ -112,8 +114,24 @@ public sealed class ValidatingDnsClient : IDnsClient
         response.ResponseCode = source.ResponseCode;
         response.AuthenticData = result.Status == DnssecStatus.Secure && (dnssecOk || request.AuthenticData);
         DnsRecordType type = request.Questions[0].Type;
-        response.Answers.AddRange(dnssecOk ? source.Answers : source.Answers.Where(r => !IsDnssecType(r.Type) || r.Type == type));
-        response.Authorities.AddRange(dnssecOk ? source.Authorities : source.Authorities.Where(r => !IsDnssecType(r.Type)));
+        if (dnssecOk)
+        {
+            response.Answers.AddRange(source.Answers);
+            response.Authorities.AddRange(source.Authorities);
+        }
+        else
+        {
+            for (int i = 0; i < source.Answers.Count; i++)
+            {
+                DnsRecord r = source.Answers[i];
+                if (!IsDnssecType(r.Type) || r.Type == type) response.Answers.Add(r);
+            }
+            for (int i = 0; i < source.Authorities.Count; i++)
+            {
+                DnsRecord r = source.Authorities[i];
+                if (!IsDnssecType(r.Type)) response.Authorities.Add(r);
+            }
+        }
         return response;
     }
 

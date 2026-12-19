@@ -19,11 +19,27 @@ public sealed class NetworkDiscovery : DnsScript
     private const long RefreshIntervalSeconds = 600;
     private const int MaxTrackedAnnouncements = 8_192;
 
+    private readonly struct PackedRecord
+    {
+        public readonly byte[] OwnerWire;
+        public readonly DnsRecordType Type;
+        public readonly uint Ttl;
+        public readonly byte[] Rdata;
+
+        public PackedRecord(byte[] ownerWire, DnsRecordType type, uint ttl, byte[] rdata)
+        {
+            OwnerWire = ownerWire;
+            Type = type;
+            Ttl = ttl;
+            Rdata = rdata;
+        }
+    }
+
     private IKeyValueStore _store = null!;
     private readonly ConcurrentDictionary<string, long> _lastWritten = new(StringComparer.OrdinalIgnoreCase);
 
-    private volatile Dictionary<string, DnsRecord[]> _forward = new(StringComparer.OrdinalIgnoreCase);
-    private volatile Dictionary<string, DnsRecord[]> _reverse = new(StringComparer.OrdinalIgnoreCase);
+    private volatile Dictionary<string, PackedRecord[]> _forward = new(StringComparer.OrdinalIgnoreCase);
+    private volatile Dictionary<string, PackedRecord[]> _reverse = new(StringComparer.OrdinalIgnoreCase);
     private volatile bool _autoForward = true;
     private volatile bool _autoReverse = true;
 
@@ -93,8 +109,8 @@ public sealed class NetworkDiscovery : DnsScript
         string domain = NormalizeDomain(Host.Config.Get(DnsConfigKeys.DiscoveryDomain, DnsConfigKeys.DefaultDiscoveryDomain));
         uint ttl = (uint)Math.Clamp(Host.Config.GetInt32(DnsConfigKeys.DiscoveryTtl, DnsConfigKeys.DefaultDiscoveryTtl), 0, 86_400);
 
-        var forwardMap = new Dictionary<string, List<DnsRecord>>(StringComparer.OrdinalIgnoreCase);
-        var reverseMap = new Dictionary<string, List<DnsRecord>>(StringComparer.OrdinalIgnoreCase);
+        var forwardMap = new Dictionary<string, List<PackedRecord>>(StringComparer.OrdinalIgnoreCase);
+        var reverseMap = new Dictionary<string, List<PackedRecord>>(StringComparer.OrdinalIgnoreCase);
         var seenReverse = new HashSet<(string Reverse, string Target)>();
 
         foreach (KeyValuePair<string, string> pair in _store.GetAll())
@@ -107,21 +123,23 @@ public sealed class NetworkDiscovery : DnsScript
             string fqdn = domain.Length > 0 ? $"{label}.{domain}" : label;
             if (!DnsName.TryParse(fqdn, out DnsName ownerName)) continue;
 
-            DnsRecordData data = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
-                ? new ARecordData(ip)
-                : new AaaaRecordData(ip);
+            byte[] ownerWire = ownerName.Wire.ToArray();
+            DnsRecordType addrType = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
+                ? DnsRecordType.A
+                : DnsRecordType.AAAA;
+            byte[] addrBytes = ip.GetAddressBytes();
 
-            if (!forwardMap.TryGetValue(fqdn, out List<DnsRecord>? fwdList))
+            if (!forwardMap.TryGetValue(fqdn, out List<PackedRecord>? fwdList))
                 forwardMap[fqdn] = fwdList = [];
-            fwdList.Add(new DnsRecord(ownerName, ttl, data));
+            fwdList.Add(new PackedRecord(ownerWire, addrType, ttl, addrBytes));
 
             DnsName reverseName = DnsClientExtensions.GetReverseName(ip);
             string reverseKey = reverseName.ToLowerInvariant().ToString(false);
             if (seenReverse.Add((reverseKey, fqdn.ToLowerInvariant())))
             {
-                if (!reverseMap.TryGetValue(reverseKey, out List<DnsRecord>? revList))
+                if (!reverseMap.TryGetValue(reverseKey, out List<PackedRecord>? revList))
                     reverseMap[reverseKey] = revList = [];
-                revList.Add(new DnsRecord(reverseName, ttl, new NameRecordData(DnsRecordType.PTR, ownerName)));
+                revList.Add(new PackedRecord(reverseName.Wire.ToArray(), DnsRecordType.PTR, ttl, ownerWire));
             }
         }
 
@@ -138,8 +156,8 @@ public sealed class NetworkDiscovery : DnsScript
 
         if (_autoForward && type is DnsRecordType.A or DnsRecordType.AAAA or DnsRecordType.ANY)
         {
-            Dictionary<string, DnsRecord[]> forward = _forward;
-            if (forward.Count > 0 && forward.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(request.QuestionName, out DnsRecord[]? found))
+            Dictionary<string, PackedRecord[]> forward = _forward;
+            if (forward.Count > 0 && forward.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(request.QuestionName, out PackedRecord[]? found))
             {
                 Reply(request, response, found, type);
                 return default;
@@ -148,8 +166,8 @@ public sealed class NetworkDiscovery : DnsScript
 
         if (_autoReverse && type is DnsRecordType.PTR or DnsRecordType.ANY)
         {
-            Dictionary<string, DnsRecord[]> reverse = _reverse;
-            if (reverse.Count > 0 && reverse.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(request.QuestionName, out DnsRecord[]? found))
+            Dictionary<string, PackedRecord[]> reverse = _reverse;
+            if (reverse.Count > 0 && reverse.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(request.QuestionName, out PackedRecord[]? found))
             {
                 Reply(request, response, found, type);
                 return default;
@@ -159,43 +177,62 @@ public sealed class NetworkDiscovery : DnsScript
         return default;
     }
 
-    private static void Reply(DnsScriptRequest request, DnsScriptResponse response, DnsRecord[] found, DnsRecordType type)
+    private static void Reply(DnsScriptRequest request, DnsScriptResponse response, PackedRecord[] found, DnsRecordType type)
     {
-        DnsMessage reply = DnsMessage.CreateResponse(request.Message);
-        reply.IsAuthoritative = true;
-        reply.RecursionAvailable = true;
-        foreach (DnsRecord record in found)
-            if (record.Type == type || type == DnsRecordType.ANY) reply.Answers.Add(record);
-        response.SetMessage(reply, DnsQueryStatus.Local);
+        ReadOnlySpan<byte> reqBytes = request.Data.Span;
+        bool hasEdns = DnsMessageInfo.TryGetEdns(reqBytes, out DnsEdnsView edns);
+
+        DnsMessageWriter writer = DnsMessageWriter.CreateResponse(
+            response.Buffer.Span,
+            request.Header,
+            DnsResponseCode.NoError,
+            DnsHeaderFlags.AuthoritativeAnswer | DnsHeaderFlags.RecursionAvailable);
+        if (!writer.TryCopyQuestions(reqBytes)) return;
+
+        for (int i = 0; i < found.Length; i++)
+        {
+            ref readonly PackedRecord r = ref found[i];
+            if (r.Type != type && type != DnsRecordType.ANY) continue;
+            if (r.Type == DnsRecordType.PTR)
+                writer.TryAddNameRecord(DnsSection.Answer, r.OwnerWire, DnsRecordType.PTR, r.Ttl, r.Rdata);
+            else
+                writer.TryAddRecord(DnsSection.Answer, r.OwnerWire, r.Type, DnsClass.IN, r.Ttl, r.Rdata);
+        }
+
+        if (hasEdns) writer.TryAddOpt(1232, dnssecOk: edns.DnssecOk);
+        response.Length = writer.Complete();
+        response.Status = DnsQueryStatus.Local;
+        response.Handled = true;
     }
 
     private static string? NormalizeHostLabel(string rawName)
     {
-        string name = rawName.Trim().TrimEnd('.');
+        ReadOnlySpan<char> name = rawName.AsSpan().Trim().TrimEnd('.');
         if (name.EndsWith(".local", StringComparison.OrdinalIgnoreCase)) name = name[..^6];
         int dot = name.IndexOf('.');
         if (dot > 0) name = name[..dot];
         name = name.Trim();
         if (name.Length == 0) return null;
 
-        var sb = new StringBuilder(Math.Min(name.Length, 63));
+        Span<char> buf = stackalloc char[63];
+        int len = 0;
         bool lastDash = false;
-        foreach (char c in name)
+        for (int i = 0; i < name.Length && len < 63; i++)
         {
-            if (sb.Length >= 63) break;
+            char c = name[i];
             if (char.IsAsciiLetterOrDigit(c))
             {
-                sb.Append(char.ToLowerInvariant(c));
+                buf[len++] = char.ToLowerInvariant(c);
                 lastDash = false;
             }
-            else if ((c is '-' or '_' or ' ') && sb.Length > 0 && !lastDash)
+            else if ((c is '-' or '_' or ' ') && len > 0 && !lastDash)
             {
-                sb.Append('-');
+                buf[len++] = '-';
                 lastDash = true;
             }
         }
-        while (sb.Length > 0 && sb[^1] == '-') sb.Length--;
-        return sb.Length > 0 ? sb.ToString() : null;
+        while (len > 0 && buf[len - 1] == '-') len--;
+        return len > 0 ? new string(buf[..len]) : null;
     }
 
     private static string NormalizeDomain(string raw)

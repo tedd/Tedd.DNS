@@ -217,6 +217,7 @@ public sealed partial class ModularDnsServer
 
     private void ObserveDnsDiscoveryPacket(DnsDiscoveryProtocol protocol, NetEndPoint source, ReadOnlyMemory<byte> packet)
     {
+        if (_generation.DiscoveryChain.Length == 0) return;
         if (!DnsMessage.TryParse(packet.Span, out DnsMessage? message) || message is null) return;
         if (message.ResponseCode != DnsResponseCode.NoError) return;
 
@@ -257,6 +258,7 @@ public sealed partial class ModularDnsServer
 
     private void ObserveNetBiosMessage(NetEndPoint source, NetBiosMessage message)
     {
+        if (_generation.DiscoveryChain.Length == 0) return;
         NetBiosOpcode opcode = message.Header.Opcode;
         bool isAnnouncement = opcode is NetBiosOpcode.Registration or NetBiosOpcode.MultiHomedRegistration or NetBiosOpcode.Refresh or NetBiosOpcode.Release
             || (message.Header.IsResponse && opcode == NetBiosOpcode.Query && message.Header.ResponseCode == NetBiosResponseCode.NoError);

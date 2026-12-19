@@ -51,6 +51,8 @@ internal sealed class MySqlDialect : SqlDialect
     public override string MaintenanceDescription =>
         "Rebuilds and defragments all InnoDB tables, reclaims free space, and updates index statistics (OPTIMIZE TABLE).";
 
+    public override bool SupportsBinaryParameterSize => true;
+
     public override IReadOnlyList<string> Maintenance(IReadOnlyList<SqlTable> tables)
     {
         List<string> statements = new(tables.Count);

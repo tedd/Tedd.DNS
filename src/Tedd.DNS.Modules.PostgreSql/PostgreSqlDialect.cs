@@ -52,6 +52,8 @@ internal sealed class PostgreSqlDialect : SqlDialect
     public override string MaintenanceDescription =>
         "Reclaims dead rows and updates planner statistics (VACUUM ANALYZE), and rebuilds indexes (REINDEX TABLE) on all tables.";
 
+    public override bool SupportsBinaryParameterSize => true;
+
     public override IReadOnlyList<string> Maintenance(IReadOnlyList<SqlTable> tables)
     {
         List<string> statements = new(tables.Count * 2);

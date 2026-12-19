@@ -63,6 +63,8 @@ internal sealed class SqlServerDialect : SqlDialect
         return statements;
     }
 
+    public override bool SupportsBinaryParameterSize => true;
+
     public override string MaintenanceDescription =>
         "Rebuilds all tables and indexes with PAGE compression (ALTER INDEX ALL ... REBUILD) and updates query statistics (UPDATE STATISTICS).";
 
@@ -84,7 +86,7 @@ internal sealed class SqlServerDialect : SqlDialect
     {
         // A fixed size gives one cached plan for each statement, and not one for each text length.
         if (parameter.Value is string text) parameter.Size = text.Length <= 4000 ? 4000 : -1;
-        else if (parameter.Value is byte[] octets) parameter.Size = octets.Length <= 8000 ? 8000 : -1;
+        else if (parameter.Value is byte[] octets && parameter.Size <= 0) parameter.Size = octets.Length <= 8000 ? 8000 : -1;
     }
 
     // INSERT ... SELECT with ORDER BY is the form for which SQL Server assigns the identity values in the given order.

@@ -124,7 +124,11 @@ public sealed class DnssecValidator
             Combine(s, r);
         }
 
-        bool hasFinalAnswer = answers.Any(s => s.Type == question.Type || question.Type == DnsRecordType.ANY);
+        bool hasFinalAnswer = false;
+        for (int i = 0; i < answers.Count; i++)
+        {
+            if (answers[i].Type == question.Type || question.Type == DnsRecordType.ANY) { hasFinalAnswer = true; break; }
+        }
         if (!hasFinalAnswer)
         {
             // Negative response or a CNAME chain that ends without data: validate the denial records.
@@ -155,19 +159,31 @@ public sealed class DnssecValidator
     private static List<RecordSet> Group(List<DnsRecord> records)
     {
         var sets = new List<RecordSet>();
-        foreach (DnsRecord record in records)
+        for (int i = 0; i < records.Count; i++)
         {
+            DnsRecord record = records[i];
             if (record.Type == DnsRecordType.RRSIG) continue;
-            RecordSet? set = sets.Find(s => s.Type == record.Type && s.Name == record.Name);
+            RecordSet? set = FindSet(sets, record.Type, record.Name);
             if (set is null) sets.Add(set = new RecordSet { Name = record.Name, Type = record.Type });
             set.Records.Add(record);
         }
-        foreach (DnsRecord record in records)
+        for (int i = 0; i < records.Count; i++)
         {
+            DnsRecord record = records[i];
             if (record.Data is not RrsigRecordData rrsig) continue;
-            sets.Find(s => s.Type == rrsig.TypeCovered && s.Name == record.Name)?.Signatures.Add(rrsig);
+            FindSet(sets, rrsig.TypeCovered, record.Name)?.Signatures.Add(rrsig);
         }
         return sets;
+    }
+
+    private static RecordSet? FindSet(List<RecordSet> sets, DnsRecordType type, DnsName name)
+    {
+        for (int i = 0; i < sets.Count; i++)
+        {
+            RecordSet s = sets[i];
+            if (s.Type == type && s.Name == name) return s;
+        }
+        return null;
     }
 
     private async ValueTask<(DnssecStatus, string?)> ValidateSetAsync(RecordSet set, int depth, CancellationToken cancellationToken)
@@ -525,7 +541,12 @@ public sealed class DnssecValidator
             if (ds.Records.Length == 0) return new KeySet(DnssecStatus.Bogus, [], $"{zone} signs records but is not a signed delegation.", shortExpiry);
             dsRecords = ds.Records;
         }
-        if (!dsRecords.Any(d => Dnssec.IsSupported(d.Algorithm) && Dnssec.IsSupported(d.DigestType)))
+        bool anySupportedDs = false;
+        for (int i = 0; i < dsRecords.Length; i++)
+        {
+            if (Dnssec.IsSupported(dsRecords[i].Algorithm) && Dnssec.IsSupported(dsRecords[i].DigestType)) { anySupportedDs = true; break; }
+        }
+        if (!anySupportedDs)
             return new KeySet(DnssecStatus.Insecure, [], $"{zone} uses only unsupported DNSSEC algorithms.", shortExpiry);
 
         DnsMessage response;
@@ -537,22 +558,37 @@ public sealed class DnssecValidator
         {
             return new KeySet(DnssecStatus.Indeterminate, [], $"The DNSKEY query for {zone} failed: {e.Message}", shortExpiry);
         }
-        RecordSet? set = Group(response.Answers).Find(s => s.Type == DnsRecordType.DNSKEY && s.Name == zone);
+        RecordSet? set = FindSet(Group(response.Answers), DnsRecordType.DNSKEY, zone);
         if (set is null) return new KeySet(DnssecStatus.Bogus, [], $"{zone} has a DS record but no DNSKEY records.", shortExpiry);
 
-        DnsKeyRecordData[] keys = set.Records.Select(r => r.Data).OfType<DnsKeyRecordData>().ToArray();
+        int keyCount = 0;
+        for (int i = 0; i < set.Records.Count; i++)
+            if (set.Records[i].Data is DnsKeyRecordData) keyCount++;
+        DnsKeyRecordData[] keys = keyCount == 0 ? [] : new DnsKeyRecordData[keyCount];
+        int ki = 0;
+        for (int i = 0; i < set.Records.Count; i++)
+            if (set.Records[i].Data is DnsKeyRecordData k) keys[ki++] = k;
+
         string? failure = null;
         foreach (DnsKeyRecordData key in keys)
         {
             // The key must match a DS record, and it must sign the DNSKEY set.
-            if (!dsRecords.Any(ds => Dnssec.VerifyDs(ds, zone, key))) continue;
+            bool matchesDs = false;
+            for (int i = 0; i < dsRecords.Length; i++)
+            {
+                if (Dnssec.VerifyDs(dsRecords[i], zone, key)) { matchesDs = true; break; }
+            }
+            if (!matchesDs) continue;
             foreach (RrsigRecordData rrsig in set.Signatures)
             {
                 if (rrsig.KeyTag != key.KeyTag || rrsig.SignerName != zone) continue;
                 DnssecVerifyResult result = Dnssec.VerifyRecordSet(set.Records, rrsig, key, ValidationTime);
                 if (result == DnssecVerifyResult.Valid)
                 {
-                    uint ttl = Math.Min(set.Records.Min(r => r.Ttl), 3600);
+                    uint minTtl = uint.MaxValue;
+                    for (int i = 0; i < set.Records.Count; i++)
+                        if (set.Records[i].Ttl < minTtl) minTtl = set.Records[i].Ttl;
+                    uint ttl = Math.Min(minTtl, 3600);
                     return new KeySet(DnssecStatus.Secure, keys, null, Environment.TickCount64 + Math.Max(ttl, 30) * 1000L);
                 }
                 failure = $"The signature over the DNSKEY set of {zone} is not valid: {result}.";
@@ -575,20 +611,48 @@ public sealed class DnssecValidator
             return new DsSet(DnssecStatus.Indeterminate, [], false, $"The DS query for {name} failed: {e.Message}");
         }
 
-        RecordSet? dsSet = Group(response.Answers).Find(s => s.Type == DnsRecordType.DS && s.Name == name);
+        RecordSet? dsSet = FindSet(Group(response.Answers), DnsRecordType.DS, name);
         if (dsSet is not null)
         {
             (DnssecStatus s, string? r) = await ValidateSetAsync(dsSet, depth + 1, cancellationToken).ConfigureAwait(false);
-            return new DsSet(s, s == DnssecStatus.Secure ? dsSet.Records.Select(x => x.Data).OfType<DsRecordData>().ToArray() : [], true, r);
+            DsRecordData[] dsData = [];
+            if (s == DnssecStatus.Secure)
+            {
+                int dsCount = 0;
+                for (int i = 0; i < dsSet.Records.Count; i++)
+                    if (dsSet.Records[i].Data is DsRecordData) dsCount++;
+                if (dsCount > 0)
+                {
+                    dsData = new DsRecordData[dsCount];
+                    int di = 0;
+                    for (int i = 0; i < dsSet.Records.Count; i++)
+                        if (dsSet.Records[i].Data is DsRecordData d) dsData[di++] = d;
+                }
+            }
+            return new DsSet(s, dsData, true, r);
         }
 
         // No DS record. The authority section must prove that with signed NSEC or NSEC3 records.
         List<RecordSet> authority = Group(response.Authorities);
-        List<RecordSet> denial = authority.FindAll(s => s.Type is DnsRecordType.NSEC or DnsRecordType.NSEC3);
-        if (denial.Count == 0 || denial.All(s => s.Signatures.Count == 0))
+        var denial = new List<RecordSet>();
+        bool anySignedDenial = false;
+        RecordSet? soa = null;
+        for (int i = 0; i < authority.Count; i++)
+        {
+            RecordSet s = authority[i];
+            if (s.Type is DnsRecordType.NSEC or DnsRecordType.NSEC3)
+            {
+                denial.Add(s);
+                if (s.Signatures.Count > 0) anySignedDenial = true;
+            }
+            else if (soa is null && s.Type == DnsRecordType.SOA)
+            {
+                soa = s;
+            }
+        }
+        if (denial.Count == 0 || !anySignedDenial)
         {
             // An unsigned denial is acceptable only if the zone that answered is itself insecure.
-            RecordSet? soa = authority.Find(s => s.Type == DnsRecordType.SOA);
             DnsName apex = soa?.Name ?? name.GetParent();
             if (apex.IsRoot || apex == name) return new DsSet(DnssecStatus.Bogus, [], false, $"The absence of a DS record for {name} is not signed.");
             (DnssecStatus s, string? r) = await GetUnsignedStatusAsync(apex, depth + 1, cancellationToken).ConfigureAwait(false);
@@ -600,6 +664,7 @@ public sealed class DnssecValidator
             if (s != DnssecStatus.Secure) return new DsSet(s, [], false, r);
         }
 
+        Span<byte> hash = stackalloc byte[20];
         foreach (RecordSet set in denial)
         {
             foreach (DnsRecord record in set.Records)
@@ -614,7 +679,7 @@ public sealed class DnssecValidator
                 }
                 if (record.Data is Nsec3RecordData nsec3 && nsec3.HashAlgorithm == 1)
                 {
-                    byte[] hash = Dnssec.ComputeNsec3Hash(name, nsec3.Salt, nsec3.Iterations);
+                    Dnssec.ComputeNsec3Hash(name, nsec3.Salt, nsec3.Iterations, hash);
                     byte[] owner = Nsec3Owner(record.Name);
                     if (owner.AsSpan().SequenceEqual(hash))
                     {
@@ -665,6 +730,7 @@ public sealed class DnssecValidator
     /// <summary>Verifies that the validated NSEC or NSEC3 records deny the name (NXDOMAIN) or the type (no data).</summary>
     private static bool IsDenialProven(DnsName name, DnsRecordType type, bool nameError, List<RecordSet> authority)
     {
+        Span<byte> hash = stackalloc byte[20];
         foreach (RecordSet set in authority)
         {
             foreach (DnsRecord record in set.Records)
@@ -683,7 +749,7 @@ public sealed class DnssecValidator
                     DnsName candidate = name;
                     while (true)
                     {
-                        byte[] hash = Dnssec.ComputeNsec3Hash(candidate, nsec3.Salt, nsec3.Iterations);
+                        Dnssec.ComputeNsec3Hash(candidate, nsec3.Salt, nsec3.Iterations, hash);
                         if (owner.AsSpan().SequenceEqual(hash))
                         {
                             if (candidate == name && !nameError && !nsec3.Types.Contains(type) && !nsec3.Types.Contains(DnsRecordType.CNAME)) return true;

@@ -31,6 +31,15 @@ public static class Dnssec
         return (ushort)sum;
     }
 
+    /// <summary>The key tag of DNSKEY fields without serializing RDATA (RFC 4034 appendix B).</summary>
+    public static ushort ComputeKeyTag(ushort flags, byte protocol, DnssecAlgorithm algorithm, ReadOnlySpan<byte> publicKey)
+    {
+        uint sum = flags + ((uint)protocol << 8) + (byte)algorithm;
+        for (int i = 0; i < publicKey.Length; i++) sum += (i & 1) == 0 ? (uint)publicKey[i] << 8 : publicKey[i];
+        sum += (sum >> 16) & 0xFFFF;
+        return (ushort)sum;
+    }
+
     /// <summary>True if this platform can verify signatures of the algorithm. Ed25519 and Ed448 are not available in the .NET base class library.</summary>
     public static bool IsSupported(DnssecAlgorithm algorithm) => algorithm is DnssecAlgorithm.RsaSha1 or DnssecAlgorithm.RsaSha1Nsec3Sha1
         or DnssecAlgorithm.RsaSha256 or DnssecAlgorithm.RsaSha512 or DnssecAlgorithm.EcdsaP256Sha256 or DnssecAlgorithm.EcdsaP384Sha384;
@@ -41,17 +50,46 @@ public static class Dnssec
     /// <summary>The DS digest of a DNSKEY: hash(owner name in canonical form | DNSKEY RDATA).</summary>
     public static byte[] ComputeDsDigest(DnsName owner, DnsKeyRecordData key, DnssecDigestType digestType)
     {
-        byte[] rdata = key.ToArray();
-        byte[] input = new byte[owner.WireLength + rdata.Length];
-        DnsNameWire.ToLower(owner.Wire, input);
-        rdata.CopyTo(input, owner.WireLength);
-        return digestType switch
+        int digestLength = digestType switch
         {
-            DnssecDigestType.Sha1 => SHA1.HashData(input),
-            DnssecDigestType.Sha256 => SHA256.HashData(input),
-            DnssecDigestType.Sha384 => SHA384.HashData(input),
+            DnssecDigestType.Sha1 => SHA1.HashSizeInBytes,
+            DnssecDigestType.Sha256 => SHA256.HashSizeInBytes,
+            DnssecDigestType.Sha384 => SHA384.HashSizeInBytes,
             _ => throw new NotSupportedException($"DS digest type {(byte)digestType} is not supported."),
         };
+        byte[] result = new byte[digestLength];
+        ComputeDsDigest(owner, key, digestType, result);
+        return result;
+    }
+
+    private static int ComputeDsDigest(DnsName owner, DnsKeyRecordData key, DnssecDigestType digestType, Span<byte> destination)
+    {
+        byte[] publicKey = key.PublicKey;
+        int totalLength = owner.WireLength + 4 + publicKey.Length;
+        byte[]? rented = totalLength > 1024 ? ArrayPool<byte>.Shared.Rent(totalLength) : null;
+        try
+        {
+            Span<byte> input = rented is not null ? rented.AsSpan(0, totalLength) : stackalloc byte[totalLength];
+            DnsNameWire.ToLower(owner.Wire, input);
+            int pos = owner.WireLength;
+            ushort flags = key.Flags;
+            input[pos++] = (byte)(flags >> 8);
+            input[pos++] = (byte)flags;
+            input[pos++] = key.Protocol;
+            input[pos++] = (byte)key.Algorithm;
+            publicKey.CopyTo(input[pos..]);
+            return digestType switch
+            {
+                DnssecDigestType.Sha1 => SHA1.HashData(input, destination),
+                DnssecDigestType.Sha256 => SHA256.HashData(input, destination),
+                DnssecDigestType.Sha384 => SHA384.HashData(input, destination),
+                _ => throw new NotSupportedException($"DS digest type {(byte)digestType} is not supported."),
+            };
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     public static DsRecordData CreateDs(DnsName owner, DnsKeyRecordData key, DnssecDigestType digestType = DnssecDigestType.Sha256)
@@ -61,25 +99,34 @@ public static class Dnssec
     public static bool VerifyDs(DsRecordData ds, DnsName owner, DnsKeyRecordData key)
     {
         if (ds.Algorithm != key.Algorithm || ds.KeyTag != key.KeyTag || !IsSupported(ds.DigestType)) return false;
-        return CryptographicOperations.FixedTimeEquals(ComputeDsDigest(owner, key, ds.DigestType), ds.Digest);
+        Span<byte> digest = stackalloc byte[SHA384.HashSizeInBytes];
+        int written = ComputeDsDigest(owner, key, ds.DigestType, digest);
+        return CryptographicOperations.FixedTimeEquals(digest[..written], ds.Digest);
     }
 
     /// <summary>The NSEC3 hash of a name: iterated SHA-1 over the canonical name and the salt (RFC 5155 section 5).</summary>
     public static byte[] ComputeNsec3Hash(DnsName name, ReadOnlySpan<byte> salt, int iterations)
     {
+        byte[] result = new byte[SHA1.HashSizeInBytes];
+        ComputeNsec3Hash(name, salt, iterations, result);
+        return result;
+    }
+
+    /// <summary>Writes the 20-byte NSEC3 hash of a name into <paramref name="destination"/> without heap allocation.</summary>
+    public static void ComputeNsec3Hash(DnsName name, ReadOnlySpan<byte> salt, int iterations, Span<byte> destination)
+    {
         Span<byte> buffer = stackalloc byte[DnsName.MaxWireLength + 255];
         DnsNameWire.ToLower(name.Wire, buffer);
         int length = name.WireLength;
         salt.CopyTo(buffer[length..]);
-        Span<byte> hash = stackalloc byte[20];
+        Span<byte> hash = destination[..SHA1.HashSizeInBytes];
         SHA1.HashData(buffer[..(length + salt.Length)], hash);
         for (int i = 0; i < iterations; i++)
         {
             hash.CopyTo(buffer);
-            salt.CopyTo(buffer[20..]);
-            SHA1.HashData(buffer[..(20 + salt.Length)], hash);
+            salt.CopyTo(buffer[SHA1.HashSizeInBytes..]);
+            SHA1.HashData(buffer[..(SHA1.HashSizeInBytes + salt.Length)], hash);
         }
-        return hash.ToArray();
     }
 
     /// <summary>Types whose RDATA contains names that are folded to lower case in canonical form (RFC 4034 section 6.2, RFC 6840 section 5.1).</summary>
