@@ -58,8 +58,8 @@ else
     <div class="stack">
         <div class="grid grid-4">
             <StatTile Label="Total queries" Value="@data.Total.ToString("N0")" Note="@($"{data.UniqueClients:N0} clients · {data.UniqueDomains:N0} domains")" Icon="activity" Tone="tone-cached" />
-            <StatTile Label="Queries blocked" Value="@data.Blocked.ToString("N0")" Note="@(Settings.IsBlockingActive ? "Blocking is on" : "Blocking is off")" Icon="shield" Tone="tone-blocked" />
-            <StatTile Label="Percentage blocked" Value="@(data.BlockedPercent.ToString("0.0") + "%")" Note="@($"{data.Cached:N0} answers from the cache")" Icon="percent" Tone="tone-local" />
+            <StatTile Label="Percentage blocked" Value="@(data.BlockedPercent.ToString("0.0") + "%")" Note="@($"{data.Blocked:N0} queries blocked" + (Settings.IsBlockingActive ? "" : " · Blocking is off"))" Icon="shield" Tone="tone-blocked" />
+            <StatTile Label="Percentage from cache" Value="@(data.CachedPercent.ToString("0.0") + "%")" Note="@($"{data.Cached:N0} answers from the cache")" Icon="database" Tone="tone-local" />
             <StatTile Label="Domains on lists" Value="@listDomains.ToString("N0")" Note="@($"{listCount:N0} lists · {ruleCount:N0} rules")" Icon="file" Tone="tone-ok" />
         </div>
 

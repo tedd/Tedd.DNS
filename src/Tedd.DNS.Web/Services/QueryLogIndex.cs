@@ -35,6 +35,7 @@ public sealed record DashboardData(long Total, long Blocked, long Cached, long F
     IReadOnlyList<NameCount> QueryTypes, IReadOnlyList<NameCount> StatusCounts, double AverageMilliseconds)
 {
     public double BlockedPercent => Total == 0 ? 0 : Blocked * 100.0 / Total;
+    public double CachedPercent => Total == 0 ? 0 : Cached * 100.0 / Total;
 }
 
 /// <summary>The queries of one interval of the timeline.</summary>
