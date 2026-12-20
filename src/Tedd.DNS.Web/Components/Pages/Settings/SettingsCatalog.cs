@@ -32,7 +32,7 @@ public static class SettingsCatalog
         new(DnsConfigKeys.Certificate, "The TLS certificate with its private key (PKCS #12, base64).", "(created at the first start)", CertificatePage, "Certificate", Secret: true),
         new(DnsConfigKeys.CacheEnabled, "\"true\" or \"false\": the cache for the answers of the upstream servers.", "true", DnsPage, "DNS"),
         new(DnsConfigKeys.CacheMaxEntries, "The largest number of answers in the cache (16 or more).", "100000", DnsPage, "DNS"),
-        new(DnsConfigKeys.CacheStaleSeconds, "The grace period in seconds after an answer expires. The DNS server asks the upstream servers first, and sends the expired answer only if they fail. 0 removes answers at expiry.", "86400", DnsPage, "DNS"),
+        new(DnsConfigKeys.CacheStaleSeconds, "The grace period in seconds after an answer expires. The DNS server asks the upstream servers first, and sends the expired answer only if they fail. 0 removes answers at expiry.", DnsConfigKeys.DefaultCacheStaleSeconds.ToString(), DnsPage, "DNS"),
         new(DnsConfigKeys.CacheQuickReply, "\"true\" or \"false\": serve from grace cache. Send an answer that expired a short time ago from the cache at once and fetch a new answer in the background.", "false", DnsPage, "DNS"),
         new(DnsConfigKeys.CacheQuickReplySeconds, "With serve from grace cache: the longest time in seconds since expiry for an answer from the cache.", "3600", DnsPage, "DNS"),
         new(DnsConfigKeys.CacheRefreshAgeSeconds, "Refresh ahead of time: the age in seconds at which an answer that is not expired is sent from the cache and fetched again in the background, whatever its time to live. 0 is off.", DnsConfigKeys.DefaultCacheRefreshAgeSeconds.ToString(), DnsPage, "DNS"),

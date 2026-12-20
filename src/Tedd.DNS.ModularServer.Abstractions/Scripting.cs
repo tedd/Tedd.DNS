@@ -714,7 +714,8 @@ public static class DnsConfigKeys
     public const string CacheMaxEntries = "cache.maxEntries";
     /// <summary>
     /// The grace period in seconds after a cached response expires. A query for an expired response goes upstream first;
-    /// if the upstream servers fail, the stale response is the answer. Default 86400 (one day). 0 removes responses at expiry.
+    /// if the upstream servers fail, the stale response is the answer. Default <see cref="DefaultCacheStaleSeconds"/> (three days).
+    /// 0 removes responses at expiry.
     /// </summary>
     public const string CacheStaleSeconds = "cache.staleSeconds";
     /// <summary>"true" or "false" (default): quick reply. Answer from the cache at once and refresh the entry in the background.</summary>
@@ -825,6 +826,6 @@ public static class DnsConfigKeys
     public const string UpstreamModeParallel = "parallel";
     /// <summary>The default of <see cref="RecursionMinimiseLabels"/>: the root, the top-level domain, and the domain below it.</summary>
     public const int DefaultMinimiseLabels = 3;
-    /// <summary>The default of <see cref="CacheStaleSeconds"/>: one day.</summary>
-    public const long DefaultCacheStaleSeconds = 86_400;
+    /// <summary>The default of <see cref="CacheStaleSeconds"/>: three days.</summary>
+    public const long DefaultCacheStaleSeconds = 259_200;
 }

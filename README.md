@@ -195,7 +195,7 @@ your lists, and shows what happens. Its logic is a set of C# scripts that you ca
   servers in the upstream mode; scripts can use both ways in both modes.
 - **Cache & emergency mode.** Answers stay in pooled chunked memory for their TTL with three freshness controls:
   *Keep fresh* proactively refreshes cached answers in the last minute before expiry; *Refresh ahead* prefetches
-  frequently used names in the last 10% of their TTL; and *Grace cache* keeps expired answers (one day by default) to
+  frequently used names in the last 10% of their TTL; and *Grace cache* keeps expired answers (three days by default) to
   serve when upstreams fail or answer SERVFAIL (RFC 8767). *Emergency mode* preserves cached answers and delegations
   during extended upstream or internet outages. **Tools > Cache** (with a shortcut on the dashboard) flushes all answers
   or names matching a pattern such as `*.example.com` across every node of a cluster.

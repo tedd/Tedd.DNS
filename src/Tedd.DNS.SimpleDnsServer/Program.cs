@@ -50,7 +50,7 @@ if (configuration.GetValue("Cache:Enabled", true))
     cache = new CachingDnsClient(upstreamClient, new DnsCacheOptions
     {
         MaxEntries = configuration.GetValue("Cache:MaxEntries", 100_000),
-        StaleSeconds = configuration.GetValue("Cache:StaleSeconds", 86_400L),
+        StaleSeconds = configuration.GetValue("Cache:StaleSeconds", 259_200L),
         QuickReplyStaleSeconds = configuration.GetValue("Cache:QuickReply", false) ? configuration.GetValue("Cache:QuickReplySeconds", 3_600L) : 0,
         RefreshAgeSeconds = configuration.GetValue("Cache:RefreshAgeSeconds", 3_600L),
         KeepFreshCount = configuration.GetValue("Cache:KeepFreshCount", 1_000),
