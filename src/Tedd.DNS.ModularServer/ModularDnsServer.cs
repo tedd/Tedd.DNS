@@ -390,16 +390,14 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
 
         // A new value of the flush key is a request to flush; the value at start was handled before this server ran.
         string flush = _config.Get(DnsConfigKeys.CacheFlush, "");
-        if (_cacheFlush is not null && flush != _cacheFlush && flush.Length != 0)
+        if (_cacheFlush is null)
         {
-            string text = flush[(flush.IndexOf(' ') + 1)..];
-            if (DnsNamePattern.TryParse(text, out DnsNamePattern? pattern, out string? error))
-            {
-                int removed = FlushCache(pattern);
-                _logger.LogInformation("The response cache removed {Count} answers for the pattern '{Pattern}'.", removed, pattern.Text);
-            }
-            else _logger.LogWarning("The cache flush request '{Request}' is not valid: {Reason}", text, error);
+            // The caches are empty at the start, so the request removes nothing. The shared cache store can still have
+            // answers from before the request, of a server that did not read the request yet: they are not read.
+            if (DnsCacheFlushRequest.TryParse(flush, out DnsCacheFlushRequest stored))
+                _sharing?.AddFloor(stored.Pattern, Math.Min(stored.UnixMilliseconds, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), deleteRows: false);
         }
+        else if (flush != _cacheFlush && flush.Length != 0) HandleFlushRequest(flush, _cacheFlush);
         _cacheFlush = flush;
 
         if (startListeners && _options.StartListeners)
@@ -551,6 +549,44 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         // get the removed answers back.
         sharing?.RequestWrite();
         return removed;
+    }
+
+    /// <summary>Handles a new value of <see cref="DnsConfigKeys.CacheFlush"/>: a request to flush on each server of the cluster.</summary>
+    /// <param name="value">The new value.</param>
+    /// <param name="previous">The value that this server read before, or empty.</param>
+    private void HandleFlushRequest(string value, string previous)
+    {
+        DnsNamePattern? pattern;
+        long time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (DnsCacheFlushRequest.TryParse(value, out DnsCacheFlushRequest request))
+        {
+            pattern = request.Pattern;
+            // The clock of the server that made the request can be ahead: a time in the future is now.
+            time = Math.Min(time, request.UnixMilliseconds);
+            // The store has only the last request. A number that is not the next one shows a request that this server
+            // did not see: two requests between two looks at the store, or two at the same time. The names of that
+            // request are not known, so all answers are removed. The first request after no request, and after a
+            // request in the form of an earlier version, has the number 1.
+            long expected = DnsCacheFlushRequest.TryParse(previous, out DnsCacheFlushRequest last) ? last.Sequence + 1 : 1;
+            if (!pattern.MatchesAll && request.Sequence != expected)
+            {
+                _logger.LogInformation("The cache flush request has the number {Number}, and the next number is {Expected}: a request was not seen. All answers are removed.", request.Sequence, expected);
+                pattern = DnsNamePattern.All;
+            }
+        }
+        else
+        {
+            // The form of an earlier version: a unique value, a space, and the pattern.
+            string text = value[(value.IndexOf(' ') + 1)..];
+            if (!DnsNamePattern.TryParse(text, out pattern, out string? error))
+            {
+                _logger.LogWarning("The cache flush request '{Request}' is not valid: {Reason}", text, error);
+                return;
+            }
+        }
+        int removed = FlushCache(pattern);
+        _sharing?.AddFloor(pattern, time, deleteRows: true);
+        _logger.LogInformation("The response cache removed {Count} answers for the pattern '{Pattern}'.", removed, pattern.Text);
     }
 
     internal IDnsClient GetClient(string servers)

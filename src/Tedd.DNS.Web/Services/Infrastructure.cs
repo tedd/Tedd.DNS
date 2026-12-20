@@ -240,6 +240,20 @@ public sealed class SettingsService
         Changed?.Invoke();
     }
 
+    /// <summary>
+    /// Stores a request to remove the cached answers of a name pattern on each DNS server that uses the store
+    /// (<see cref="DnsConfigKeys.CacheFlush"/>). Each server handles it at its next look at the store.
+    /// </summary>
+    public async Task RequestCacheFlushAsync(Tedd.DNS.Client.DnsNamePattern pattern, CancellationToken cancellationToken = default)
+    {
+        await DnsCacheFlushRequest.WriteAsync(_io, pattern, cancellationToken);
+        FrozenDictionary<string, string> values = (await _io.GetConfigAsync(cancellationToken)).ToFrozenDictionary(StringComparer.Ordinal);
+        await _lock.WaitAsync(cancellationToken);
+        _values = values;
+        _lock.Release();
+        Changed?.Invoke();
+    }
+
     public Task SetAsync(string key, bool value, CancellationToken cancellationToken = default) => SetAsync(key, value ? "true" : "false", cancellationToken);
     public Task SetAsync(string key, long value, CancellationToken cancellationToken = default) => SetAsync(key, value.ToString(CultureInfo.InvariantCulture), cancellationToken);
 

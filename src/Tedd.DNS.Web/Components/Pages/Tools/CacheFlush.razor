@@ -106,7 +106,7 @@
             // The DNS server of this process flushes now, for the count. The stored request makes the other DNS servers
             // flush; this process reads it too, which removes the answers stored in the meantime.
             int? removed = Host.Server?.FlushCache(pattern);
-            await Settings.SetAsync(DnsConfigKeys.CacheFlush, $"{Guid.NewGuid():N} {pattern.Text}");
+            await Settings.RequestCacheFlushAsync(pattern);
             await Host.NotifyChangedAsync();
             string what = pattern.MatchesAll ? "all answers" : $"the answers for {pattern.Text}";
             Toasts.Show(removed is { } count

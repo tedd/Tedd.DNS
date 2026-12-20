@@ -114,4 +114,32 @@ public sealed class SettingsDefaultTests
         CollectionAssert.AreEqual(servers, SettingsDnsRules.SplitServers(SettingsCatalog.Find(DnsConfigKeys.Upstreams)!.Default));
         foreach (string server in servers) Assert.IsNull(SettingsDnsRules.ValidateServer(server), server);
     }
+
+    [TestMethod]
+    public async Task ACacheFlushRequest_GetsTheNextNumberOfTheStore_AndTheServiceHasTheNewValue()
+    {
+        (MemoryIoModule io, SettingsService settings) = await CreateAsync();
+        await using MemoryIoModule _ = io;
+        int changes = 0;
+        settings.Changed += () => changes++;
+
+        await settings.RequestCacheFlushAsync(Tedd.DNS.Client.DnsNamePattern.Parse("*.example.org"));
+        string first = (await io.GetConfigAsync())[DnsConfigKeys.CacheFlush];
+        Assert.IsTrue(DnsCacheFlushRequest.TryParse(first, out DnsCacheFlushRequest request));
+        Assert.AreEqual(1, request.Sequence);
+        Assert.AreEqual("*.example.org", request.Pattern.Text);
+        Assert.AreEqual(first, settings.Get(DnsConfigKeys.CacheFlush, ""));
+        Assert.AreEqual(1, changes);
+
+        // The same names again are a new request: each DNS server must flush again.
+        await settings.RequestCacheFlushAsync(Tedd.DNS.Client.DnsNamePattern.Parse("*.example.org"));
+        Assert.IsTrue(DnsCacheFlushRequest.TryParse((await io.GetConfigAsync())[DnsConfigKeys.CacheFlush], out request));
+        Assert.AreEqual(2, request.Sequence);
+
+        // A request of another web server, which this service did not read yet: the number comes from the store.
+        await io.SetConfigAsync(DnsConfigKeys.CacheFlush, new DnsCacheFlushRequest(9, 1_800_000_000_000, Tedd.DNS.Client.DnsNamePattern.All).ToConfigValue());
+        await settings.RequestCacheFlushAsync(Tedd.DNS.Client.DnsNamePattern.All);
+        Assert.IsTrue(DnsCacheFlushRequest.TryParse(settings.Get(DnsConfigKeys.CacheFlush, ""), out request));
+        Assert.AreEqual(10, request.Sequence);
+    }
 }

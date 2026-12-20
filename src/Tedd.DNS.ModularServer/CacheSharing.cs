@@ -36,7 +36,17 @@ internal sealed class CacheSharing : IAsyncDisposable
     /// <summary>The interval of the deletion of rows past their grace period, in milliseconds.</summary>
     private const long PurgeIntervalMilliseconds = 600_000;
 
-    private readonly record struct DeleteRequest(string Cache, ChunkedByteStore? Keys);
+    /// <summary>The most flush requests for a name pattern that are remembered for the read of the store.</summary>
+    private const int MaxPatternFloors = 64;
+
+    /// <summary>
+    /// A deletion in the store: all rows of a cache (<paramref name="Keys"/> and <paramref name="Pattern"/> null), the rows
+    /// of the keys, or the rows of all caches for the names of the pattern that were stored before a time.
+    /// </summary>
+    private readonly record struct DeleteRequest(string Cache, ChunkedByteStore? Keys, DnsNamePattern? Pattern = null, long Before = 0);
+
+    /// <summary>Responses for the names of the pattern that were stored before the time (Unix milliseconds) are not read.</summary>
+    private readonly record struct PatternFloor(DnsNamePattern Pattern, long Before);
 
     private readonly IDnsCacheStore _store;
     private readonly ILogger _logger;
@@ -46,6 +56,8 @@ internal sealed class CacheSharing : IAsyncDisposable
     private volatile FrozenDictionary<string, CachingDnsClient> _cachesSnapshot = FrozenDictionary<string, CachingDnsClient>.Empty;
     /// <summary>For each cache: responses stored before this time (Unix milliseconds) are not read, because a flush of all answers removed them.</summary>
     private readonly ConcurrentDictionary<string, long> _floors = new(StringComparer.Ordinal);
+    /// <summary>The flush requests for a name pattern, oldest first. A new array replaces it; a reader uses the array that it got.</summary>
+    private volatile PatternFloor[] _patternFloors = [];
     private readonly ConcurrentQueue<DeleteRequest> _deletes = new();
     private readonly SemaphoreSlim _ioLock = new(1, 1);
     private readonly SemaphoreSlim _signal = new(0, 1);
@@ -123,6 +135,46 @@ internal sealed class CacheSharing : IAsyncDisposable
         return removed;
     }
 
+    /// <summary>
+    /// Records a flush request of the cluster. The responses for the names of the pattern that were stored before the
+    /// time are not read from the store: a server that did not read the request yet can still write such a response,
+    /// and without this a removed answer comes back.
+    /// </summary>
+    /// <param name="pattern">The names of the request.</param>
+    /// <param name="before">The time of the request, in Unix milliseconds.</param>
+    /// <param name="deleteRows">
+    /// True to delete such rows from the store too. <see cref="Remove"/> deletes only the rows of the answers that this
+    /// server had in memory; a row that no server has in memory (the answer left the caches when they were full) stays
+    /// without this, and a server that starts reads it.
+    /// </param>
+    public void AddFloor(DnsNamePattern pattern, long before, bool deleteRows)
+    {
+        if (pattern.MatchesAll)
+        {
+            // Remove deleted all rows of each cache. The time of the request is the floor of a cache that is not in use here.
+            _floors.AddOrUpdate(Forward, before, (_, old) => Math.Max(old, before));
+            _floors.AddOrUpdate(Root, before, (_, old) => Math.Max(old, before));
+            _floors.AddOrUpdate(RootDnssec, before, (_, old) => Math.Max(old, before));
+            return;
+        }
+        lock (_lock)
+        {
+            var next = new List<PatternFloor>(_patternFloors.Length + 1);
+            foreach (PatternFloor floor in _patternFloors)
+            {
+                if (!string.Equals(floor.Pattern.Text, pattern.Text, StringComparison.Ordinal)) next.Add(floor);
+                else before = Math.Max(before, floor.Before);
+            }
+            next.Add(new PatternFloor(pattern, before));
+            // The rows of an old request are deleted long ago: only the last requests need a floor.
+            if (next.Count > MaxPatternFloors) next.RemoveRange(0, next.Count - MaxPatternFloors);
+            _patternFloors = [.. next];
+        }
+        if (!deleteRows) return;
+        _deletes.Enqueue(new DeleteRequest("", null, pattern, before));
+        RequestWrite();
+    }
+
     /// <summary>Starts the background writer.</summary>
     public void Start() => _loop ??= Task.Run(LoopAsync);
 
@@ -162,6 +214,9 @@ internal sealed class CacheSharing : IAsyncDisposable
         }
     }
 
+    /// <summary>Takes the signal of <see cref="RequestWrite"/> if it is set, as the writer does. For tests without a writer.</summary>
+    internal bool TakeSignalForTest() => _signal.Wait(0);
+
     /// <summary>
     /// Asks the writer to delete the rows past the grace period at its next write, which starts soon. Without this, a
     /// shorter grace period applies to the store only at the next deletion, up to 10 minutes later.
@@ -180,6 +235,13 @@ internal sealed class CacheSharing : IAsyncDisposable
         {
             while (_deletes.TryPeek(out DeleteRequest delete))
             {
+                if (delete.Pattern is not null)
+                {
+                    // A failure keeps the request for the next write.
+                    await DeleteMatchingRowsAsync(delete.Pattern, delete.Before, cancellationToken).ConfigureAwait(false);
+                    _deletes.TryDequeue(out _);
+                    continue;
+                }
                 if (delete.Keys is null)
                 {
                     await _store.DeleteCacheAsync(delete.Cache, null, cancellationToken).ConfigureAwait(false);
@@ -261,6 +323,54 @@ internal sealed class CacheSharing : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Deletes the rows of all caches for the names of a pattern that were stored before a time. The store has no search
+    /// by name (a key is binary), so this reads all rows. A flush for a pattern is a rare action of an administrator.
+    /// </summary>
+    private async Task DeleteMatchingRowsAsync(DnsNamePattern pattern, long before, CancellationToken cancellationToken)
+    {
+        var state = new ScanState(pattern, before);
+        try
+        {
+            long after = 0;
+            while (true)
+            {
+                state.LastVersion = after;
+                int count = await _store.ReadCacheAsync(after, state, static (s, cacheName, key, storedAt, expiresAt, response, version) =>
+                {
+                    if (version > s.LastVersion) s.LastVersion = version;
+                    if (storedAt < s.Before && CachingDnsClient.KeyMatches(key, s.Pattern)) s.KeysOf(cacheName).Add(key);
+                }, cancellationToken).ConfigureAwait(false);
+                if (count == 0 || state.LastVersion == after) break;
+                after = state.LastVersion;
+            }
+            // A row that another server wrote again during the read is in the list two times.
+            _deleteBatch.KeysAreUnique = false;
+            foreach ((string cache, ChunkedByteStore keys) in state.Keys)
+            {
+                while (keys.Count > 0)
+                {
+                    _deleteBatch.Fill(keys, WriteBatchSize);
+                    await _store.DeleteCacheBatchAsync(cache, _deleteBatch, cancellationToken).ConfigureAwait(false);
+                    int n = _deleteBatch.Count;
+                    for (int i = 0; i < n; i++)
+                    {
+                        ChunkHandle handle = _deleteBatch.GetHandle(i);
+                        // A row that waits from a failed write must not bring a removed response back.
+                        _pending.Remove(cache, keys.GetSpan(handle), compact: false);
+                        keys.Remove(handle);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _deleteBatch.Reset();
+            _pending.CompactIfNeeded();
+            foreach (ChunkedByteStore keys in state.Keys.Values) keys.Dispose();
+        }
+    }
+
     /// <summary>Reads the rows that changed since the last read and adds the newer responses to the caches.</summary>
     /// <returns>The number of added responses.</returns>
     public async Task<int> ReadAsync(CancellationToken cancellationToken)
@@ -270,6 +380,7 @@ internal sealed class CacheSharing : IAsyncDisposable
         {
             ReadState state = _readState;
             state.Caches = _cachesSnapshot;
+            state.PatternFloors = _patternFloors;
             state.Added = 0;
             // The module can return the delta in parts; each part ends with a whole version.
             while (true)
@@ -281,6 +392,8 @@ internal sealed class CacheSharing : IAsyncDisposable
                     if (version > s.LastVersion) s.LastVersion = version;
                     if (!s.Caches.TryGetValue(cacheName, out CachingDnsClient? cache)) return;
                     if (s.Floors.TryGetValue(cacheName, out long floor) && storedAt < floor) return;
+                    foreach (PatternFloor flushed in s.PatternFloors)
+                        if (storedAt < flushed.Before && CachingDnsClient.KeyMatches(key, flushed.Pattern)) return;
                     if (cache.Import(key, response, storedAt, expiresAt)) s.Added++;
                 }, cancellationToken).ConfigureAwait(false);
                 if (count == 0) break;
@@ -327,8 +440,25 @@ internal sealed class CacheSharing : IAsyncDisposable
     {
         public FrozenDictionary<string, CachingDnsClient> Caches = FrozenDictionary<string, CachingDnsClient>.Empty;
         public readonly ConcurrentDictionary<string, long> Floors = floors;
+        public PatternFloor[] PatternFloors = [];
         public long LastVersion;
         public int Added;
+    }
+
+    /// <summary>The state of one read of all rows for <see cref="DeleteMatchingRowsAsync"/>: the keys to delete, for each cache.</summary>
+    private sealed class ScanState(DnsNamePattern pattern, long before)
+    {
+        public readonly DnsNamePattern Pattern = pattern;
+        public readonly long Before = before;
+        public readonly Dictionary<string, ChunkedByteStore> Keys = new(StringComparer.Ordinal);
+        public long LastVersion;
+
+        public ChunkedByteStore KeysOf(string cache)
+        {
+            if (!Keys.TryGetValue(cache, out ChunkedByteStore? keys))
+                Keys[cache] = keys = new ChunkedByteStore(chunkSize: 64 * 1024, maxPooledChunks: 2, synchronized: false);
+            return keys;
+        }
     }
 
     /// <summary>Reusable zero-copy key batch over a <see cref="ChunkedByteStore"/> for <see cref="IDnsCacheStore.DeleteCacheBatchAsync"/>.</summary>
@@ -339,7 +469,8 @@ internal sealed class CacheSharing : IAsyncDisposable
         private int _count;
 
         public int Count => _count;
-        public bool KeysAreUnique => true;
+        /// <summary>True, until a caller with a list that can have a key two times sets it to false. <see cref="Reset"/> sets it to true again.</summary>
+        public bool KeysAreUnique { get; set; } = true;
 
         public void Fill(ChunkedByteStore store, int maxCount)
         {
@@ -364,6 +495,7 @@ internal sealed class CacheSharing : IAsyncDisposable
         {
             _store = null;
             _count = 0;
+            KeysAreUnique = true;
         }
     }
 
