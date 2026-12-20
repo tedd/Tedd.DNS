@@ -529,6 +529,9 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         removed += _root?.Flush(pattern, sharing) ?? 0;
         foreach (IDnsClient client in _clients.Values)
             if (client is CachingDnsClient cache) removed += cache.Remove(pattern);
+        // The rows leave the store now, not after the write delay: a server that starts or reads in that time must not
+        // get the removed answers back.
+        sharing?.RequestWrite();
         return removed;
     }
 
@@ -546,6 +549,11 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         }, (Text: trimmed, Mode: mode, Options: _forwardCache is not null ? _cacheOptions : null, Emergency: _emergency, Traffic: _traffic));
     }
 
+    /// <summary>The time between two writes of the changed responses to the shared cache store (<see cref="DnsConfigKeys.CacheShareWriteSeconds"/>).</summary>
+    internal TimeSpan SharedCacheWriteInterval =>
+        TimeSpan.FromSeconds(Math.Clamp(_config.GetInt32(DnsConfigKeys.CacheShareWriteSeconds, DnsConfigKeys.DefaultCacheShareWriteSeconds), 1, 86_400));
+    private TimeSpan _sharedCacheWriteInterval;
+
     /// <summary>
     /// Starts or stops the shared cache (<see cref="DnsConfigKeys.CacheShare"/>) and gives it the current caches. The
     /// caches of the upstream servers that scripts choose are not shared.
@@ -560,11 +568,14 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         }
         CacheSharing? sharing = _sharing;
         bool created = sharing is null;
-        sharing ??= new CacheSharing((IDnsCacheStore)Io, _logger,
-            () => TimeSpan.FromSeconds(Math.Clamp(_config.GetInt32(DnsConfigKeys.CacheShareWriteSeconds, 10), 1, 86_400)));
+        sharing ??= new CacheSharing((IDnsCacheStore)Io, _logger, () => SharedCacheWriteInterval);
         sharing.Attach(CacheSharing.Forward, _forwardCache);
         sharing.Attach(CacheSharing.Root, _root?.Plain as CachingDnsClient);
         sharing.Attach(CacheSharing.RootDnssec, _root?.Secure as CachingDnsClient);
+        // A new delay starts with a write: the writer does not finish a wait of the old length first.
+        TimeSpan writeInterval = SharedCacheWriteInterval;
+        if (!created && writeInterval != _sharedCacheWriteInterval) sharing.RequestWrite();
+        _sharedCacheWriteInterval = writeInterval;
         if (!created) return;
         _sharing = sharing;
         // At start, StartAsync loads the cache before the listeners open. A server that runs loads it in the background.

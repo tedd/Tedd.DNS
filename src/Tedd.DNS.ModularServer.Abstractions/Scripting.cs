@@ -755,7 +755,11 @@ public static class DnsConfigKeys
     /// servers of a cluster share it. Only for a storage module that has a shared cache store (the database modules).
     /// </summary>
     public const string CacheShare = "cache.share";
-    /// <summary>The delay in seconds between two writes of the changed responses to the storage module. Default 10.</summary>
+    /// <summary>
+    /// The delay in seconds between two writes of the changed responses to the storage module. Default
+    /// <see cref="DefaultCacheShareWriteSeconds"/> (five minutes). A flush of the cache, a change of this delay, and a stop
+    /// of the server write at once.
+    /// </summary>
     public const string CacheShareWriteSeconds = "cache.shareWriteSeconds";
     /// <summary>
     /// A request to flush the response caches: a unique value, a space, and a name pattern ("*" for all answers; see
@@ -842,6 +846,8 @@ public static class DnsConfigKeys
     public const string DefaultUpstreamMode = UpstreamModeParallel;
     /// <summary>The default of <see cref="RecursionMinimiseLabels"/>: the root, the top-level domain, and the domain below it.</summary>
     public const int DefaultMinimiseLabels = 3;
+    /// <summary>The default of <see cref="CacheShareWriteSeconds"/>: five minutes.</summary>
+    public const int DefaultCacheShareWriteSeconds = 300;
     /// <summary>The default of <see cref="CacheStaleSeconds"/>: three days.</summary>
     public const long DefaultCacheStaleSeconds = 259_200;
 }

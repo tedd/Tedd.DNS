@@ -320,7 +320,7 @@
         @if (cacheShare.IsOn && Host.Io is IDnsCacheStore)
         {
             <SettingsRow Name="Write delay" For="cache-share-write" Key="@DnsConfigKeys.CacheShareWriteSeconds" Error="@cacheShareWrite.Error"
-                         Help="The time between two writes of the changed answers to the database. A longer delay gives fewer, larger writes; the other servers get the answers later.">
+                         Help="The time between two writes of the changed answers to the database. A longer delay gives fewer, larger writes; the other servers get the answers later, and a server that stops without a clean shutdown loses the answers of this time. A cache flush and a stop of the server write at once.">
                 <div class="settings-inline">
                     <input id="cache-share-write" class="input @(cacheShareWrite.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="cacheShareWrite.Value" @bind:event="oninput" />
                     <span class="settings-unit">@DnsDuration.Hint(1, 86_400)</span>
@@ -674,7 +674,7 @@
         cacheKeepFresh = engineDraft.Number(DnsConfigKeys.CacheKeepFreshCount, DnsConfigKeys.DefaultCacheKeepFreshCount);
         cacheRefreshAge = engineDraft.Duration(DnsConfigKeys.CacheRefreshAgeSeconds, DnsConfigKeys.DefaultCacheRefreshAgeSeconds);
         cacheShare = engineDraft.ServerSwitch(DnsConfigKeys.CacheShare, true);
-        cacheShareWrite = engineDraft.Duration(DnsConfigKeys.CacheShareWriteSeconds, 10);
+        cacheShareWrite = engineDraft.Duration(DnsConfigKeys.CacheShareWriteSeconds, DnsConfigKeys.DefaultCacheShareWriteSeconds);
         unhandled = engineDraft.Add(DnsConfigKeys.Unhandled, raw => raw?.Trim().ToLowerInvariant() switch { "servfail" => "servfail", "drop" => "drop", _ => "refused" });
         syncSeconds = engineDraft.Duration(DnsConfigKeys.SyncSeconds, 60);
         emergencyDraft = NewDraft();

@@ -120,6 +120,47 @@ public sealed class CacheSharingTests
         Assert.AreEqual(0, await RowCountAsync(io));
     }
 
+    /// <summary>Waits until the store has the number of rows, at most 10 seconds: much less than the write delay of five minutes.</summary>
+    private static async Task<int> RowCountSoonAsync(MemoryIoModule io, int expected)
+    {
+        long end = Environment.TickCount64 + 10_000;
+        int count;
+        while ((count = await RowCountAsync(io)) != expected && Environment.TickCount64 < end) await Task.Delay(20);
+        return count;
+    }
+
+    [TestMethod]
+    public async Task Flush_WritesToTheStoreAtOnce_NotAfterTheWriteDelay()
+    {
+        await using var upstream = new Upstream();
+        MemoryIoModule io = await StoreAsync(upstream);
+        await using ModularDnsServer server = await StartAsync(io);
+        Assert.AreEqual(TimeSpan.FromMinutes(5), server.SharedCacheWriteInterval);
+        foreach (string name in new[] { "a.example.org", "b.example.org", "other.test" }) await AskAsync(server, name);
+        await server.WriteSharedCacheAsync();
+        Assert.AreEqual(3, await RowCountAsync(io));
+
+        Assert.AreEqual(2, server.FlushCache(DnsNamePattern.Parse("*.example.org")));
+        Assert.AreEqual(1, await RowCountSoonAsync(io, 1), "The writer deletes the rows of a pattern without a wait.");
+
+        Assert.AreEqual(1, server.FlushCache(DnsNamePattern.All));
+        Assert.AreEqual(0, await RowCountSoonAsync(io, 0), "The writer deletes all rows without a wait.");
+    }
+
+    [TestMethod]
+    public async Task ANewWriteDelay_StartsWithAWrite()
+    {
+        await using var upstream = new Upstream();
+        MemoryIoModule io = await StoreAsync(upstream);
+        await using ModularDnsServer server = await StartAsync(io);
+        await AskAsync(server, "a.example.org");
+        Assert.AreEqual(0, await RowCountAsync(io));
+
+        await io.SetConfigAsync(DnsConfigKeys.CacheShareWriteSeconds, "3600");
+        await server.PollAsync();
+        Assert.AreEqual(1, await RowCountSoonAsync(io, 1), "The writer does not finish the wait of the old delay first.");
+    }
+
     [TestMethod]
     public async Task NewUpstreamServers_DeleteTheRowsOfTheOldCache()
     {

@@ -48,6 +48,19 @@ public sealed class DefaultSettingsTests
     }
 
     [TestMethod]
+    public async Task AnEmptyStore_WritesTheSharedCacheEachFiveMinutes()
+    {
+        var io = new MemoryIoModule();
+        await using ModularDnsServer server = await StartAsync(io);
+        Assert.IsTrue(server.IsCacheShared, "The store of the test has a shared cache store.");
+        Assert.AreEqual(TimeSpan.FromMinutes(5), server.SharedCacheWriteInterval);
+
+        await io.SetConfigAsync(DnsConfigKeys.CacheShareWriteSeconds, "30");
+        await server.PollAsync();
+        Assert.AreEqual(TimeSpan.FromSeconds(30), server.SharedCacheWriteInterval);
+    }
+
+    [TestMethod]
     public async Task AnEmptyStore_ResolvesFromTheRootServers_WithEmergencyModeAtLevelOne()
     {
         var io = new MemoryIoModule();
