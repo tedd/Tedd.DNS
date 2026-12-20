@@ -260,6 +260,37 @@ public sealed class CacheStaleTests
     }
 
     [TestMethod]
+    public async Task KeepFresh_ARefreshIsNotAUse_SoAnEntryWithoutRequestsLeavesTheMostUsedSet()
+    {
+        var clock = new ManualClock();
+        var upstream = new FakeUpstream { Ttl = 300 };
+        await using var cache = new CachingDnsClient(upstream, new DnsCacheOptions { KeepFreshCount = 10 }, true, clock);
+
+        // One question to the upstream server, then four answers from the cache: four uses.
+        for (int i = 0; i < 5; i++) await QueryAsync(cache);
+        Assert.AreEqual(1, upstream.Calls);
+
+        // No request comes after this. A refresh adds nothing to the use count and halves it: 4, 2, 1.
+        clock.Advance(TimeSpan.FromSeconds(275));
+        Assert.AreEqual(1, cache.RefreshPopular(), "Four uses: among the most used.");
+        await WaitForAsync(() => cache.Refreshes == 1);
+
+        clock.Advance(TimeSpan.FromSeconds(275));
+        Assert.AreEqual(1, cache.RefreshPopular(), "Two uses after the first refresh: still among the most used.");
+        await WaitForAsync(() => cache.Refreshes == 2);
+
+        clock.Advance(TimeSpan.FromSeconds(275));
+        Assert.AreEqual(0, cache.RefreshPopular(), "One use after the second refresh: the two refreshes were not uses.");
+        Assert.AreEqual(3, upstream.Calls, "The first question and two refreshes.");
+
+        // An answer to a request is a use: the entry is among the most used again.
+        await QueryAsync(cache);
+        Assert.AreEqual(3, upstream.Calls, "The answer came from the cache.");
+        Assert.AreEqual(1, cache.RefreshPopular());
+        await WaitForAsync(() => cache.Refreshes == 3);
+    }
+
+    [TestMethod]
     public async Task KeepFresh_RefreshesTheEntryOfAnEdnsQuery_UnderTheSameKey()
     {
         var clock = new ManualClock();
