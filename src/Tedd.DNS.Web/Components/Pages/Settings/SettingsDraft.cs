@@ -91,6 +91,20 @@ public sealed class SettingsField
     }
 
     /// <summary>
+    /// Checks that the value is a count ("100000", "125k", "10m") in a range, and writes it in its short form ("125k").
+    /// </summary>
+    public bool RequireCount(long minimum, long maximum)
+    {
+        if (!DnsCount.TryParse(Value, out long count) || count < minimum || count > maximum)
+        {
+            Error = string.Create(CultureInfo.InvariantCulture, $"Enter a whole number from {minimum} to {maximum}, for example 100000, 125k or 10m (k is thousand, m is million).");
+            return false;
+        }
+        Value = DnsCount.Format(count);
+        return true;
+    }
+
+    /// <summary>
     /// Checks that the value is a duration ("90", "5m", "1h 30m", "2d") in a range of the stored unit (seconds, or days for
     /// a field of days), and writes it in its short form ("1h 30m").
     /// </summary>
@@ -155,6 +169,21 @@ public sealed class SettingsDraft(SettingsService settings)
     /// <summary>A whole number. A stored text that is not a number gives the default, as the readers of the store do.</summary>
     public SettingsField Number(string key, long defaultValue) =>
         Add(key, raw => (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long number) ? number : defaultValue).ToString(CultureInfo.InvariantCulture));
+
+    /// <summary>
+    /// A count. The store keeps the whole number; the form shows and takes text such as "125k" or "10m". The key must be a
+    /// key of a count (<see cref="DnsCount.IsCountKey"/>), so that the server reads a stored text in the same way.
+    /// Validate with <see cref="SettingsField.RequireCount"/>.
+    /// </summary>
+    public SettingsField Count(string key, long defaultValue)
+    {
+        if (!DnsCount.IsCountKey(key)) throw new ArgumentException($"The key '{key}' is not a key of a count.", nameof(key));
+        string Read(string? raw) => DnsCount.Format(DnsDuration.TryParseConfigValue(key, raw, out long number) ? number : defaultValue);
+        static string Write(string value) => DnsCount.TryParse(value, out long count) ? count.ToString(CultureInfo.InvariantCulture) : value;
+        var field = new SettingsField(key, Read, Raw(key), Write);
+        _fields.Add(field);
+        return field;
+    }
 
     /// <summary>
     /// A duration. The store keeps a whole number of <paramref name="unitSeconds"/> (1: seconds, 86400: days); the form shows

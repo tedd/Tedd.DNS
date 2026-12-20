@@ -60,7 +60,10 @@ public sealed class McpAdminWriteTools(McpData data, ScriptService scripts, IDns
     private static string? Validate(string key, string value)
     {
         static bool IsBool(string v) => v.Trim().ToLowerInvariant() is "true" or "false" or "1" or "0" or "on" or "off" or "yes" or "no";
-        string? Range(long min, long max) => long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long n) && n >= min && n <= max ? null : $"{key} must be a whole number from {min} to {max}.";
+        // A key of a count also takes the short form ("125k", "10m"); SetSetting stores the number.
+        string? Range(long min, long max) =>
+            (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long n) || (DnsCount.IsCountKey(key) && DnsCount.TryParse(value, out n))) && n >= min && n <= max
+                ? null : $"{key} must be a whole number from {min} to {max}.";
         switch (key)
         {
             case DnsConfigKeys.Upstreams:
@@ -132,6 +135,8 @@ public sealed class McpAdminWriteTools(McpData data, ScriptService scripts, IDns
         if (WhyNotSettable(key) is { } reason) throw new McpException(reason);
         value = value?.Trim();
         if (!string.IsNullOrEmpty(value) && Validate(key, value) is { } error) throw new McpException(error);
+        // The store keeps a count as a whole number: all readers, and the scripts, then get the same value.
+        if (DnsCount.IsCountKey(key) && DnsCount.TryParse(value, out long count)) value = count.ToString(CultureInfo.InvariantCulture);
         string? old = settings.Current.GetValueOrDefault(key);
         await settings.SetAsync(key, value, cancellationToken);
         await host.NotifyChangedAsync(cancellationToken);

@@ -19,7 +19,8 @@ internal sealed class ServerConfig(IDnsIoModule io) : IDnsScriptConfig
 
     public string Get(string key, string defaultValue) => _values.TryGetValue(key, out string? value) && !string.IsNullOrWhiteSpace(value) ? value : defaultValue;
 
-    // A key of a duration ("...Seconds", "...Ttl", "...Days") also accepts text such as "1h 30m" (DnsDuration).
+    // A key of a duration ("...Seconds", "...Ttl", "...Days") also accepts text such as "1h 30m" (DnsDuration), and a key of
+    // a count ("...Entries", "...Count") text such as "125k" (DnsCount).
     public int GetInt32(string key, int defaultValue) =>
         _values.TryGetValue(key, out string? value) && DnsDuration.TryParseConfigValue(key, value, out long result) && result is >= int.MinValue and <= int.MaxValue ? (int)result : defaultValue;
 

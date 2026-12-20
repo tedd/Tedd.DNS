@@ -109,7 +109,8 @@ public static class DnsDuration
 
     /// <summary>
     /// Reads a configuration value: a whole number, or for a key whose name ends in "Seconds" or "Ttl" (a duration in
-    /// seconds) or "Days" (a duration in whole days) a duration as text. Other keys accept only a whole number.
+    /// seconds) or "Days" (a duration in whole days) a duration as text, or for a key whose name ends in "Entries" or
+    /// "Count" a count as text (<see cref="DnsCount"/>: "125k", "10m"). Other keys accept only a whole number.
     /// </summary>
     public static bool TryParseConfigValue(string key, string? text, out long value)
     {
@@ -123,6 +124,7 @@ public static class DnsDuration
             value = seconds / Day;
             return true;
         }
+        if (DnsCount.IsCountKey(key)) return DnsCount.TryParse(text, out value);
         return false;
     }
 

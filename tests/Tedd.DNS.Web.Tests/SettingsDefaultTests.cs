@@ -44,6 +44,51 @@ public sealed class SettingsDefaultTests
     }
 
     [TestMethod]
+    public async Task TheCacheSize_ShowsAndTakesAShortCount_AndStoresTheNumber()
+    {
+        (MemoryIoModule io, SettingsService settings) = await CreateAsync();
+        await using MemoryIoModule _ = io;
+        var draft = new SettingsDraft(settings);
+        SettingsField size = draft.Count(DnsConfigKeys.CacheMaxEntries, DnsConfigKeys.DefaultCacheMaxEntries);
+        SettingsField keepFresh = draft.Count(DnsConfigKeys.CacheKeepFreshCount, DnsConfigKeys.DefaultCacheKeepFreshCount);
+        Assert.AreEqual("100k", size.Value, "An empty store: 100000 answers.");
+        Assert.AreEqual("1000", keepFresh.Value, "A count below 10000 shows its digits.");
+        Assert.IsFalse(draft.IsDirty);
+
+        foreach ((string text, string shown, string stored) in new[]
+        {
+            ("125k", "125k", "125000"), ("10m", "10m", "10000000"), ("10M", "10m", "10000000"), ("250000", "250k", "250000"),
+            ("1.5m", "1500k", "1500000"), ("100 000", "100k", "100000"), ("123456", "123456", "123456"), ("2g", "2g", "2000000000"),
+        })
+        {
+            size.Value = text;
+            Assert.IsTrue(size.RequireCount(16, int.MaxValue), text + ": " + size.Error);
+            Assert.AreEqual(shown, size.Value);
+            await draft.SaveAsync();
+            Assert.AreEqual(stored, settings.Current[DnsConfigKeys.CacheMaxEntries], text);
+            Assert.AreEqual(shown, size.Value, "The field shows the short form after the save.");
+            Assert.IsFalse(draft.IsDirty);
+        }
+
+        foreach (string text in new[] { "", "12x", "k", "1.5", "0.0001k", "-5", "15", "3g", "1k 5", "5m 30s" })
+        {
+            size.Value = text;
+            Assert.IsFalse(size.RequireCount(16, int.MaxValue), "'" + text + "' is not a count from 16 to 2147483647.");
+            Assert.IsNotNull(size.Error);
+            size.Error = null;
+        }
+    }
+
+    [TestMethod]
+    public void TheCatalog_ShowsTheCacheAsOn_With100000Answers_And1000DomainsKeptFresh()
+    {
+        Assert.AreEqual("true", SettingsCatalog.Find(DnsConfigKeys.CacheEnabled)!.Default);
+        Assert.AreEqual("100000", SettingsCatalog.Find(DnsConfigKeys.CacheMaxEntries)!.Default);
+        Assert.AreEqual("1000", SettingsCatalog.Find(DnsConfigKeys.CacheKeepFreshCount)!.Default);
+        Assert.AreEqual("300 (5m)", SettingsCatalog.Find(DnsConfigKeys.CacheShareWriteSeconds)!.Default, "The catalog adds the short form of a duration.");
+    }
+
+    [TestMethod]
     public void TheCatalog_ShowsServeStaleAsOn()
     {
         Assert.AreEqual("true", SettingsCatalog.Find(DnsConfigKeys.CacheQuickReply)!.Default);

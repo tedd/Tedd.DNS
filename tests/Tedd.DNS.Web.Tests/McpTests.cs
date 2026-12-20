@@ -219,6 +219,30 @@ public sealed class McpTests
     }
 
     [TestMethod]
+    public async Task ACountSettingTakesTheShortForm_AndStoresTheNumber()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        McpAdminWriteTools tools = CreateWriteTools(host);
+
+        await tools.SetSetting(DnsConfigKeys.CacheMaxEntries, "125k", CancellationToken.None);
+        Assert.AreEqual("125000", host.Settings.Current[DnsConfigKeys.CacheMaxEntries]);
+        await tools.SetSetting(DnsConfigKeys.CacheMaxEntries, "10m", CancellationToken.None);
+        Assert.AreEqual("10000000", host.Settings.Current[DnsConfigKeys.CacheMaxEntries], "For a count, m is million.");
+        await tools.SetSetting(DnsConfigKeys.CacheMaxEntries, "250000", CancellationToken.None);
+        Assert.AreEqual("250000", host.Settings.Current[DnsConfigKeys.CacheMaxEntries]);
+        await tools.SetSetting(DnsConfigKeys.CacheKeepFreshCount, "2k", CancellationToken.None);
+        Assert.AreEqual("2000", host.Settings.Current[DnsConfigKeys.CacheKeepFreshCount]);
+
+        // Below the minimum of 16, and text that is not a count.
+        await Assert.ThrowsExactlyAsync<McpException>(() => tools.SetSetting(DnsConfigKeys.CacheMaxEntries, "0.01k", CancellationToken.None));
+        await Assert.ThrowsExactlyAsync<McpException>(() => tools.SetSetting(DnsConfigKeys.CacheMaxEntries, "12x", CancellationToken.None));
+        await Assert.ThrowsExactlyAsync<McpException>(() => tools.SetSetting(DnsConfigKeys.CacheMaxEntries, "3g", CancellationToken.None));
+        Assert.AreEqual("250000", host.Settings.Current[DnsConfigKeys.CacheMaxEntries]);
+        // A key of a duration does not take a count.
+        await Assert.ThrowsExactlyAsync<McpException>(() => tools.SetSetting(DnsConfigKeys.SyncSeconds, "1k", CancellationToken.None));
+    }
+
+    [TestMethod]
     public async Task ABuiltInScriptIsTakenOverAndReleased()
     {
         await using WebTestHost host = await WebTestHost.StartAsync();

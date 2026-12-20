@@ -600,7 +600,7 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     /// <summary>Reads the cache settings into <paramref name="options"/>.</summary>
     private void ApplyCacheOptions(DnsCacheOptions options)
     {
-        options.MaxEntries = Math.Max(16, _config.GetInt32(DnsConfigKeys.CacheMaxEntries, 100_000));
+        options.MaxEntries = Math.Max(16, _config.GetInt32(DnsConfigKeys.CacheMaxEntries, DnsConfigKeys.DefaultCacheMaxEntries));
         options.StaleSeconds = Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheStaleSeconds, DnsConfigKeys.DefaultCacheStaleSeconds));
         // Serve stale: without its own window, each expired response that the grace period keeps is the answer at once.
         bool quickReply = _config.GetBoolean(DnsConfigKeys.CacheQuickReply, DnsConfigKeys.DefaultCacheQuickReply);

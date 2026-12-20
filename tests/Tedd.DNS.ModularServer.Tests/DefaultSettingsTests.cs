@@ -48,6 +48,33 @@ public sealed class DefaultSettingsTests
     }
 
     [TestMethod]
+    public async Task AnEmptyStore_HasTheAnswerCacheOn_With100000Answers_And1000DomainsKeptFresh()
+    {
+        var io = new MemoryIoModule();
+        await using ModularDnsServer server = await StartAsync(io);
+        CachingDnsClient[] caches = [.. server.ActiveCaches()];
+        Assert.AreNotEqual(0, caches.Length, "The answer cache is on.");
+        DnsCacheOptions options = caches[0].Options;
+        Assert.AreEqual(100_000, options.MaxEntries);
+        Assert.AreEqual(1_000, options.KeepFreshCount);
+
+        // A count as text in the store, for example from the page of all settings, is read as the number.
+        await io.SetConfigAsync(DnsConfigKeys.CacheMaxEntries, "125k");
+        await io.SetConfigAsync(DnsConfigKeys.CacheKeepFreshCount, "2k");
+        await server.PollAsync();
+        Assert.AreEqual(125_000, options.MaxEntries);
+        Assert.AreEqual(2_000, options.KeepFreshCount);
+
+        await io.SetConfigAsync(DnsConfigKeys.CacheMaxEntries, "10m");
+        await server.PollAsync();
+        Assert.AreEqual(10_000_000, options.MaxEntries, "For a count, m is million.");
+
+        await io.SetConfigAsync(DnsConfigKeys.CacheMaxEntries, "250000");
+        await server.PollAsync();
+        Assert.AreEqual(250_000, options.MaxEntries);
+    }
+
+    [TestMethod]
     public async Task AnEmptyStore_WritesTheSharedCacheEachFiveMinutes()
     {
         var io = new MemoryIoModule();

@@ -712,7 +712,10 @@ public static class DnsConfigKeys
     public const string Certificate = "server.certificate";
     /// <summary>"true" (default) or "false": the response cache of <see cref="IDnsScriptHost.Client"/>.</summary>
     public const string CacheEnabled = "cache.enabled";
-    /// <summary>The maximum number of cached responses. Default 100000.</summary>
+    /// <summary>
+    /// The maximum number of cached responses, 16 or more. Default <see cref="DefaultCacheMaxEntries"/>. A count as text
+    /// is also read (<see cref="DnsCount"/>: "125k", "10m").
+    /// </summary>
     public const string CacheMaxEntries = "cache.maxEntries";
     /// <summary>
     /// The grace period in seconds after a cached response expires: the response stays in the cache for this time. With
@@ -846,6 +849,8 @@ public static class DnsConfigKeys
     public const string DefaultUpstreamMode = UpstreamModeParallel;
     /// <summary>The default of <see cref="RecursionMinimiseLabels"/>: the root, the top-level domain, and the domain below it.</summary>
     public const int DefaultMinimiseLabels = 3;
+    /// <summary>The default of <see cref="CacheMaxEntries"/>: 100000 responses.</summary>
+    public const int DefaultCacheMaxEntries = 100_000;
     /// <summary>The default of <see cref="CacheShareWriteSeconds"/>: five minutes.</summary>
     public const int DefaultCacheShareWriteSeconds = 300;
     /// <summary>The default of <see cref="CacheStaleSeconds"/>: three days.</summary>
