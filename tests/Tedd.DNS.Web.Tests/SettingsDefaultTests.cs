@@ -142,4 +142,22 @@ public sealed class SettingsDefaultTests
         Assert.IsTrue(DnsCacheFlushRequest.TryParse(settings.Get(DnsConfigKeys.CacheFlush, ""), out request));
         Assert.AreEqual(10, request.Sequence);
     }
+
+    [TestMethod]
+    public void EachKeyOfTheDnsPage_NamesASectionThatThePageHas()
+    {
+        // An address that is no section opens the first section, so a wrong address in the catalog would send the user to the wrong place without an error.
+        var withKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (SettingsKeyInfo info in SettingsCatalog.All)
+        {
+            if (!info.Page.StartsWith("settings/dns", StringComparison.Ordinal)) continue;
+            CollectionAssert.Contains(DnsSettings.SectionAddresses.ToList(), info.Page, info.Key);
+            StringAssert.StartsWith(info.PageName, "DNS · ", info.Key);
+            withKeys.Add(info.Page);
+        }
+        CollectionAssert.AreEquivalent(DnsSettings.SectionAddresses.ToList(), withKeys.ToList(), "Each section edits one key or more.");
+        Assert.AreEqual("settings/dns/cache", SettingsCatalog.Find(DnsConfigKeys.CacheMaxEntries)!.Page);
+        Assert.AreEqual("settings/dns", SettingsCatalog.Find(DnsConfigKeys.Resolution)!.Page);
+        Assert.AreEqual("settings/dns/upstream", SettingsCatalog.Find(DnsConfigKeys.Upstreams)!.Page);
+    }
 }

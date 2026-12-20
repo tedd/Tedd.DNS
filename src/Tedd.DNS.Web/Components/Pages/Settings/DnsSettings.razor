@@ -1,4 +1,4 @@
-@page "/settings/dns"
+@page "/settings/dns/{Section?}"
 @attribute [Authorize(Policy = AppRoles.Admin)]
 @inherits SettingsPageBase
 @using Microsoft.AspNetCore.Server.Kestrel.Core
@@ -7,10 +7,30 @@
 @inject DnsServerHost Host
 @inject SettingsSystemInfo SystemInfo
 
-<SettingsPage Title="DNS" Icon="globe" Lead="Where this server sends the questions that it cannot answer itself, which domains go to other servers, and the limits that protect the server.">
+<SettingsPage Title="DNS" Icon="globe" Lead="The DNS server in six sections: how it finds the answers, the upstream servers, its answer cache, emergency mode, the rate limit, and DNS over HTTPS. Each card saves its own changes.">
+    <nav class="tabs settings-tabs" aria-label="Sections of the DNS settings">
+        @foreach ((string slug, string title, bool dirty) in Sections)
+        {
+            <a class="tab @(section == slug ? "active" : "")" href="@SectionHref(slug)" aria-current="@(section == slug ? "page" : null)">
+                @title
+                @if (dirty)
+                {
+                    <span class="status-dot warn" title="This section has changes that are not saved." aria-label="Changes are not saved"></span>
+                }
+            </a>
+        }
+    </nav>
+    @if (section is SectionResolution or SectionUpstream)
+    {
     <SettingsScriptNotice Script="forward" Effect="No question goes to the upstream servers, and the conditional forwarding has no effect, until the script is on again." />
+    }
+    @if (section == SectionLimit)
+    {
     <SettingsScriptNotice Script="ratelimit" Effect="The rate limit has no effect until the script is on again." />
+    }
 
+    @if (section == SectionResolution)
+    {
     <SettingsCard Title="Resolution" Icon="globe" Sub="How this server finds the answers for names on the internet: from upstream resolvers, or itself from the root servers."
                   Dirty="resolutionDraft.IsDirty" Busy="Busy" ChangedElsewhere="resolutionDraft.ChangedElsewhere" OnSave="SaveResolutionAsync" OnDiscard="() => Discard(resolutionDraft)">
         <SettingsRow Name="Resolution mode" Key="@DnsConfigKeys.Resolution"
@@ -35,7 +55,7 @@
         <SettingsRow Name="Root servers" For="dns-root-new" Key="@DnsConfigKeys.RootServers" Error="@rootServers.Error">
             <HelpContent>
                 The servers where the resolution of each name starts. They give the servers of the top-level domains, which give the servers of the domains, and so on.
-                Each step has a cache with the settings of the answer cache below, so a later question for the same domain starts at the closest known step.
+                Each step has a cache with the settings of the answer cache (section Cache and server), so a later question for the same domain starts at the closest known step.
                 Forms: <code>198.41.0.4</code>, <code>[2001:503:ba3e::2:30]</code>, <code>192.0.2.1:5353</code>. Change the list only for a private root (for example in a closed network) or for tests.
             </HelpContent>
             <ChildContent>
@@ -113,11 +133,14 @@
         </SettingsAdvanced>
     </SettingsCard>
 
+    }
+    @if (section == SectionUpstream)
+    {
     <SettingsCard Title="Upstream DNS servers" Icon="server" Sub="The resolvers that answer the questions for names on the internet."
                   Dirty="upstreamDraft.IsDirty" Busy="Busy" ChangedElsewhere="upstreamDraft.ChangedElsewhere" OnSave="SaveUpstreamsAsync" OnDiscard="() => Discard(upstreamDraft)">
         @if (resolution.Stored == DnsConfigKeys.ResolutionRecursive)
         {
-            <div class="alert" style="margin-bottom:.8rem"><Icon Name="info" /><span>The resolution mode is "from the root servers". The upstream servers answer only for scripts that ask them (Host.ForwardClient), and for conditional forwarding rules that name them.</span></div>
+            <div class="alert" style="margin-bottom:.8rem"><Icon Name="info" /><span>The resolution mode (section <a href="settings/dns">Resolution</a>) is "from the root servers". The upstream servers answer only for scripts that ask them (Host.ForwardClient), and for conditional forwarding rules that name them.</span></div>
         }
         <div class="settings-note">
             <p>
@@ -270,6 +293,9 @@
         </div>
     </SettingsCard>
 
+    }
+    @if (section == SectionLimit)
+    {
     <SettingsCard Title="Rate limit" Icon="zap" Sub="Refuse the requests of a client that sends too many."
                   Dirty="limitDraft.IsDirty" Busy="Busy" ChangedElsewhere="limitDraft.ChangedElsewhere" OnSave="SaveLimitAsync" OnDiscard="() => Discard(limitDraft)">
         <SettingsRow Name="Requests for each client" For="limit-count" Key="@UiConfigKeys.RateLimitCount" Error="@limitCount.Error"
@@ -291,6 +317,9 @@
         </SettingsRow>
     </SettingsCard>
 
+    }
+    @if (section == SectionCache)
+    {
     <SettingsCard Title="Cache and server" Icon="database" Sub="The memory for answers, and options of the DNS server itself."
                   Dirty="engineDraft.IsDirty" Busy="Busy" ChangedElsewhere="engineDraft.ChangedElsewhere" OnSave="SaveEngineAsync" OnDiscard="() => Discard(engineDraft)">
         <SettingsRow Name="Answer cache" Key="@DnsConfigKeys.CacheEnabled"
@@ -381,6 +410,9 @@
         </SettingsAdvanced>
     </SettingsCard>
 
+    }
+    @if (section == SectionEmergency)
+    {
     <SettingsCard Title="Emergency mode" Icon="alert" Sub="Keep answering names on the internet when the servers of a top-level domain or of a domain cannot be reached, for example during an attack on them or a break in the internet infrastructure."
                   Dirty="emergencyDraft.IsDirty" Busy="Busy" ChangedElsewhere="emergencyDraft.ChangedElsewhere" OnSave="SaveEmergencyAsync" OnDiscard="() => Discard(emergencyDraft)">
         <div class="alert" style="margin-bottom:.8rem">
@@ -412,7 +444,7 @@
                                 <span class="settings-option-text" style="display:block">@text</span>
                                 @if (unavailable)
                                 {
-                                    <span class="settings-option-text" style="display:block"><strong>Not available with forwarding.</strong> Turn off forwarding to use this level: select &quot;From the root servers&quot; in the card Resolution.</span>
+                                    <span class="settings-option-text" style="display:block"><strong>Not available with forwarding.</strong> Turn off forwarding to use this level: select &quot;From the root servers&quot; in the section <a href="settings/dns">Resolution</a>.</span>
                                 }
                             </span>
                         </label>
@@ -458,6 +490,9 @@
         }
     </SettingsCard>
 
+    }
+    @if (section == SectionDoh)
+    {
     <SettingsCard Title="DNS over HTTPS" Icon="lock" Sub="Encrypted DNS (RFC 8484) for browsers, phones and computers, at the path /dns-query, with the certificate of the page Certificate."
                   Dirty="dohDraft.IsDirty" Busy="Busy" ChangedElsewhere="dohDraft.ChangedElsewhere" OnSave="SaveDohAsync" OnDiscard="() => Discard(dohDraft)">
         <Head>
@@ -556,6 +591,7 @@
             }
         </ChildContent>
     </SettingsCard>
+    }
 </SettingsPage>
 
 @if (homeOpen)
@@ -591,9 +627,41 @@
 }
 
 @code {
+    /// <summary>The section of the page to show: the last part of the address. No value, or a value that is no section, is the first section.</summary>
+    [Parameter] public string? Section { get; set; }
+
+    private const string SectionResolution = "", SectionUpstream = "upstream", SectionCache = "cache", SectionEmergency = "emergency", SectionLimit = "rate-limit", SectionDoh = "doh";
+    private string section = SectionResolution;
+
+    /// <summary>
+    /// The sections in the order of the tabs. The page is one component for all sections, so the edits of a section stay
+    /// when the user opens another one; the mark on a tab shows that its section has edits that are not saved.
+    /// </summary>
+    private (string Slug, string Title, bool Dirty)[] Sections =>
+    [
+        (SectionResolution, "Resolution", resolutionDraft.IsDirty),
+        (SectionUpstream, "Upstream servers", upstreamDraft.IsDirty || forwardDraft.IsDirty),
+        (SectionCache, "Cache and server", engineDraft.IsDirty),
+        (SectionEmergency, "Emergency mode", emergencyDraft.IsDirty),
+        (SectionLimit, "Rate limit", limitDraft.IsDirty),
+        (SectionDoh, "DNS over HTTPS", dohDraft.IsDirty),
+    ];
+
+    private static string SectionHref(string slug) => slug.Length == 0 ? "settings/dns" : "settings/dns/" + slug;
+
+    /// <summary>The address of each section, relative to the base address of the application. The catalog of the keys names one of them as the page of each key that this page edits.</summary>
+    public static IReadOnlyList<string> SectionAddresses { get; } =
+        [SectionHref(SectionResolution), SectionHref(SectionUpstream), SectionHref(SectionCache), SectionHref(SectionEmergency), SectionHref(SectionLimit), SectionHref(SectionDoh)];
+
+    protected override void OnParametersSet()
+    {
+        string requested = Section?.Trim().ToLowerInvariant() ?? "";
+        section = requested is SectionUpstream or SectionCache or SectionEmergency or SectionLimit or SectionDoh ? requested : SectionResolution;
+    }
+
     private static readonly (string Value, string Title, string Text)[] ResolutionOptions =
     [
-        (DnsConfigKeys.ResolutionForward, "Upstream servers", "Send each question to the upstream servers below. They resolve the name and see all questions. Emergency mode then has only the level All."),
+        (DnsConfigKeys.ResolutionForward, "Upstream servers", "Send each question to the upstream servers of the section Upstream servers. They resolve the name and see all questions. Emergency mode then has only the level All."),
         (DnsConfigKeys.ResolutionRecursive, "From the root servers (default)", "Resolve each name itself: ask a root server, then the servers of the top-level domain, then those of the domain. No upstream resolver sees the questions; the first question for a domain is slower."),
     ];
 
@@ -1034,7 +1102,7 @@
         emergencyDraft.ClearErrors();
         if (emergencyEnabled.IsOn && Forwarding && emergencyLevel.Value != DnsConfigKeys.EmergencyLevelAll)
         {
-            emergencyLevel.Error = "Levels 1 and 2 need the resolution from the root servers. Turn off forwarding in the card Resolution first, or select All.";
+            emergencyLevel.Error = "Levels 1 and 2 need the resolution from the root servers. Turn off forwarding in the section Resolution first, or select All.";
             return;
         }
         await SaveAsync(emergencyDraft, !emergencyEnabled.IsOn ? "Emergency mode is off. The emergency cache is empty."

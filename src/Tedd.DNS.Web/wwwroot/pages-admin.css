@@ -3,6 +3,9 @@
 /* ---------- Settings pages (Components/Pages/Settings, Components/Shared/Settings*.razor) ---------- */
 .settings-page { max-width: 1080px; }
 .settings-page.wide { max-width: none; }
+/* The sections of a long settings page: tabs below the page header. The stack gives the space below them. */
+.settings-tabs { margin-bottom: 0; flex-wrap: wrap; overflow-x: visible; }
+.settings-tabs .tab { display: inline-flex; align-items: center; gap: .45rem; white-space: nowrap; }
 .settings-header { align-items: flex-start; }
 .settings-title { display: flex; gap: .9rem; align-items: flex-start; min-width: 0; }
 .settings-icon { width: 2.7rem; height: 2.7rem; padding: .62rem; border-radius: 11px; color: var(--accent); background: var(--accent-soft); flex: none; }

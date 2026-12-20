@@ -489,7 +489,7 @@ Do not use port 5353: multicast DNS owns it.
 
 ### DNS over HTTPS
 
-The card **DNS over HTTPS** on the page **Settings > DNS** turns it on and off, and sets its addresses and HTTP
+The section **DNS over HTTPS** of the page **Settings > DNS** turns it on and off, and sets its addresses and HTTP
 versions. It answers at the path `/dns-query` with the certificate of the store. A failure (for example, a port in
 use) stops DNS over HTTPS only; the other listeners stay open.
 

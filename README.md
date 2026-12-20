@@ -219,7 +219,7 @@ your lists, and shows what happens. Its logic is a set of C# scripts that you ca
   See [Connect an AI assistant](#connect-an-ai-assistant-mcp).
 - **Protocols.** UDP, TCP, DNS over TLS, and DNS over HTTPS (path `/dns-query`) over HTTP/1.1, HTTP/2, and HTTP/3
   (QUIC), with a certificate that the server creates or that you import. You turn DNS over HTTPS on, and select its
-  addresses and HTTP versions, on the card **DNS over HTTPS** of **Settings > DNS**.
+  addresses and HTTP versions, in the section **DNS over HTTPS** of **Settings > DNS**.
 - **Users.** Administrators and users, sign-in with password, authenticator app, passkey, Google, or Microsoft Entra ID.
   A user can be restricted to the data of given client addresses.
 - **Storage modules & maintenance.** All configuration and data go through one module: SQLite (default), files, SQL Server,
