@@ -229,6 +229,37 @@ public sealed class CachingDnsClient : IDnsClient
             }
         }
 
+        /// <summary>
+        /// Makes the hash table smaller after many removals: the smallest table that is at most half full, so that the
+        /// next inserts do not make it grow at once. A table never becomes smaller in another way.
+        /// </summary>
+        /// <returns>True if the table changed.</returns>
+        public bool ShrinkBuckets()
+        {
+            if (Buckets.Length == 0) return false;
+            if (Count == 0)
+            {
+                Buckets = [];
+                return true;
+            }
+            // The table grows at 70 % (InsertBucket): half of that is the load after a shrink.
+            int capacity = 16;
+            while ((long)Count * 20 >= (long)capacity * 7) capacity *= 2;
+            if (capacity >= Buckets.Length) return false;
+            var next = new Bucket[capacity];
+            int mask = capacity - 1;
+            for (int i = 0; i < Buckets.Length; i++)
+            {
+                uint h = Buckets[i].Hash;
+                if (h == 0) continue;
+                int idx = (int)h & mask;
+                while (next[idx].Hash != 0) idx = (idx + 1) & mask;
+                next[idx] = Buckets[i];
+            }
+            Buckets = next;
+            return true;
+        }
+
         public void CompactIfNeeded()
         {
             long blobAlloc = Blobs.AllocatedBytes;
@@ -1442,6 +1473,130 @@ public sealed class CachingDnsClient : IDnsClient
 
     /// <summary>Removes the entries past their grace period now. A periodic removal also runs as responses are stored.</summary>
     public void RemoveExpired() => RemovePastRetention(Now);
+
+    /// <summary>
+    /// Applies the limits of <see cref="Options"/> now, for a limit that became lower. Without this call a lower limit
+    /// applies only when a later response is stored, and the memory of the removed entries stays in use. The call:
+    /// removes the entries past their grace period; removes entries until the cache has at most
+    /// <see cref="DnsCacheOptions.MaxEntries"/>, the same share from each part of the hash space, expired entries first;
+    /// then makes the hash tables smaller and moves the entries that stay into as few chunks as possible, so that the
+    /// other chunks go back to the pool and to the runtime.
+    /// </summary>
+    /// <remarks>
+    /// The number of shards and the size of a chunk are set when the cache is made, from the limit at that time; this
+    /// call does not change them. A cache with a much larger limit than at its start works, with more entries in each
+    /// shard; a cache with a much smaller limit keeps at least one chunk of the old size for each shard in use.
+    /// </remarks>
+    /// <returns>
+    /// False if another removal was in progress, so that this call did nothing: call it again. True in all other cases.
+    /// </returns>
+    public bool Trim()
+    {
+        if (Interlocked.Exchange(ref _evicting, 1) != 0) return false;
+        try
+        {
+            long now = Now;
+            RemovePastRetention(now);
+            EvictEvenly(Math.Max(1, _options.MaxEntries), now);
+            foreach (Shard shard in _shards)
+            {
+                lock (shard.Lock)
+                {
+                    if (shard.Buckets.Length == 0) continue;
+                    shard.ShrinkBuckets();
+                    if (shard.Count == 0)
+                    {
+                        shard.ClearAndRelease();
+                        continue;
+                    }
+                    shard.Blobs.Compact();
+                    shard.Blobs.TrimExcess();
+                }
+            }
+            return true;
+        }
+        finally
+        {
+            Volatile.Write(ref _evicting, 0);
+        }
+    }
+
+    /// <summary>
+    /// Removes entries until the cache has at most <paramref name="limit"/>: from each shard the same share, expired
+    /// entries first. The hash spreads the names over the shards, so no group of names loses all its answers, as the
+    /// removal in shard order of <see cref="Evict"/> would do for a large step.
+    /// </summary>
+    private void EvictEvenly(int limit, long now)
+    {
+        int count = Volatile.Read(ref _entryCount);
+        if (count <= limit) return;
+        double keep = (double)limit / count;
+        DnsTrafficMetrics? metrics = Metrics;
+        foreach (Shard shard in _shards)
+        {
+            lock (shard.Lock)
+            {
+                // Rounded down: the sum over the shards is at most the limit.
+                int target = (int)(shard.Count * keep);
+                int removed = 0;
+                for (int pass = 0; pass < 2 && shard.Count > target; pass++)
+                {
+                    int i = 0;
+                    while (i < shard.Buckets.Length && shard.Count > target)
+                    {
+                        if (shard.Buckets[i].Hash == 0 || (pass == 0 && now < ReadMetaRef(shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot)).ExpiresAt))
+                        {
+                            i++;
+                            continue;
+                        }
+                        // The removal moves a later entry to this index, or leaves it empty: the index does not advance.
+                        shard.RemoveEntryAt(i);
+                        removed++;
+                        if (pass == 0) metrics?.CountExpired();
+                        else metrics?.CountEvicted();
+                    }
+                }
+                if (removed > 0) Interlocked.Add(ref _entryCount, -removed);
+            }
+        }
+    }
+
+    /// <summary>The slots of all hash tables: the entries, and the room for more. For tests and diagnosis.</summary>
+    public long HashTableCapacity
+    {
+        get
+        {
+            long total = 0;
+            foreach (Shard shard in _shards) total += Volatile.Read(ref shard.Buckets).Length;
+            return total;
+        }
+    }
+
+    /// <summary>The bytes of the chunks that hold the entries, with the bytes of removed entries that are not reclaimed yet. For tests and diagnosis.</summary>
+    public long AllocatedBytes
+    {
+        get
+        {
+            long total = 0;
+            foreach (Shard shard in _shards) total += shard.Blobs.AllocatedBytes;
+            return total;
+        }
+    }
+
+    /// <summary>
+    /// True if the question name of a cache key matches the pattern. The key is one that <see cref="TakeChanges"/>,
+    /// <see cref="Remove{TState}"/>, or a cache store gives, of a cache without partitions.
+    /// </summary>
+    [SkipLocalsInit]
+    public static bool KeyMatches(ReadOnlySpan<byte> key, DnsNamePattern pattern)
+    {
+        ArgumentNullException.ThrowIfNull(pattern);
+        if (pattern.MatchesAll) return true;
+        // The key ends with the type, the class, and one octet of flags.
+        int nameLength = key.Length - 5;
+        Span<char> text = stackalloc char[DnsNameWire.MaxPresentationLength];
+        return nameLength >= 0 && DnsNameWire.TryFormat(key[..nameLength], text, out int written, false) && pattern.IsMatch(text[..written]);
+    }
 
     private readonly struct ExpiredCandidate(uint hash, ChunkHandle handle)
     {
