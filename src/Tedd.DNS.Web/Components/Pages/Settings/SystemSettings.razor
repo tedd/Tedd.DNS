@@ -557,7 +557,7 @@
 
     private static string Number(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
 
-    private static string Percent(long part, long total) => total == 0 ? "–" : (part * 100.0 / total).ToString("0.#", CultureInfo.InvariantCulture) + " %";
+    private static string Percent(long part, long total) => total <= 0 ? "–" : DataDisplay.PercentText(part, total) + " %";
 
     private static bool IsOn(string value) => bool.TryParse(value, out bool on) && on;
 

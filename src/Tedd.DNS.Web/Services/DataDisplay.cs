@@ -130,5 +130,17 @@ public static class DataDisplay
     private static bool IsAny(IPAddress address) => address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any);
 
     /// <summary>A share as a percentage with one decimal, "0%" for an empty total.</summary>
-    public static string Percent(long part, long total) => total <= 0 ? "0%" : (part * 100.0 / total).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + "%";
+    public static string Percent(long part, long total) => total <= 0 ? "0%" : PercentText(part, total) + "%";
+
+    /// <summary>
+    /// The number of a share as a percentage with one decimal. The rounding does not hide a remainder: a share that is
+    /// not the full total shows at most "99.9", and a share that is not zero shows at least "0.1".
+    /// </summary>
+    public static string PercentText(long part, long total)
+    {
+        double percent = Math.Round(part * 100.0 / total, 1, MidpointRounding.AwayFromZero);
+        if (part < total && percent >= 100) percent = 99.9;
+        else if (part > 0 && percent <= 0) percent = 0.1;
+        return percent.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+    }
 }

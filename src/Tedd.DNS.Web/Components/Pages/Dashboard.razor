@@ -100,7 +100,14 @@ else
                 </div>
             </section>
             <section class="card">
-                <div class="card-head"><h2>Server</h2></div>
+                <div class="card-head">
+                    <h2>Server</h2>
+                    @* The counters below are of this process. The tiles and charts above are of all servers on the store. *@
+                    @if (statistics is not null && Host.Server is { } node)
+                    {
+                        <span class="card-sub" title="Requests and cache: this server only, from its start. The tiles and charts above: all servers that use this store, in the selected time range.">Node @node.NodeName only, since its start</span>
+                    }
+                </div>
                 <div class="card-body">
                     @if (statistics is { } s)
                     {
@@ -112,7 +119,7 @@ else
                             <dt>Cache</dt>
                             <dd>@s.CacheEntries.ToString("N0") entries · @CacheRatio(s) hits<AuthorizeView Policy="@AppRoles.Admin"> · <a href="tools/cache">Flush</a></AuthorizeView></dd>
                             <dt>Average answer</dt>
-                            <dd>@data.AverageMilliseconds.ToString("0.0") ms</dd>
+                            <dd>@data.AverageMilliseconds.ToString("0.0") ms <span class="muted">· all servers, @(hours == 1 ? "1 hour" : hours + " hours")</span></dd>
                             <dt>Script errors</dt>
                             <dd>
                                 @if (s.ScriptErrors == 0)
@@ -247,7 +254,7 @@ else
         _ => "var(--muted)",
     };
 
-    private static string CacheRatio(ModularServerStatistics s) => s.CacheHits + s.CacheMisses == 0 ? "0%" : (s.CacheHits * 100.0 / (s.CacheHits + s.CacheMisses)).ToString("0") + "%";
+    private static string CacheRatio(ModularServerStatistics s) => DataDisplay.Percent(s.CacheHits, s.CacheHits + s.CacheMisses);
 
     public void Dispose()
     {
