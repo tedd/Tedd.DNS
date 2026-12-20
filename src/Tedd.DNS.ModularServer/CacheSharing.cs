@@ -185,7 +185,8 @@ internal sealed class CacheSharing : IAsyncDisposable
         {
             try
             {
-                await _signal.WaitAsync(_writeInterval(), stop).ConfigureAwait(false);
+                // The interval has no upper limit, and a shorter value applies during a long wait.
+                await LongWait.WaitAsync(_signal, _writeInterval, stop).ConfigureAwait(false);
                 await WriteAsync(stop).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)

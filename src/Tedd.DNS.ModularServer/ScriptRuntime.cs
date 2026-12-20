@@ -156,6 +156,8 @@ internal sealed class ScriptTimer : IDnsScriptTimer
     private volatile bool _running;
     private volatile bool _disposed;
     private long _count;
+    /// <summary>The time of the next call (<see cref="Environment.TickCount64"/>).</summary>
+    private long _dueAt;
 
     public ScriptTimer(ModularDnsServer server, LoadedScript script, string name, TimeSpan interval)
     {
@@ -191,11 +193,24 @@ internal sealed class ScriptTimer : IDnsScriptTimer
         if (!_disposed) _timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     }
 
+    /// <summary>Starts the wait for the next call, one interval from now.</summary>
     private void Arm()
+    {
+        // The largest TimeSpan has 9.2e14 ms, so the sum fits.
+        Volatile.Write(ref _dueAt, Environment.TickCount64 + (long)Math.Ceiling(_interval.TotalMilliseconds));
+        ArmStep();
+    }
+
+    /// <summary>
+    /// Arms the timer for the time that is left, at most the longest time of one timer call (the runtime throws for more
+    /// than 49.7 days). An interval of any length is therefore possible: the wait continues in <see cref="RunAsync"/>.
+    /// </summary>
+    private void ArmStep()
     {
         try
         {
-            if (_running && !_disposed) _timer.Change(_interval, Timeout.InfiniteTimeSpan);
+            long left = Volatile.Read(ref _dueAt) - Environment.TickCount64;
+            if (_running && !_disposed) _timer.Change(Math.Clamp(left, 0, LongWait.MaxTimerMilliseconds), Timeout.Infinite);
         }
         catch (ObjectDisposedException)
         {
@@ -206,6 +221,12 @@ internal sealed class ScriptTimer : IDnsScriptTimer
     private async Task RunAsync()
     {
         if (!IsRunning) return;
+        if (Environment.TickCount64 < Volatile.Read(ref _dueAt))
+        {
+            // One step of a long interval is over; the call is not due.
+            ArmStep();
+            return;
+        }
         try
         {
             await _script.Instance.OnTimerAsync(this, _server.StopToken).ConfigureAwait(false);

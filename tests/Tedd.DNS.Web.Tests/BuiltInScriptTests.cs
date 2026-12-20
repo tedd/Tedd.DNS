@@ -157,6 +157,37 @@ public sealed class BuiltInScriptTests
     }
 
     [TestMethod]
+    [DataRow("2419200", 2_419_200u, DisplayName = "4 weeks")]
+    [DataRow("2147483647", 2_147_483_647u, DisplayName = "the largest TTL of the protocol")]
+    public async Task BlockingTtlHasNoLimitBelowTheProtocolMaximum(string stored, uint expected)
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        await host.AddRuleAsync("ads.example");
+        await host.Settings.SetAsync(UiConfigKeys.BlockingTtl, stored);
+        await host.Host.NotifyChangedAsync();
+        DnsMessage? blocked = await host.AskAsync("ads.example");
+        Assert.AreEqual("0.0.0.0", ((ARecordData)blocked!.Answers[0].Data).Address.ToString());
+        Assert.AreEqual(expected, blocked.Answers[0].Ttl, "The blocked answer has the TTL of the setting, not a smaller limit.");
+    }
+
+    [TestMethod]
+    [DataRow("2419200", 2_419_200u, DisplayName = "4 weeks")]
+    [DataRow("2147483647", 2_147_483_647u, DisplayName = "the largest TTL of the protocol")]
+    public async Task DiscoveryTtlHasNoLimitBelowTheProtocolMaximum(string stored, uint expected)
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        var src = new NetEndPoint(System.Net.IPAddress.Parse("192.168.1.50"), 5353);
+        await host.Settings.SetAsync(DnsConfigKeys.DiscoveryTtl, stored);
+        await host.Host.NotifyChangedAsync();
+        await host.Server.DispatchDiscoveryAsync(new DnsDiscoveryEvent(DnsDiscoveryProtocol.Mdns, "nas.local", System.Net.IPAddress.Parse("192.168.1.50"), 120, src));
+
+        DnsMessage? forward = await host.AskAsync("nas.home.lan");
+        Assert.AreEqual(expected, forward!.Answers[0].Ttl, "The forward answer has the TTL of the setting, not a smaller limit.");
+        DnsMessage? reverse = await host.AskAsync(DnsData.ReverseName(System.Net.IPAddress.Parse("192.168.1.50")), DnsRecordType.PTR);
+        Assert.AreEqual(expected, reverse!.Answers[0].Ttl, "The reverse answer has the TTL of the setting, not a smaller limit.");
+    }
+
+    [TestMethod]
     public async Task BlockingCanBeTurnedOffAndResumesAfterTheTime()
     {
         await using WebTestHost host = await WebTestHost.StartAsync();
@@ -250,6 +281,26 @@ public sealed class BuiltInScriptTests
         Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("n5.example.org", client: "10.1.1.2"))!.ResponseCode, "Each client has its own count.");
 
         await host.Settings.SetAsync(UiConfigKeys.RateLimitCount, 0);
+        await host.Host.NotifyChangedAsync();
+        Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("n6.example.org", client: "10.1.1.1"))!.ResponseCode);
+    }
+
+    [TestMethod]
+    public async Task TheServerStartsAndAnswersWithEachIntervalAndCountAtTheLargestNumber()
+    {
+        const string largest = "2147483647";
+        await using WebTestHost host = await WebTestHost.StartAsync(
+            (UiConfigKeys.RateLimitCount, "3"), (UiConfigKeys.RateLimitSeconds, largest),
+            (DnsConfigKeys.SyncSeconds, largest), (DnsConfigKeys.CacheShareWriteSeconds, largest), (DnsConfigKeys.LogFlushSeconds, largest),
+            (DnsConfigKeys.DiscoveryBrowseSeconds, largest), (DnsConfigKeys.CacheKeepFreshCount, largest), (DnsConfigKeys.CacheMaxEntries, largest));
+        // The rate limit window of 68 years counts as a window of an hour does.
+        for (int i = 0; i < 3; i++) Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync($"n{i}.example.org", client: "10.1.1.1"))!.ResponseCode);
+        Assert.AreEqual(DnsResponseCode.Refused, (await host.AskAsync("n4.example.org", client: "10.1.1.1"))!.ResponseCode);
+        Assert.AreEqual(Upstream, await host.AddressAsync("n5.example.org", client: "10.1.1.2"));
+        Assert.AreEqual(0, host.Server.GetStatistics().ScriptErrors);
+
+        // With the largest count no client is refused.
+        await host.Settings.SetAsync(UiConfigKeys.RateLimitCount, largest);
         await host.Host.NotifyChangedAsync();
         Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("n6.example.org", client: "10.1.1.1"))!.ResponseCode);
     }

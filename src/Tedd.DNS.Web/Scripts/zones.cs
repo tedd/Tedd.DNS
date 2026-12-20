@@ -17,7 +17,7 @@
 //   zones.paths        the files and directories, for example:
 //                        C:\dns\zones
 //                        example.com=/etc/bind/db.example.com
-//   zones.pollSeconds  the time between two looks at the files, 1 to 3600 seconds (default 5).
+//   zones.pollSeconds  the time in seconds between two looks at the files, 1 or more (default 5).
 // The trace of the script tells which zones were loaded, and why a zone or a file was not.
 // The script runs after the local records (order 10000) and before the blocking (order 20000), so a name of a zone
 // is never blocked. Answers have the status "Local" in the query log.
@@ -403,7 +403,7 @@ public sealed class Zones : DnsScript
     private bool ReadConfig()
     {
         string paths = Host.Config.Get(PathsKey, "").Trim();
-        int pollSeconds = Math.Clamp(Host.Config.GetInt32(PollKey, 5), 1, 3600);
+        int pollSeconds = Math.Max(1, Host.Config.GetInt32(PollKey, 5));
         bool changed = paths != _paths;
         if (changed || pollSeconds != _pollSeconds)
         {

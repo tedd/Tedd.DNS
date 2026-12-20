@@ -104,22 +104,22 @@ public sealed class McpAdminWriteTools(McpData data, ScriptService scripts, IDns
                 return IsBool(value) ? null : $"{key} must be true or false.";
             case DnsConfigKeys.DiscoveryDomain:
                 return DnsData.NormalizeZoneName(value) is not null ? null : "Give a domain name such as home.lan.";
-            case DnsConfigKeys.DiscoveryTtl: return Range(0, 86400);
-            case DnsConfigKeys.DiscoveryBrowseSeconds: return Range(0, 86400);
-            case DnsConfigKeys.SyncSeconds: return Range(1, 86400);
+            case DnsConfigKeys.DiscoveryTtl: return Range(0, DnsConfigKeys.MaxTtl);
+            case DnsConfigKeys.DiscoveryBrowseSeconds: return Range(0, int.MaxValue);
+            case DnsConfigKeys.SyncSeconds: return Range(1, int.MaxValue);
             case DnsConfigKeys.CacheMaxEntries: return Range(16, int.MaxValue);
             case DnsConfigKeys.CacheKeepFreshCount: return Range(0, int.MaxValue);
-            case DnsConfigKeys.LogFlushSeconds: return Range(1, 3600);
+            case DnsConfigKeys.LogFlushSeconds: return Range(1, int.MaxValue);
             case DnsConfigKeys.LogBufferBytes: return Range(65823, 67108864);
             case DnsConfigKeys.LogResponseBytes: return Range(0, 65535);
             case DnsConfigKeys.LogRetentionDays: return Range(0, 36500);
             case DnsConfigKeys.StorageMaintenanceInterval:
                 return StorageMaintenanceSchedule.TryParse(value, out _) ? null : "storage.maintenanceInterval must be never, daily, weekly, monthly, or yearly.";
-            case UiConfigKeys.BlockingTtl: return Range(0, 86400);
+            case UiConfigKeys.BlockingTtl: return Range(0, DnsConfigKeys.MaxTtl);
             case UiConfigKeys.BlockingDisabledUntil: return Range(0, long.MaxValue);
             case UiConfigKeys.RateLimitCount: return Range(0, int.MaxValue);
-            case UiConfigKeys.RateLimitSeconds: return Range(1, 86400);
-            case UiConfigKeys.ZonePollSeconds: return Range(1, 3600);
+            case UiConfigKeys.RateLimitSeconds: return Range(1, int.MaxValue);
+            case UiConfigKeys.ZonePollSeconds: return Range(1, int.MaxValue);
             default: return null;
         }
     }

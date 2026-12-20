@@ -9,7 +9,7 @@
 //   discovery.autoForward      "true" (default) or "false": answer forward A and AAAA queries for discovered hosts.
 //   discovery.autoReverse      "true" (default) or "false": answer reverse PTR queries for discovered hosts.
 //   discovery.domain           domain suffix appended to discovered host names (default "home.lan").
-//   discovery.ttl              TTL in seconds for discovered answers (default 300).
+//   discovery.ttl              TTL in seconds for discovered answers, 0 to 2147483647 (default 300).
 //   discovery.browseSeconds    interval in seconds for active mDNS browsing (default 300; 0 is passive only).
 //
 // Explicit records on the page Local DNS (order 10000) always win over discovered hosts.
@@ -107,7 +107,8 @@ public sealed class NetworkDiscovery : DnsScript
         bool autoForward = Host.Config.GetBoolean(DnsConfigKeys.DiscoveryAutoForward, true);
         bool autoReverse = Host.Config.GetBoolean(DnsConfigKeys.DiscoveryAutoReverse, true);
         string domain = NormalizeDomain(Host.Config.Get(DnsConfigKeys.DiscoveryDomain, DnsConfigKeys.DefaultDiscoveryDomain));
-        uint ttl = (uint)Math.Clamp(Host.Config.GetInt32(DnsConfigKeys.DiscoveryTtl, DnsConfigKeys.DefaultDiscoveryTtl), 0, 86_400);
+        // GetInt32 gives at most 2147483647, which is also the largest TTL of the protocol. No smaller limit applies.
+        uint ttl = (uint)Math.Max(0, Host.Config.GetInt32(DnsConfigKeys.DiscoveryTtl, DnsConfigKeys.DefaultDiscoveryTtl));
 
         var forwardMap = new Dictionary<string, List<PackedRecord>>(StringComparer.OrdinalIgnoreCase);
         var reverseMap = new Dictionary<string, List<PackedRecord>>(StringComparer.OrdinalIgnoreCase);

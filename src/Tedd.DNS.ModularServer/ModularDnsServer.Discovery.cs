@@ -146,6 +146,13 @@ public sealed partial class ModularDnsServer
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
+            // The interval has a minimum of 10 seconds and no upper limit. 0 (passive only) looks at the setting every 30 seconds.
+            // The wait reads the setting again at each step, so a shorter value applies during a long wait.
+            Func<TimeSpan> wait = () =>
+            {
+                int configured = _config.GetInt32(DnsConfigKeys.DiscoveryBrowseSeconds, DnsConfigKeys.DefaultDiscoveryBrowseSeconds);
+                return TimeSpan.FromSeconds(configured > 0 ? Math.Max(configured, 10) : 30);
+            };
             while (!cancellationToken.IsCancellationRequested)
             {
                 int seconds = _config.GetInt32(DnsConfigKeys.DiscoveryBrowseSeconds, DnsConfigKeys.DefaultDiscoveryBrowseSeconds);
@@ -155,8 +162,7 @@ public sealed partial class ModularDnsServer
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
                     catch (Exception e) { _logger.LogDebug("mDNS browse: {Reason}", e.Message); }
                 }
-                int waitSeconds = seconds > 0 ? Math.Clamp(seconds, 10, 86_400) : 30;
-                await Task.Delay(TimeSpan.FromSeconds(waitSeconds), cancellationToken).ConfigureAwait(false);
+                await LongWait.DelayAsync(wait, cancellationToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) { }

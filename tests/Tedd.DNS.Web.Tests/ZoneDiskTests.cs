@@ -76,6 +76,37 @@ public sealed class ZoneDiskTests
     }
 
     [TestMethod]
+    [DataRow("2419200", DisplayName = "4 weeks")]
+    [DataRow("2147483647", DisplayName = "the largest number of seconds")]
+    public async Task ThePollIntervalHasNoUpperLimit(string seconds)
+    {
+        string directory = NewDirectory();
+        try
+        {
+            File.WriteAllText(Path.Combine(directory, "disk.test.zone"), Soa + "www 60 IN A 192.0.2.50\n");
+            // Before, the timer of the runtime refused an interval above 49.7 days, and the script did not start.
+            // StartAsync fails the test if a script is not loaded.
+            await using WebTestHost host = await WebTestHost.StartAsync(async h =>
+            {
+                await h.Settings.SetAsync(UiConfigKeys.ZonePaths, directory);
+                await h.Settings.SetAsync(UiConfigKeys.ZonePollSeconds, seconds);
+            });
+            Assert.AreEqual("192.0.2.50", await host.AddressAsync("www.disk.test"));
+            Assert.AreEqual(0, host.Server.GetStatistics().ScriptErrors);
+
+            // A shorter interval applies without a restart: the script replaces its timer.
+            await host.Settings.SetAsync(UiConfigKeys.ZonePollSeconds, "1");
+            await host.Host.NotifyChangedAsync();
+            File.WriteAllText(Path.Combine(directory, "disk.test.zone"), Soa + "www 60 IN A 192.0.2.77\nmail 60 IN A 192.0.2.25\n");
+            await WaitForAddressAsync(host, "www.disk.test", "192.0.2.77", "The file changed.");
+        }
+        finally
+        {
+            Delete(directory);
+        }
+    }
+
+    [TestMethod]
     public async Task AChangedZoneFileIsReadAgain()
     {
         string directory = NewDirectory();

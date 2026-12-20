@@ -275,6 +275,49 @@ public sealed class McpTests
     }
 
     [TestMethod]
+    [DataRow(DnsConfigKeys.DiscoveryTtl)]
+    [DataRow(UiConfigKeys.BlockingTtl)]
+    public async Task ATtlSettingTakesEachTtlOfTheProtocol(string key)
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        McpAdminWriteTools tools = CreateWriteTools(host);
+
+        await tools.SetSetting(key, "2419200", CancellationToken.None);
+        Assert.AreEqual("2419200", host.Settings.Current[key], "4 weeks is a valid TTL.");
+        await tools.SetSetting(key, "2147483647", CancellationToken.None);
+        Assert.AreEqual("2147483647", host.Settings.Current[key], "The largest TTL of the protocol is valid.");
+
+        // A larger number is not a TTL: the server could not send it.
+        await Assert.ThrowsExactlyAsync<McpException>(() => tools.SetSetting(key, "2147483648", CancellationToken.None));
+        await Assert.ThrowsExactlyAsync<McpException>(() => tools.SetSetting(key, "-1", CancellationToken.None));
+        Assert.AreEqual("2147483647", host.Settings.Current[key]);
+    }
+
+    [TestMethod]
+    [DataRow(DnsConfigKeys.SyncSeconds)]
+    [DataRow(DnsConfigKeys.LogFlushSeconds)]
+    [DataRow(DnsConfigKeys.DiscoveryBrowseSeconds)]
+    [DataRow(UiConfigKeys.RateLimitSeconds)]
+    [DataRow(UiConfigKeys.ZonePollSeconds)]
+    [DataRow(UiConfigKeys.RateLimitCount)]
+    [DataRow(DnsConfigKeys.CacheMaxEntries)]
+    public async Task AnIntervalOrCountSettingHasNoLimitBelowTheRangeOfTheNumber(string key)
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        McpAdminWriteTools tools = CreateWriteTools(host);
+
+        await tools.SetSetting(key, "2419200", CancellationToken.None);
+        Assert.AreEqual("2419200", host.Settings.Current[key], "4 weeks in seconds is valid.");
+        await tools.SetSetting(key, "2147483647", CancellationToken.None);
+        Assert.AreEqual("2147483647", host.Settings.Current[key], "The largest number that the server reads is valid.");
+        Assert.AreEqual(int.MaxValue, host.Settings.GetInt32(key, -1));
+
+        // A larger number does not fit the reader of the setting: the server would use the default.
+        await Assert.ThrowsExactlyAsync<McpException>(() => tools.SetSetting(key, "2147483648", CancellationToken.None));
+        Assert.AreEqual("2147483647", host.Settings.Current[key]);
+    }
+
+    [TestMethod]
     public async Task AReadOnlyTokenCannotRunADraftScript()
     {
         await using WebTestHost host = await WebTestHost.StartAsync();

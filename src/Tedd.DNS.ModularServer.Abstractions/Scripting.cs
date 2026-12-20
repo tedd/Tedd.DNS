@@ -939,7 +939,7 @@ public interface IDnsQueryLog
 public interface IDnsScriptTimers
 {
     /// <summary>Adds a timer, or replaces the timer with the same name.</summary>
-    /// <param name="interval">The time between calls. The minimum is 10 ms.</param>
+    /// <param name="interval">The time between calls. The minimum is 10 ms. There is no maximum.</param>
     /// <param name="start">False: the timer waits for <see cref="IDnsScriptTimer.Start"/>.</param>
     IDnsScriptTimer Add(string name, TimeSpan interval, bool start = true);
 
@@ -1134,7 +1134,7 @@ public static class DnsConfigKeys
     public const string DiscoveryAutoReverse = "discovery.autoReverse";
     /// <summary>The domain suffix appended to discovered host names (default <see cref="DefaultDiscoveryDomain"/>).</summary>
     public const string DiscoveryDomain = "discovery.domain";
-    /// <summary>The TTL in seconds for DNS answers from discovered hosts (default <see cref="DefaultDiscoveryTtl"/>).</summary>
+    /// <summary>The TTL in seconds for DNS answers from discovered hosts (0 to <see cref="MaxTtl"/>; default <see cref="DefaultDiscoveryTtl"/>).</summary>
     public const string DiscoveryTtl = "discovery.ttl";
     /// <summary>Interval in seconds between active mDNS DNS-SD browse queries (default <see cref="DefaultDiscoveryBrowseSeconds"/>; 0 is passive only).</summary>
     public const string DiscoveryBrowseSeconds = "discovery.browseSeconds";
@@ -1145,6 +1145,11 @@ public static class DnsConfigKeys
     public const string DefaultUpstreams = "1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, 208.67.222.222, 208.67.220.220";
     public const string DefaultDiscoveryDomain = "home.lan";
     public const int DefaultDiscoveryTtl = 300;
+    /// <summary>
+    /// The largest TTL in seconds that a setting can have: 2147483647, the largest TTL of the DNS protocol (RFC 2181
+    /// section 8). No setting of a TTL has a smaller limit.
+    /// </summary>
+    public const int MaxTtl = int.MaxValue;
     public const int DefaultDiscoveryBrowseSeconds = 300;
     /// <summary>The value of <see cref="Resolution"/> for the upstream servers.</summary>
     public const string ResolutionForward = "forward";

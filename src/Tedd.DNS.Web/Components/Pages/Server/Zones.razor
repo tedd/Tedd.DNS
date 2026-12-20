@@ -428,7 +428,7 @@
     private IReadOnlyList<DnsZoneFileError> pathErrors = [];
     private bool editingPaths;
 
-    private int PollSeconds => Math.Clamp(Settings.GetInt32(UiConfigKeys.ZonePollSeconds, 5), 1, 3600);
+    private int PollSeconds => Math.Max(1, Settings.GetInt32(UiConfigKeys.ZonePollSeconds, 5));
 
     protected override async Task OnInitializedAsync()
     {

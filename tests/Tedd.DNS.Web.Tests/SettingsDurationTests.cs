@@ -58,6 +58,31 @@ public sealed class SettingsDurationTests
     }
 
     [TestMethod]
+    public async Task AnIntervalField_HasNoLimitBelowTheRangeOfTheNumber()
+    {
+        (MemoryIoModule io, SettingsService settings) = await CreateAsync();
+        await using MemoryIoModule _ = io;
+        var draft = new SettingsDraft(settings);
+        SettingsField sync = draft.Duration(DnsConfigKeys.SyncSeconds, 60);
+        // The settings pages use this range for each interval: the largest number that the server reads.
+        sync.Value = "4w";
+        Assert.IsTrue(sync.RequireDuration(1, int.MaxValue), sync.Error);
+        await draft.SaveAsync();
+        Assert.AreEqual("2419200", settings.Current[DnsConfigKeys.SyncSeconds]);
+        Assert.AreEqual(2_419_200, settings.GetInt32(DnsConfigKeys.SyncSeconds, 60));
+
+        sync.Value = "2147483647";
+        Assert.IsTrue(sync.RequireDuration(1, int.MaxValue), sync.Error);
+        await draft.SaveAsync();
+        Assert.AreEqual(int.MaxValue, settings.GetInt32(DnsConfigKeys.SyncSeconds, 60));
+
+        sync.Value = "2147483648";
+        Assert.IsFalse(sync.RequireDuration(1, int.MaxValue), "The server reads no larger number: it would use the default.");
+        sync.Value = "0";
+        Assert.IsFalse(sync.RequireDuration(1, int.MaxValue), "The minimum stays.");
+    }
+
+    [TestMethod]
     public async Task AFieldOfDays_TakesDaysOrADurationInWholeDays()
     {
         (MemoryIoModule io, SettingsService settings) = await CreateAsync();

@@ -667,7 +667,7 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
 
     /// <summary>The time between two writes of the changed responses to the shared cache store (<see cref="DnsConfigKeys.CacheShareWriteSeconds"/>).</summary>
     internal TimeSpan SharedCacheWriteInterval =>
-        TimeSpan.FromSeconds(Math.Clamp(_config.GetInt32(DnsConfigKeys.CacheShareWriteSeconds, DnsConfigKeys.DefaultCacheShareWriteSeconds), 1, 86_400));
+        TimeSpan.FromSeconds(Math.Max(1, _config.GetInt32(DnsConfigKeys.CacheShareWriteSeconds, DnsConfigKeys.DefaultCacheShareWriteSeconds)));
     private TimeSpan _sharedCacheWriteInterval;
 
     /// <summary>
@@ -723,7 +723,8 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         options.QuickReplyStaleSeconds = quickReply ? Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheQuickReplySeconds, options.StaleSeconds)) : 0;
         // Early refresh sends only answers that are not expired, so it does not need quick reply.
         options.RefreshAgeSeconds = Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheRefreshAgeSeconds, DnsConfigKeys.DefaultCacheRefreshAgeSeconds));
-        options.KeepFreshCount = Math.Clamp(_config.GetInt32(DnsConfigKeys.CacheKeepFreshCount, DnsConfigKeys.DefaultCacheKeepFreshCount), 0, 1_000_000);
+        // No upper limit: a count above the number of cached answers means all of them.
+        options.KeepFreshCount = Math.Max(0, _config.GetInt32(DnsConfigKeys.CacheKeepFreshCount, DnsConfigKeys.DefaultCacheKeepFreshCount));
         options.CleanupSeconds = Math.Max(1, _config.GetInt64(DnsConfigKeys.CacheCleanupSeconds, 60));
     }
 
@@ -1027,16 +1028,30 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         _ = old.UnloadAsync(TimeSpan.FromSeconds(1));
     }
 
+    /// <summary>The time between two looks at the store for changes: 1 second or more, with no upper limit.</summary>
+    private long SyncIntervalMilliseconds() =>
+        _options.SyncIntervalOverride is { } fixedInterval ? (long)fixedInterval.TotalMilliseconds : Math.Max(1, _config.GetInt32(DnsConfigKeys.SyncSeconds, 60)) * 1000L;
+
     private async Task PollLoopAsync()
     {
         CancellationToken stop = _stop.Token;
+        long lastPoll = Environment.TickCount64;
         while (!stop.IsCancellationRequested)
         {
             try
             {
-                TimeSpan interval = _options.SyncIntervalOverride ?? TimeSpan.FromSeconds(Math.Clamp(_config.GetInt32(DnsConfigKeys.SyncSeconds, 60), 1, 86_400));
-                await _pollSignal.WaitAsync(interval, stop).ConfigureAwait(false);
-                await PollAsync(stop).ConfigureAwait(false);
+                // The interval has no upper limit, so the wait is in steps. Each step reads the interval again: a shorter
+                // value applies during a long wait.
+                long left = lastPoll + SyncIntervalMilliseconds() - Environment.TickCount64;
+                bool signalled = await _pollSignal.WaitAsync((int)Math.Clamp(left, 0, LongWait.StepMilliseconds), stop).ConfigureAwait(false);
+                if (signalled || Environment.TickCount64 >= lastPoll + SyncIntervalMilliseconds())
+                {
+                    // The time is set before the poll: after a failure the next poll is one interval later, not at once.
+                    lastPoll = Environment.TickCount64;
+                    await PollAsync(stop).ConfigureAwait(false);
+                }
+                // The log purge and the storage maintenance have their own schedule (a look each hour). They run after
+                // each step, so a long synchronization interval does not delay them.
                 await PurgeLogAsync(stop).ConfigureAwait(false);
                 await RunMaintenanceIfDueAsync(stop).ConfigureAwait(false);
             }

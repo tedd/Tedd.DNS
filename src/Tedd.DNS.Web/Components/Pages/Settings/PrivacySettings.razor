@@ -52,7 +52,7 @@
                          Help="A DNS server holds new records in memory and stores them at this interval, and earlier when a buffer is full. A longer time means fewer writes, and a later view of new requests on other servers.">
                 <div class="settings-inline">
                     <input id="log-flush" class="input @(flushSeconds.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="flushSeconds.Value" @bind:event="oninput" />
-                    <span class="settings-unit">@DnsDuration.Hint(1, 3_600)</span>
+                    <span class="settings-unit">@DnsDuration.Hint(1)</span>
                 </div>
             </SettingsRow>
             <SettingsRow Name="Buffer size" For="log-buffer" Key="@DnsConfigKeys.LogBufferBytes" Error="@bufferBytes.Error"
@@ -126,7 +126,7 @@
         logDraft.ClearErrors();
         retentionDays.RequireDuration(0, 36_500);
         responseBytes.RequireNumber(0, ushort.MaxValue);
-        flushSeconds.RequireDuration(1, 3600);
+        flushSeconds.RequireDuration(1, int.MaxValue);
         bufferBytes.RequireNumber(MinBufferBytes, MaxBufferBytes);
         if (logDraft.HasErrors) return;
         await SaveAsync(logDraft, enabled.IsOn ? "The query log settings are saved." : "The query log is off.");

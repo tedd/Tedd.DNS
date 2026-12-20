@@ -26,7 +26,7 @@
 //                             "nxdomain": the name does not exist;
 //                             "nodata": the name exists, but has no records;
 //                             "ip": the addresses of blocking.ipv4 and blocking.ipv6, for example a page that says "blocked".
-//   blocking.ttl            the TTL of a blocked answer in seconds, 0 to 86400 (default 2). A short TTL makes an unblock
+//   blocking.ttl            the TTL of a blocked answer in seconds, 0 to 2147483647 (default 2). A short TTL makes an unblock
 //                           take effect quickly in the cache of the client.
 // The status in the query log tells why a name was blocked: BlockedExact, BlockedRegex, or BlockedList.
 public sealed class Blocking : DnsScript
@@ -119,7 +119,8 @@ public sealed class Blocking : DnsScript
         _replyV4 = mode == ModeIp ? ipv4 : NullIPv4;
         _replyV6 = mode == ModeIp ? ipv6 : NullIPv6;
         _mode = mode;
-        _ttl = (uint)Math.Clamp(config.GetInt32("blocking.ttl", 2), 0, 86_400);
+        // GetInt32 gives at most 2147483647, which is also the largest TTL of the protocol. No smaller limit applies.
+        _ttl = (uint)Math.Max(0, config.GetInt32("blocking.ttl", 2));
         _state.Cache.ConfigureReply(_mode, _replyV4, _replyV6, _ttl);
         UpdateActive();
     }

@@ -37,7 +37,7 @@ internal sealed class QueryLogWriter : IDnsQueryLog, IAsyncDisposable
     private volatile bool _enabled = true;
     private int _bufferBytes = 262_144;
     private int _responseBytes = 512;
-    private int _flushMilliseconds = 5_000;
+    private long _flushMilliseconds = 5_000;
     private int _pendingCount;
     private long _lastWrittenAt;
     private long _records, _dropped, _batches;
@@ -61,7 +61,10 @@ internal sealed class QueryLogWriter : IDnsQueryLog, IAsyncDisposable
     public void Configure(bool enabled, int flushSeconds, int bufferBytes, int responseBytes)
     {
         _enabled = enabled;
-        _flushMilliseconds = Math.Clamp(flushSeconds, 1, 3600) * 1000;
+        // No upper limit: a full buffer is stored at once, so a long interval does not use more memory.
+        long flushMilliseconds = Math.Max(1, flushSeconds) * 1000L;
+        // A changed interval wakes the flush loop, so a shorter value applies at once and not after the current step.
+        if (Interlocked.Exchange(ref _flushMilliseconds, flushMilliseconds) != flushMilliseconds) _signal.Release();
         // A buffer must hold at least one record of the largest size.
         _bufferBytes = Math.Clamp(bufferBytes, DnsQueryLogFormat.MaxOverhead + ushort.MaxValue + 1, 64 * 1024 * 1024);
         _responseBytes = Math.Clamp(responseBytes, 0, ushort.MaxValue);
@@ -117,19 +120,21 @@ internal sealed class QueryLogWriter : IDnsQueryLog, IAsyncDisposable
     private async Task FlushLoopAsync()
     {
         CancellationToken stop = _stop.Token;
-        long nextFull = Environment.TickCount64 + _flushMilliseconds;
+        long lastFull = Environment.TickCount64;
         while (!stop.IsCancellationRequested)
         {
             try
             {
-                int wait = (int)Math.Clamp(nextFull - Environment.TickCount64, 0, int.MaxValue);
-                bool signalled = await _signal.WaitAsync(wait, stop).ConfigureAwait(false);
-                if (!signalled || Environment.TickCount64 >= nextFull)
+                // The wait is in steps and reads the interval again after each step: an interval of any length works,
+                // and a shorter value applies during a long wait.
+                long left = lastFull + Volatile.Read(ref _flushMilliseconds) - Environment.TickCount64;
+                bool signalled = await _signal.WaitAsync((int)Math.Clamp(left, 0, LongWait.StepMilliseconds), stop).ConfigureAwait(false);
+                if (Environment.TickCount64 >= lastFull + Volatile.Read(ref _flushMilliseconds))
                 {
                     await FlushAsync(stop).ConfigureAwait(false);
-                    nextFull = Environment.TickCount64 + _flushMilliseconds;
+                    lastFull = Environment.TickCount64;
                 }
-                else await DrainAsync(stop).ConfigureAwait(false);
+                else if (signalled) await DrainAsync(stop).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
             {

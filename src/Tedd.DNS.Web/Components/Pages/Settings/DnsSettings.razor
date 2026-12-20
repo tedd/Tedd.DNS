@@ -312,7 +312,7 @@
         <SettingsRow Name="Time window" For="limit-seconds" Key="@UiConfigKeys.RateLimitSeconds" Error="@limitSeconds.Error" Help="The length of the window in which the requests are counted.">
             <div class="settings-inline">
                 <input id="limit-seconds" class="input @(limitSeconds.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="limitSeconds.Value" @bind:event="oninput" />
-                <span class="settings-unit">@DnsDuration.Hint(1, 86_400)</span>
+                <span class="settings-unit">@DnsDuration.Hint(1)</span>
             </div>
         </SettingsRow>
     </SettingsCard>
@@ -330,7 +330,7 @@
                      Help="The largest number of answers in the cache. When the cache is full, the answers past their grace period are removed first, then expired answers, then others, until a tenth is free.">
             <div class="settings-inline">
                 <input id="cache-entries" class="input @(cacheEntries.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="cacheEntries.Value" @bind:event="oninput" />
-                <span class="settings-unit">answers (16 to 10000000; for example 100000, 125k, 10m)</span>
+                <span class="settings-unit">answers (@DnsCount.Hint(16))</span>
             </div>
         </SettingsRow>
         <SettingsRow Name="Grace period after expiry" For="cache-stale" Key="@DnsConfigKeys.CacheStaleSeconds" Error="@cacheStale.Error"
@@ -352,7 +352,7 @@
                          Help="The time between two writes of the changed answers to the database. A longer delay gives fewer, larger writes; the other servers get the answers later, and a server that stops without a clean shutdown loses the answers of this time. A cache flush and a stop of the server write at once.">
                 <div class="settings-inline">
                     <input id="cache-share-write" class="input @(cacheShareWrite.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="cacheShareWrite.Value" @bind:event="oninput" />
-                    <span class="settings-unit">@DnsDuration.Hint(1, 86_400)</span>
+                    <span class="settings-unit">@DnsDuration.Hint(1)</span>
                 </div>
             </SettingsRow>
         }
@@ -360,7 +360,7 @@
                      Help="The server refreshes the answers of this many most used domains in the background in the last minute before they expire, without a request. The server checks every 30 seconds. The next question for them then finds a fresh answer and does not wait for the upstream servers. A domain that is no longer asked for drops out after a few refreshes. 0 turns this off.">
             <div class="settings-inline">
                 <input id="cache-keep-fresh" class="input @(cacheKeepFresh.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="cacheKeepFresh.Value" @bind:event="oninput" />
-                <span class="settings-unit">most used domains (0 to 1000000)</span>
+                <span class="settings-unit">most used domains (0 = off)</span>
             </div>
         </SettingsRow>
         <SettingsRow Name="Refresh ahead of time" For="cache-refresh-age" Key="@DnsConfigKeys.CacheRefreshAgeSeconds" Error="@cacheRefreshAge.Error"
@@ -404,7 +404,7 @@
                          Help="How often each DNS server reads the store for changes that another program made. The DNS server inside this web interface applies the changes of these pages at once; other DNS servers on the same store apply them after this time.">
                 <div class="settings-inline">
                     <input id="dns-sync" class="input @(syncSeconds.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="syncSeconds.Value" @bind:event="oninput" />
-                    <span class="settings-unit">@DnsDuration.Hint(1, 86_400)</span>
+                    <span class="settings-unit">@DnsDuration.Hint(1)</span>
                 </div>
             </SettingsRow>
         </SettingsAdvanced>
@@ -1026,8 +1026,8 @@
     private async Task SaveLimitAsync()
     {
         limitDraft.ClearErrors();
-        limitCount.RequireCount(0, 1_000_000);
-        limitSeconds.RequireDuration(1, 86_400);
+        limitCount.RequireCount(0, int.MaxValue);
+        limitSeconds.RequireDuration(1, int.MaxValue);
         if (limitDraft.HasErrors) return;
         await SaveAsync(limitDraft, limitCount.Value == "0" ? "The rate limit is off." : "The rate limit is saved.");
     }
@@ -1038,13 +1038,13 @@
     private async Task SaveEngineAsync()
     {
         engineDraft.ClearErrors();
-        cacheEntries.RequireCount(16, 10_000_000);
+        cacheEntries.RequireCount(16, int.MaxValue);
         cacheStale.RequireDuration(0, MaxCacheSeconds);
         if (cacheQuickReply.IsOn) cacheQuick.RequireDuration(0, MaxCacheSeconds);
         cacheRefreshAge.RequireDuration(0, MaxCacheSeconds);
-        cacheKeepFresh.RequireCount(0, 1_000_000);
-        if (cacheShare.IsOn) cacheShareWrite.RequireDuration(1, 86_400);
-        syncSeconds.RequireDuration(1, 86_400);
+        cacheKeepFresh.RequireCount(0, int.MaxValue);
+        if (cacheShare.IsOn) cacheShareWrite.RequireDuration(1, int.MaxValue);
+        syncSeconds.RequireDuration(1, int.MaxValue);
         if (engineDraft.HasErrors) return;
         await SaveAsync(engineDraft, "The cache and server options are saved.");
     }

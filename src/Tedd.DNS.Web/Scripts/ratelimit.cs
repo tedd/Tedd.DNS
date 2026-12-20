@@ -4,7 +4,7 @@
 //
 // Settings (page Settings > DNS of the web interface):
 //   ratelimit.count    the maximum number of requests of one client address in one window; 0 = no limit (default 0).
-//   ratelimit.seconds  the length of a window in seconds, 1 to 86400 (default 60).
+//   ratelimit.seconds  the length of a window in seconds, 1 or more (default 60).
 // The script has the lowest order of the built-in scripts, so a refused request costs no work in the later scripts.
 // A refused request gets the response code REFUSED and the status "RateLimited" in the query log.
 //
@@ -204,7 +204,7 @@ public sealed class RateLimit : DnsScript
     private void ReadConfig()
     {
         _limit = Math.Max(0, Host.Config.GetInt32("ratelimit.count", 0));
-        _windowMilliseconds = Math.Clamp(Host.Config.GetInt32("ratelimit.seconds", 60), 1, 86_400) * 1000L;
+        _windowMilliseconds = Math.Max(1, Host.Config.GetInt32("ratelimit.seconds", 60)) * 1000L;
         // The number of a window is the time divided by the window length. After a new length, the counters have numbers
         // of the old length: a counter of a client that sends no more requests can have a number that the cleanup never
         // sees as old. All counters leave; each client starts a new count, as it does in each new window.

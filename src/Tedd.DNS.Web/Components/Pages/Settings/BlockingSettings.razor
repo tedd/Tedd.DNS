@@ -86,7 +86,7 @@
                      Help="How long a device may remember a blocked answer. A short time makes a change of the rules work fast. Used by the modes null and ip; the default is 2 seconds.">
             <div class="settings-inline">
                 <input id="blocking-ttl" class="input @(ttl.Error is null ? "" : "invalid")" spellcheck="false" autocomplete="off" @bind="ttl.Value" @bind:event="oninput" />
-                <span class="settings-unit">@DnsDuration.Hint(0, 86_400)</span>
+                <span class="settings-unit">for example 2s, 5m, 1h, 2d, 4w</span>
             </div>
         </SettingsRow>
     </SettingsCard>
@@ -179,7 +179,8 @@
             if (ipv4.Value.Length != 0 && !(NetAddress.TryParse(ipv4.Value, out NetAddress v4) && v4.IsIPv4)) ipv4.Error = "Enter an IPv4 address such as 192.168.1.10, or leave the field empty.";
             if (ipv6.Value.Length != 0 && !(NetAddress.TryParse(ipv6.Value, out NetAddress v6) && v6.IsIPv6)) ipv6.Error = "Enter an IPv6 address such as fd00::10, or leave the field empty.";
         }
-        ttl.RequireDuration(0, 86_400);
+        // The only limit is the largest TTL of the DNS protocol.
+        ttl.RequireDuration(0, DnsConfigKeys.MaxTtl);
         if (answer.HasErrors) return;
         await SaveAsync(answer, "The answer for blocked names is saved.");
     }

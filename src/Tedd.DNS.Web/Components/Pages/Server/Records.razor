@@ -262,7 +262,7 @@
                 <input id="discovery-domain" class="input mono" autocomplete="off" spellcheck="false" placeholder="home.lan" @bind="discoveryDomain" />
             </div>
             <div class="field discovery-ttl">
-                <label for="discovery-ttl">TTL <span class="optional">for example 60s, 5m, 1h</span></label>
+                <label for="discovery-ttl">TTL <span class="optional">for example 60s, 5m, 1h, 4w</span></label>
                 <input id="discovery-ttl" class="input" autocomplete="off" spellcheck="false" @bind="discoveryTtl" />
             </div>
             <div class="field discovery-save">
@@ -508,7 +508,7 @@
     private const int PageSize = 25;
     private const int BulkPreviewRows = 200;
     private const uint DefaultTtl = 300;
-    private const uint MaxTtl = int.MaxValue;
+    private const uint MaxTtl = DnsConfigKeys.MaxTtl;
     private const long MaxBulkBytes = 2 * 1024 * 1024;
     private const string LocalScript = BuiltInScripts.Prefix + "local";
 
@@ -618,9 +618,10 @@
         {
             domain = DnsData.NormalizeZoneName(domain)!;
         }
-        if (!DnsDuration.TryParse(discoveryTtl, out long ttl) || ttl < 0 || ttl > 86_400)
+        // The only limit is the largest TTL of the DNS protocol, as for a record.
+        if (!DnsDuration.TryParse(discoveryTtl, out long ttl) || ttl < 0 || ttl > MaxTtl)
         {
-            discoveryError = "The TTL must be a duration from 0s to 1d, for example 60s, 5m or 1h. A plain number is seconds.";
+            discoveryError = $"The TTL must be a duration from 0s to {DnsDuration.Format(MaxTtl)}, for example 60s, 5m, 1h or 4w. A plain number is seconds.";
             return;
         }
         busy = true;

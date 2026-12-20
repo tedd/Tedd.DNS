@@ -129,6 +129,10 @@ public static class DnsDuration
     }
 
     /// <summary>The help text for an input field of a duration, with its range.</summary>
+    /// <summary>The hint for a field of a duration that has a minimum and no maximum.</summary>
+    public static string Hint(long minimumSeconds) =>
+        $"{Format(minimumSeconds)} or more; for example 90s, 5m, 1h 30m, 2d, 4w";
+
     public static string Hint(long minimumSeconds, long maximumSeconds) =>
         $"{Format(minimumSeconds)} to {Format(maximumSeconds)}; for example 90s, 5m, 1h 30m, 2d, 1w";
 }
