@@ -107,6 +107,10 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     /// <summary>The options of every response cache of the server, changed in place when the configuration changes.</summary>
     private readonly DnsCacheOptions _cacheOptions = new();
     private string _clientKey = "";
+    /// <summary>The value of <see cref="DnsConfigKeys.CacheEnabled"/> that is applied.</summary>
+    private volatile bool _cacheEnabled = true;
+    /// <summary>The value of <see cref="DnsConfigKeys.LogRetentionDays"/> that is applied, or the smallest number before the first read.</summary>
+    private int _logRetentionDays = int.MinValue;
     private DnsUpstreamMode _upstreamMode = ParseUpstreamMode(null);
     /// <summary>How a client for more than one upstream server sends a question.</summary>
     internal DnsUpstreamMode UpstreamMode => _upstreamMode;
@@ -325,8 +329,12 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         DnsUpstreamMode upstreamMode = ParseUpstreamMode(_config.Get(DnsConfigKeys.UpstreamMode, ""));
         _upstreamMode = upstreamMode;
         bool cacheEnabled = _config.GetBoolean(DnsConfigKeys.CacheEnabled, true);
+        _cacheEnabled = cacheEnabled;
         // The cache settings change the shared options in place: a change keeps the cached responses.
+        int oldMaxEntries = _cacheOptions.MaxEntries;
+        long oldRetention = RetentionSeconds(_cacheOptions);
         ApplyCacheOptions(_cacheOptions);
+        bool fewerEntries = _cacheOptions.MaxEntries < oldMaxEntries, shorterRetention = RetentionSeconds(_cacheOptions) < oldRetention;
         ApplyEmergencyOptions();
         string clientKey = $"{upstreams}|{upstreamMode}|{cacheEnabled}";
         if (clientKey != _clientKey)
@@ -355,6 +363,16 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
 
         ApplyRecursion(cacheEnabled);
         ApplySharing(cacheEnabled);
+        // A lower limit applies now, to the caches that the lines above left in use. Without this, it applies only when
+        // a cache stores its next response, and the memory of the removed answers stays in use.
+        if (fewerEntries || shorterRetention) TrimCaches(shorterRetention);
+        // A changed retention of the query log applies at this pass of the poll task, not at the next hourly purge.
+        int logRetentionDays = _config.GetInt32(DnsConfigKeys.LogRetentionDays, 30);
+        if (logRetentionDays != _logRetentionDays)
+        {
+            _logRetentionDays = logRetentionDays;
+            Volatile.Write(ref _lastPurge, 0);
+        }
         _rootDnssec = _config.GetBoolean(DnsConfigKeys.RecursionDnssec, false);
         bool recursive = IsRecursiveResolution(_config.Get(DnsConfigKeys.Resolution, ""));
         if (recursive && _root is null) _logger.LogError("The resolution mode is 'recursive', but no list of root servers is valid. The upstream servers answer until the list is corrected.");
@@ -387,7 +405,7 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         if (startListeners && _options.StartListeners)
         {
             // The two kinds of listener start again on their own: a change of DNS over HTTPS does not interrupt port 53.
-            if (DnsListenText() != _listenKey)
+            if (ListenKey() != _listenKey)
             {
                 await StopDnsListenersAsync().ConfigureAwait(false);
                 await StartDnsListenersAsync(cancellationToken).ConfigureAwait(false);
@@ -541,12 +559,56 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         if (servers.Trim().Equals("root", StringComparison.OrdinalIgnoreCase)) return GetRootClient();
         string trimmed = servers.Trim();
         DnsUpstreamMode mode = _upstreamMode;
-        string key = $"{trimmed}|{mode}";
+        // The cache switch is a part of the key: a client that was made with a cache is not the client after the switch goes off.
+        bool cached = _cacheEnabled;
+        string key = $"{trimmed}|{mode}|{cached}";
         return _clients.GetOrAdd(key, static (_, state) =>
         {
             IDnsClient client = new EmergencyDnsClient(new MeasuredDnsClient(CreateClient(state.Text, state.Mode, state.Traffic), state.Traffic), state.Emergency, EmergencyForward, ownsInner: true);
             return state.Options is not null ? new CachingDnsClient(client, state.Options) { Metrics = state.Traffic } : client;
-        }, (Text: trimmed, Mode: mode, Options: _forwardCache is not null ? _cacheOptions : null, Emergency: _emergency, Traffic: _traffic));
+        }, (Text: trimmed, Mode: mode, Options: cached ? _cacheOptions : null, Emergency: _emergency, Traffic: _traffic));
+    }
+
+    /// <summary>The time in seconds that a cache keeps an expired response: the longer of the grace period and the serve-stale window.</summary>
+    private static long RetentionSeconds(DnsCacheOptions options) => Math.Max(options.StaleSeconds, options.QuickReplyStaleSeconds);
+
+    /// <summary>Each response cache that the server holds, in use by the resolution mode or not.</summary>
+    private IEnumerable<CachingDnsClient> AllCaches()
+    {
+        if (_forwardCache is { } forward) yield return forward;
+        if (_root is { } root)
+        {
+            if (root.Plain is CachingDnsClient plain) yield return plain;
+            if (root.Secure is CachingDnsClient secure) yield return secure;
+        }
+        foreach (IDnsClient client in _clients.Values)
+            if (client is CachingDnsClient cache) yield return cache;
+    }
+
+    /// <summary>
+    /// Applies decreased limits of the response caches now: each cache removes the answers past the grace period and
+    /// the answers above the entry limit, and gives the memory back. After a shorter grace period, the shared cache
+    /// store deletes its rows past that period at a write that starts at once.
+    /// </summary>
+    private void TrimCaches(bool shorterRetention)
+    {
+        long before = 0, after = 0;
+        foreach (CachingDnsClient cache in AllCaches())
+        {
+            before += cache.Count;
+            // A cache does nothing while another removal runs in it. That removal is short.
+            if (!SpinWait.SpinUntil(cache.Trim, 1_000))
+                _logger.LogWarning("A response cache was busy and did not apply the new limits. It applies them when it stores its next response.");
+            after += cache.Count;
+        }
+        if (_root is { } root)
+        {
+            before += root.Resolver.StepCacheCount;
+            SpinWait.SpinUntil(root.Resolver.TrimStepCache, 1_000);
+            after += root.Resolver.StepCacheCount;
+        }
+        if (shorterRetention) _sharing?.RequestPurge();
+        if (before != after) _logger.LogInformation("The response caches removed {Count} answers for the new cache limits.", before - after);
     }
 
     /// <summary>The time between two writes of the changed responses to the shared cache store (<see cref="DnsConfigKeys.CacheShareWriteSeconds"/>).</summary>
@@ -647,6 +709,18 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
 
     private string DnsListenText() => _options.ListenOverride ?? _config.Get(DnsConfigKeys.Listen, DnsConfigKeys.DefaultListen);
 
+    private static bool UsesTls(string spec) => spec.StartsWith("tls://", StringComparison.OrdinalIgnoreCase) || spec.StartsWith("dot://", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The DNS listeners start again when this text changes: the addresses, and the stored certificate if a listener
+    /// uses TLS. A listener holds its certificate, so a new certificate in the store needs a new listener.
+    /// </summary>
+    private string ListenKey()
+    {
+        string listen = DnsListenText();
+        return SplitList(listen).Any(UsesTls) ? listen + "\n" + _config.Get(DnsConfigKeys.Certificate, "") : listen;
+    }
+
     /// <summary>The addresses of DNS over HTTPS, or an empty text if it is off.</summary>
     private string DohListenText()
     {
@@ -655,7 +729,13 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         return _config.GetBoolean(DnsConfigKeys.DohEnabled, true) ? _config.Get(DnsConfigKeys.DohListen, "") : "";
     }
 
-    private string DohKey() => $"{DohListenText()}|{ParseDohProtocols(_config.Get(DnsConfigKeys.DohProtocols, DnsConfigKeys.DefaultDohProtocols))}";
+    /// <summary>DNS over HTTPS starts again when this text changes: the addresses, the HTTP versions, and the stored certificate.</summary>
+    private string DohKey()
+    {
+        string listen = DohListenText();
+        string key = $"{listen}|{ParseDohProtocols(_config.Get(DnsConfigKeys.DohProtocols, DnsConfigKeys.DefaultDohProtocols))}";
+        return listen.Length != 0 ? key + "\n" + _config.Get(DnsConfigKeys.Certificate, "") : key;
+    }
 
     /// <summary>
     /// Reads the HTTP versions of <see cref="DnsConfigKeys.DohProtocols"/>: "http1", "http2", "http3" (also "h1", "h2",
@@ -704,16 +784,21 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     private async Task StartDnsListenersAsync(CancellationToken cancellationToken)
     {
         string listen = DnsListenText();
-        _listenKey = listen;
+        _listenKey = ListenKey();
         ListenerError = null;
         try
         {
             string[] specs = SplitList(listen);
             if (specs.Length == 0) return;
-            bool needsCertificate = specs.Any(s => s.StartsWith("tls://", StringComparison.OrdinalIgnoreCase) || s.StartsWith("dot://", StringComparison.OrdinalIgnoreCase));
+            bool needsCertificate = specs.Any(UsesTls);
             X509Certificate2? certificate = null;
             X509Certificate2Collection? chain = null;
-            if (needsCertificate) (certificate, chain) = await GetCertificateAsync(cancellationToken).ConfigureAwait(false);
+            if (needsCertificate)
+            {
+                (certificate, chain) = await GetCertificateAsync(cancellationToken).ConfigureAwait(false);
+                // The call stores a new certificate if the store has none: that one is the certificate in use.
+                _listenKey = ListenKey();
+            }
 
             var options = new DnsServerOptions { ErrorHandler = (e, where) => _logger.LogWarning("DNS listener: {Where}: {Error}", where, e.Message) };
             foreach (string spec in specs) options.Endpoints.AddRange(DnsListenEndpoint.Parse(spec, certificate, chain));
@@ -757,6 +842,8 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         try
         {
             (X509Certificate2 certificate, X509Certificate2Collection chain) = await GetCertificateAsync(cancellationToken).ConfigureAwait(false);
+            // The call stores a new certificate if the store has none: that one is the certificate in use.
+            _dohKey = DohKey();
             var options = new DohServerOptions
             {
                 Certificate = certificate,
@@ -991,7 +1078,9 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
-                    _logger.LogError(e, "The reload for the token '{Token}' failed.", token.Name);
+                    _logger.LogError(e, "The reload for the token '{Token}' failed. The next poll tries again.", token.Name);
+                    // The change is not applied: without this line the server ignores it until the token changes again.
+                    _knownTokens.Remove(token.Name);
                 }
             }
 

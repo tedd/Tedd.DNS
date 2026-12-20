@@ -148,10 +148,28 @@ internal sealed class CacheSharing : IAsyncDisposable
         }
     }
 
-    /// <summary>Asks the writer to write soon.</summary>
+    /// <summary>Asks the writer to write soon. Safe from more than one thread at the same time.</summary>
     public void RequestWrite()
     {
-        if (_signal.CurrentCount == 0) _signal.Release();
+        if (_signal.CurrentCount != 0) return;
+        try
+        {
+            _signal.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+            // Another caller gave the signal between the test and the release: the writer has its signal.
+        }
+    }
+
+    /// <summary>
+    /// Asks the writer to delete the rows past the grace period at its next write, which starts soon. Without this, a
+    /// shorter grace period applies to the store only at the next deletion, up to 10 minutes later.
+    /// </summary>
+    public void RequestPurge()
+    {
+        Volatile.Write(ref _nextPurge, 0);
+        RequestWrite();
     }
 
     /// <summary>Writes the pending deletions and the changed responses now, and deletes old rows at most every 10 minutes.</summary>
@@ -229,9 +247,9 @@ internal sealed class CacheSharing : IAsyncDisposable
             }
 
             long now = Environment.TickCount64;
-            if (caches.Count != 0 && now >= _nextPurge)
+            if (caches.Count != 0 && now >= Volatile.Read(ref _nextPurge))
             {
-                _nextPurge = now + PurgeIntervalMilliseconds;
+                Volatile.Write(ref _nextPurge, now + PurgeIntervalMilliseconds);
                 long before = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - retention;
                 long purged = await _store.PurgeCacheAsync(before, cancellationToken).ConfigureAwait(false);
                 if (purged > 0) _logger.LogDebug("Deleted {Count} cached responses past their grace period from the storage module.", purged);

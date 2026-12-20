@@ -474,9 +474,13 @@ public sealed class CacheSharingTests
     }
 
     /// <summary>A store whose cache store fails on request; everything else goes to the memory module.</summary>
-    private sealed class FailingCacheIo(MemoryIoModule inner) : IDnsIoModule, IDnsCacheStore
+    internal sealed class FailingCacheIo(MemoryIoModule inner) : IDnsIoModule, IDnsCacheStore
     {
         public bool FailReads;
+        /// <summary>The number of the next reads of the configuration that fail.</summary>
+        public int ConfigReadFailures;
+        /// <summary>The argument of each purge of the query log.</summary>
+        public List<long> LogPurges { get; } = [];
         public int WriteFailures;
         public int FailOnWriteCall;
         public int FailOnDeleteCall;
@@ -487,7 +491,8 @@ public sealed class CacheSharingTests
 
         public string Name => "failing";
         public ValueTask InitializeAsync(string configuration, CancellationToken cancellationToken = default) => inner.InitializeAsync(configuration, cancellationToken);
-        public ValueTask<IReadOnlyDictionary<string, string>> GetConfigAsync(CancellationToken cancellationToken = default) => inner.GetConfigAsync(cancellationToken);
+        public ValueTask<IReadOnlyDictionary<string, string>> GetConfigAsync(CancellationToken cancellationToken = default) =>
+            ConfigReadFailures > 0 && ConfigReadFailures-- > 0 ? throw new IOException("The store is not available (test).") : inner.GetConfigAsync(cancellationToken);
         public ValueTask SetConfigAsync(string key, string? value, CancellationToken cancellationToken = default) => inner.SetConfigAsync(key, value, cancellationToken);
         public ValueTask<IReadOnlyList<DnsScriptSource>> GetScriptsAsync(CancellationToken cancellationToken = default) => inner.GetScriptsAsync(cancellationToken);
         public ValueTask SaveScriptAsync(DnsScriptSource script, CancellationToken cancellationToken = default) => inner.SaveScriptAsync(script, cancellationToken);
@@ -512,7 +517,11 @@ public sealed class CacheSharingTests
         public ValueTask<long> TouchSyncTokenAsync(string name, CancellationToken cancellationToken = default) => inner.TouchSyncTokenAsync(name, cancellationToken);
         public ValueTask AppendQueryLogAsync(long writtenAt, int recordCount, ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) => inner.AppendQueryLogAsync(writtenAt, recordCount, data, cancellationToken);
         public IAsyncEnumerable<QueryLogBatch> ReadQueryLogAsync(long writtenAfter, CancellationToken cancellationToken = default) => inner.ReadQueryLogAsync(writtenAfter, cancellationToken);
-        public ValueTask<long> PurgeQueryLogAsync(long writtenBefore, CancellationToken cancellationToken = default) => inner.PurgeQueryLogAsync(writtenBefore, cancellationToken);
+        public ValueTask<long> PurgeQueryLogAsync(long writtenBefore, CancellationToken cancellationToken = default)
+        {
+            lock (LogPurges) LogPurges.Add(writtenBefore);
+            return inner.PurgeQueryLogAsync(writtenBefore, cancellationToken);
+        }
         public ValueTask DisposeAsync() => inner.DisposeAsync();
 
         public ValueTask<long> WriteCacheAsync(IReadOnlyList<DnsCacheRow> rows, CancellationToken cancellationToken = default)

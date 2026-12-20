@@ -153,6 +153,13 @@ public sealed class RecursiveDnsClient : IDnsClient
     /// <summary>The entries of the shared step cache.</summary>
     public int StepCacheCount => _stepCache?.Count ?? 0;
 
+    /// <summary>
+    /// Applies decreased limits of <see cref="RecursiveDnsClientOptions.StepCache"/> to the step cache now
+    /// (<see cref="CachingDnsClient.Trim"/>).
+    /// </summary>
+    /// <returns>False if another removal was in progress and nothing was done.</returns>
+    public bool TrimStepCache() => _stepCache?.Trim() ?? true;
+
     private long Now
     {
         get
