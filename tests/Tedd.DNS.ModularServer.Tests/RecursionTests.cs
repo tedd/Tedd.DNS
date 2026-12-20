@@ -39,11 +39,12 @@ public sealed class RecursionTests
     }
 
     [TestMethod]
-    public async Task ForwardMode_IsTheDefault()
+    public async Task RecursiveMode_IsTheDefault()
     {
         await using ModularDnsServer server = await StartAsync(CreateInternet(), new MemoryIoModule());
-        Assert.IsFalse(server.IsRecursive);
-        Assert.AreSame(server.ForwardClient, server.Client);
+        Assert.IsTrue(server.IsRecursive);
+        Assert.AreSame(server.GetRootClient(), server.Client);
+        Assert.AreNotSame(server.ForwardClient, server.Client, "The upstream servers stay available to scripts.");
         Assert.HasCount(13, server.RootServers, "Without a stored list, the IPv4 addresses of the root servers of IANA.");
     }
 
@@ -112,14 +113,22 @@ public sealed class RecursionTests
     {
         FakeAuthorities internet = CreateInternet();
         var io = new MemoryIoModule();
-        await using ModularDnsServer server = await StartAsync(internet, io, (DnsConfigKeys.RootServers, Root));
+        await using ModularDnsServer server = await StartAsync(internet, io,
+            (DnsConfigKeys.Resolution, "forward"), (DnsConfigKeys.RootServers, Root));
         Assert.IsFalse(server.IsRecursive);
+        Assert.AreSame(server.ForwardClient, server.Client);
 
         await io.SetConfigAsync(DnsConfigKeys.Resolution, "recursive");
         await server.PollAsync();
 
         Assert.IsTrue(server.IsRecursive);
         Assert.AreSame(server.GetRootClient(), server.Client);
+
+        await io.SetConfigAsync(DnsConfigKeys.Resolution, "forward");
+        await server.PollAsync();
+
+        Assert.IsFalse(server.IsRecursive);
+        Assert.AreSame(server.ForwardClient, server.Client);
     }
 
     [TestMethod]
@@ -150,7 +159,8 @@ public sealed class RecursionTests
                     await response.ForwardAsync(Host.GetRootClient(dnssec: false), cancellationToken: cancellationToken);
             }
             """, Order: 10));
-        await using ModularDnsServer server = await StartAsync(internet, io, (DnsConfigKeys.RootServers, Root));
+        await using ModularDnsServer server = await StartAsync(internet, io,
+            (DnsConfigKeys.Resolution, "forward"), (DnsConfigKeys.RootServers, Root));
         AssertAllLoaded(server);
 
         Assert.AreEqual("192.0.2.77", AddressOf(await AskAsync(server, "www.example.com")));

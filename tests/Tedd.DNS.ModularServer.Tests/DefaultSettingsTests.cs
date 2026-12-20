@@ -46,4 +46,48 @@ public sealed class DefaultSettingsTests
         await server.PollAsync();
         Assert.AreEqual(0, options.QuickReplyStaleSeconds, "Off: an expired answer waits for the upstream servers.");
     }
+
+    [TestMethod]
+    public async Task AnEmptyStore_ResolvesFromTheRootServers_WithEmergencyModeAtLevelOne()
+    {
+        var io = new MemoryIoModule();
+        await using ModularDnsServer server = await StartAsync(io);
+
+        Assert.IsTrue(server.IsRecursive, "The resolution is from the root servers.");
+        Assert.IsTrue(server.Emergency.Options.Enabled, "Emergency mode is on.");
+        Assert.AreEqual(1, server.Emergency.Options.Level);
+        Assert.IsFalse(server.Emergency.Options.Force);
+        Assert.AreEqual(DnsUpstreamMode.Parallel, server.UpstreamMode, "A question to the upstream servers goes to all of them.");
+
+        // A value in the store has precedence, and its removal gives the default again.
+        await io.SetConfigAsync(DnsConfigKeys.Resolution, DnsConfigKeys.ResolutionForward);
+        await io.SetConfigAsync(DnsConfigKeys.UpstreamMode, DnsConfigKeys.UpstreamModeFailover);
+        await server.PollAsync();
+        Assert.IsFalse(server.IsRecursive);
+        Assert.AreEqual(DnsUpstreamMode.Failover, server.UpstreamMode);
+
+        await io.SetConfigAsync(DnsConfigKeys.Resolution, null);
+        await io.SetConfigAsync(DnsConfigKeys.UpstreamMode, null);
+        await server.PollAsync();
+        Assert.IsTrue(server.IsRecursive);
+        Assert.AreEqual(DnsUpstreamMode.Parallel, server.UpstreamMode);
+    }
+
+    [TestMethod]
+    [DataRow(null, true)]
+    [DataRow("", true)]
+    [DataRow("recursive", true)]
+    [DataRow(" Recursive ", true)]
+    [DataRow("forward", false)]
+    [DataRow("FORWARD", false)]
+    [DataRow("unknown", true)]
+    public void TheResolutionMode_IsFromTheRootServers_UnlessTheValueIsForward(string? raw, bool recursive) =>
+        Assert.AreEqual(recursive, ModularDnsServer.IsRecursiveResolution(raw));
+
+    [TestMethod]
+    public void TheDefaultUpstreamServers_AreCloudflareGoogleAndOpenDns()
+    {
+        string[] servers = DnsConfigKeys.DefaultUpstreams.Split([',', ' '], StringSplitOptions.RemoveEmptyEntries);
+        CollectionAssert.AreEqual(new[] { "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "208.67.222.222", "208.67.220.220" }, servers);
+    }
 }

@@ -57,6 +57,8 @@ internal sealed class WebTestHost : IAsyncDisposable
     public static async Task<WebTestHost> StartAsync(Func<WebTestHost, Task>? prepare, params (string Key, string Value)[] config)
     {
         var host = new WebTestHost();
+        // The servers of this test are upstream servers: the default mode resolves from the root servers.
+        await host.Io.SetConfigAsync(DnsConfigKeys.Resolution, DnsConfigKeys.ResolutionForward);
         await host.Io.SetConfigAsync(DnsConfigKeys.Upstreams, host.UpstreamEndPoint.ToString());
         // The cache would hide the second request for a name from the upstream counter.
         await host.Io.SetConfigAsync(DnsConfigKeys.CacheEnabled, "false");

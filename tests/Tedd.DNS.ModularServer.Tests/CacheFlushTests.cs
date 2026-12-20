@@ -82,6 +82,8 @@ public sealed class CacheFlushTests
     {
         await using var upstream = new Upstream();
         var io = new MemoryIoModule();
+        // The servers of this test are upstream servers: the default mode resolves from the root servers.
+        await io.SetConfigAsync(DnsConfigKeys.Resolution, DnsConfigKeys.ResolutionForward);
         await io.SetConfigAsync(DnsConfigKeys.Upstreams, upstream.EndPoint.ToString());
         // A request that is in the store before the start is old: it must not flush.
         await io.SetConfigAsync(DnsConfigKeys.CacheFlush, "old *");
@@ -121,6 +123,8 @@ public sealed class CacheFlushTests
     {
         await using var upstream = new Upstream();
         var io = new MemoryIoModule();
+        // The servers of this test are upstream servers: the default mode resolves from the root servers.
+        await io.SetConfigAsync(DnsConfigKeys.Resolution, DnsConfigKeys.ResolutionForward);
         await io.SetConfigAsync(DnsConfigKeys.Upstreams, upstream.EndPoint.ToString());
         Assert.IsTrue(await ModularDnsServer.InstallDefaultScriptAsync(io));
         await using ModularDnsServer server = await StartAsync(io);

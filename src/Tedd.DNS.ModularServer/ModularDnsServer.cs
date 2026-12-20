@@ -107,7 +107,9 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     /// <summary>The options of every response cache of the server, changed in place when the configuration changes.</summary>
     private readonly DnsCacheOptions _cacheOptions = new();
     private string _clientKey = "";
-    private DnsUpstreamMode _upstreamMode = DnsUpstreamMode.Failover;
+    private DnsUpstreamMode _upstreamMode = ParseUpstreamMode(null);
+    /// <summary>How a client for more than one upstream server sends a question.</summary>
+    internal DnsUpstreamMode UpstreamMode => _upstreamMode;
     /// <summary>The last value of <see cref="DnsConfigKeys.CacheFlush"/> that this server read, or null before the first read.</summary>
     private string? _cacheFlush;
     /// <summary>The response caches in the shared cache store of the storage module, or null if they are not shared.</summary>
@@ -320,7 +322,7 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
             _config.GetInt32(DnsConfigKeys.LogBufferBytes, 262_144), _config.GetInt32(DnsConfigKeys.LogResponseBytes, 512));
 
         string upstreams = _config.Get(DnsConfigKeys.Upstreams, DnsConfigKeys.DefaultUpstreams);
-        DnsUpstreamMode upstreamMode = ParseUpstreamMode(_config.Get(DnsConfigKeys.UpstreamMode, DnsConfigKeys.UpstreamModeFailover));
+        DnsUpstreamMode upstreamMode = ParseUpstreamMode(_config.Get(DnsConfigKeys.UpstreamMode, ""));
         _upstreamMode = upstreamMode;
         bool cacheEnabled = _config.GetBoolean(DnsConfigKeys.CacheEnabled, true);
         // The cache settings change the shared options in place: a change keeps the cached responses.
@@ -354,7 +356,7 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         ApplyRecursion(cacheEnabled);
         ApplySharing(cacheEnabled);
         _rootDnssec = _config.GetBoolean(DnsConfigKeys.RecursionDnssec, false);
-        bool recursive = _config.Get(DnsConfigKeys.Resolution, DnsConfigKeys.ResolutionForward).Trim().Equals(DnsConfigKeys.ResolutionRecursive, StringComparison.OrdinalIgnoreCase);
+        bool recursive = IsRecursiveResolution(_config.Get(DnsConfigKeys.Resolution, ""));
         if (recursive && _root is null) _logger.LogError("The resolution mode is 'recursive', but no list of root servers is valid. The upstream servers answer until the list is corrected.");
         _recursive = recursive && _root is not null;
         if (_recursive)
@@ -458,12 +460,26 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
         if (old is not null) DisposeLater(old);
     }
 
-    /// <summary>Parses <see cref="DnsConfigKeys.UpstreamMode"/> into a <see cref="DnsUpstreamMode"/>.</summary>
+    /// <summary>
+    /// True if a value of <see cref="DnsConfigKeys.Resolution"/> means the resolution from the root servers. An absent
+    /// value, and a value that is not a mode, is the default (<see cref="DnsConfigKeys.DefaultResolution"/>).
+    /// </summary>
+    public static bool IsRecursiveResolution(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        DnsConfigKeys.ResolutionRecursive => true,
+        DnsConfigKeys.ResolutionForward => false,
+        _ => DnsConfigKeys.DefaultResolution == DnsConfigKeys.ResolutionRecursive,
+    };
+
+    /// <summary>
+    /// Parses <see cref="DnsConfigKeys.UpstreamMode"/> into a <see cref="DnsUpstreamMode"/>. An absent value, and a value
+    /// that is not a mode, is the default (<see cref="DnsConfigKeys.DefaultUpstreamMode"/>): send to all.
+    /// </summary>
     public static DnsUpstreamMode ParseUpstreamMode(string? value) => value?.Trim().ToLowerInvariant() switch
     {
+        DnsConfigKeys.UpstreamModeFailover => DnsUpstreamMode.Failover,
         DnsConfigKeys.UpstreamModeRoundRobin or "roundrobin" => DnsUpstreamMode.RoundRobin,
-        DnsConfigKeys.UpstreamModeParallel or "all" => DnsUpstreamMode.Parallel,
-        _ => DnsUpstreamMode.Failover,
+        _ => DnsUpstreamMode.Parallel,
     };
 
     /// <summary>Formats a <see cref="DnsUpstreamMode"/> for storage in <see cref="DnsConfigKeys.UpstreamMode"/>.</summary>

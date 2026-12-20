@@ -100,7 +100,7 @@
                     <dt>Upstream servers</dt>
                     <dd>
                         <span class="mono">@Settings.Get(DnsConfigKeys.Upstreams, DnsConfigKeys.DefaultUpstreams)</span>
-                        <span class="badge badge-muted">@(ModularDnsServer.ParseUpstreamMode(Settings.Get(DnsConfigKeys.UpstreamMode, DnsConfigKeys.UpstreamModeFailover)) switch { DnsUpstreamMode.RoundRobin => "Round-robin", DnsUpstreamMode.Parallel => "Send to all", _ => "Primary with failover" })</span>
+                        <span class="badge badge-muted">@(ModularDnsServer.ParseUpstreamMode(Settings.Get(DnsConfigKeys.UpstreamMode)) switch { DnsUpstreamMode.RoundRobin => "Round-robin", DnsUpstreamMode.Parallel => "Send to all", _ => "Primary with failover" })</span>
                     </dd>
                     <dt>Root servers</dt>
                     <dd class="mono">@(string.IsNullOrWhiteSpace(Settings.Get(DnsConfigKeys.RootServers, "")) ? "The root servers of IANA" : Settings.Get(DnsConfigKeys.RootServers, ""))</dd>

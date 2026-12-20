@@ -35,6 +35,8 @@ public sealed class CacheSharingTests
     private static async Task<MemoryIoModule> StoreAsync(Upstream upstream)
     {
         var io = new MemoryIoModule();
+        // The servers of this test are upstream servers: the default mode resolves from the root servers.
+        await io.SetConfigAsync(DnsConfigKeys.Resolution, DnsConfigKeys.ResolutionForward);
         await io.SetConfigAsync(DnsConfigKeys.Upstreams, upstream.EndPoint.ToString());
         Assert.IsTrue(await ModularDnsServer.InstallDefaultScriptAsync(io));
         return io;

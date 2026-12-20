@@ -49,4 +49,24 @@ public sealed class SettingsDefaultTests
         Assert.AreEqual("true", SettingsCatalog.Find(DnsConfigKeys.CacheQuickReply)!.Default);
         StringAssert.StartsWith(SettingsCatalog.Find(DnsConfigKeys.CacheStaleSeconds)!.Default, "259200");
     }
+
+    [TestMethod]
+    public void TheCatalog_ShowsTheResolutionFromTheRootServers_AndParallelUpstreamServers()
+    {
+        Assert.AreEqual("recursive", SettingsCatalog.Find(DnsConfigKeys.Resolution)!.Default);
+        Assert.AreEqual("parallel", SettingsCatalog.Find(DnsConfigKeys.UpstreamMode)!.Default);
+        Assert.AreEqual("true", SettingsCatalog.Find(DnsConfigKeys.EmergencyEnabled)!.Default);
+        Assert.AreEqual("1", SettingsCatalog.Find(DnsConfigKeys.EmergencyLevel)!.Default);
+    }
+
+    [TestMethod]
+    public void TheDefaultUpstreamServers_AreTheResolversCloudflareGoogleAndOpenDns()
+    {
+        string[] expected = [.. new[] { "Cloudflare", "Google", "OpenDNS" }
+            .SelectMany(name => SettingsDnsRules.Resolvers.Single(resolver => resolver.Name == name).IPv4)];
+        string[] servers = SettingsDnsRules.SplitServers(DnsConfigKeys.DefaultUpstreams);
+        CollectionAssert.AreEqual(expected, servers);
+        CollectionAssert.AreEqual(servers, SettingsDnsRules.SplitServers(SettingsCatalog.Find(DnsConfigKeys.Upstreams)!.Default));
+        foreach (string server in servers) Assert.IsNull(SettingsDnsRules.ValidateServer(server), server);
+    }
 }

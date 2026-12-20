@@ -1,5 +1,6 @@
-// The default script of a new store: forward every request to the upstream servers and log it.
-// Upstream servers: configuration key "server.upstreams".
+// The default script of a new store: send every request to Host.Client and log it. Host.Client resolves from the root
+// servers (configuration key "server.resolution" = "recursive", the default) or sends to the upstream servers
+// ("forward", configuration key "server.upstreams").
 public sealed class Forward : DnsScript
 {
     public override ValueTask OnRequestAsync(DnsScriptRequest request, DnsScriptResponse response, CancellationToken cancellationToken)

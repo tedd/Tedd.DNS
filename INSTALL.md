@@ -47,8 +47,9 @@ Passkeys and the sign-in with Google or Microsoft Entra ID work only over HTTPS 
    does not show the key.
 2. Open `http://<server>:5380`. The server sends you to `/setup`.
 3. Enter the setup key and create the first administrator. The password needs 10 characters or more.
-4. Sign in. The dashboard opens, and the server already forwards requests to its default upstream resolvers
-   (1.1.1.1, 1.0.0.1, 8.8.8.8). Change them in **Settings > DNS**.
+4. Sign in. The dashboard opens, and the server already resolves requests itself, from the root servers. To send the
+   requests to upstream resolvers (by default those of Cloudflare, Google, and OpenDNS), change the resolution in
+   **Settings > DNS**.
 5. Add block lists in **Lists**, then [point your network to the server](#use-the-server-in-your-network).
 
 The setup key has no function after the first administrator exists.

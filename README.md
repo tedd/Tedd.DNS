@@ -186,13 +186,15 @@ your lists, and shows what happens. Its logic is a set of C# scripts that you ca
   regular-expression rules, groups of clients with their own rules, and a pause switch.
 - **Pi-hole import.** The backup page reads a Pi-hole 6 teleporter file (zip) and adds its lists, domain rules, groups,
   and clients. The import adds and never replaces; the page shows what it adds, and what it skips, before you confirm.
-- **Resolution.** Two modes. *Upstream servers* (default): the server forwards each question to upstream resolvers over
-  UDP, TCP, DNS over TLS, or DNS over HTTPS using a selectable strategy (*failover*, *round-robin*, or *parallel*), with
-  per-server latency metrics (p50/p95/p99 and error counts). *From the root servers*: the server resolves each name
-  itself, from the root servers down through the delegations, so that no upstream resolver sees the questions. It uses
-  QNAME minimisation (RFC 9156), a cache for each zone, and optional DNSSEC validation from the IANA trust anchors. The
-  root server list is editable. A conditional forwarding rule with the server `root` resolves one domain from the root
-  servers in the upstream mode; scripts can use both ways in both modes.
+- **Resolution.** Two modes. *From the root servers* (default): the server resolves each name itself, from the root
+  servers down through the delegations, so that no upstream resolver sees the questions. *Upstream servers*: the server
+  forwards each question to upstream resolvers over UDP, TCP, DNS over TLS, or DNS over HTTPS using a selectable
+  strategy (*parallel*, which is the default, *failover*, or *round-robin*), with per-server latency metrics
+  (p50/p95/p99 and error counts). The default upstream servers are those of Cloudflare, Google, and OpenDNS. The
+  resolution from the root servers uses QNAME minimisation (RFC 9156), a cache for each zone, and optional DNSSEC
+  validation from the IANA trust anchors. The root server list is editable. A conditional forwarding rule with the
+  server `root` resolves one domain from the root servers in the upstream mode; scripts can use both ways in both
+  modes.
 - **Cache & emergency mode.** Answers stay in pooled chunked memory for their TTL with three freshness controls:
   *Keep fresh* proactively refreshes cached answers in the last minute before expiry; *Refresh ahead* prefetches
   frequently used names in the last 10% of their TTL; and *Grace cache* keeps expired answers (three days by default) to
@@ -358,7 +360,7 @@ The current version is 0.5.1.
 
 - The target framework is .NET 10.
 - DNSSEC validation supports the RSA and ECDSA algorithms. Ed25519 and Ed448 are not supported.
-- The server forwards to upstream resolvers by default; it resolves from the root servers when you select that mode.
+- The server resolves from the root servers by default; it forwards to upstream resolvers when you select that mode.
   It is not a public authoritative server: no zone transfers, NOTIFY, or DNSSEC signing.
 - Scripts run inside the server process with full rights. Only administrators can change them.
 - The MySQL storage module is tested against MySQL 8.4, not yet against MariaDB. The PostgreSQL storage module

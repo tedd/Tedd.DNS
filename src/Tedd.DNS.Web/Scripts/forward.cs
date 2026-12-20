@@ -6,8 +6,8 @@
 // resolves the domain from the root servers in either mode.
 //
 // Settings (page Settings > DNS of the web interface):
-//   server.resolution    "forward" (default): Host.Client sends to the upstream servers;
-//                        "recursive": Host.Client resolves each name itself from the root servers.
+//   server.resolution    "recursive" (default): Host.Client resolves each name itself from the root servers;
+//                        "forward": Host.Client sends to the upstream servers.
 //   forward.conditional  the rules, for example:
 //                          home.lan=192.168.1.1
 //                          corp.example=10.0.0.53,10.0.0.54

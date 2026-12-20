@@ -593,15 +593,15 @@
 @code {
     private static readonly (string Value, string Title, string Text)[] ResolutionOptions =
     [
-        (DnsConfigKeys.ResolutionForward, "Upstream servers (default)", "Send each question to the upstream servers below. They resolve the name and see all questions. Emergency mode then has only the level All."),
-        (DnsConfigKeys.ResolutionRecursive, "From the root servers", "Resolve each name itself: ask a root server, then the servers of the top-level domain, then those of the domain. No upstream resolver sees the questions; the first question for a domain is slower."),
+        (DnsConfigKeys.ResolutionForward, "Upstream servers", "Send each question to the upstream servers below. They resolve the name and see all questions. Emergency mode then has only the level All."),
+        (DnsConfigKeys.ResolutionRecursive, "From the root servers (default)", "Resolve each name itself: ask a root server, then the servers of the top-level domain, then those of the domain. No upstream resolver sees the questions; the first question for a domain is slower."),
     ];
 
     private static readonly (string Value, string Title, string Text)[] UpstreamModeOptions =
     [
-        (DnsConfigKeys.UpstreamModeFailover, "Primary with failover (default)", "Send each question to the first server. The next servers are tried in order only when a server does not answer in time or answers with an error."),
+        (DnsConfigKeys.UpstreamModeFailover, "Primary with failover", "Send each question to the first server. The next servers are tried in order only when a server does not answer in time or answers with an error."),
         (DnsConfigKeys.UpstreamModeRoundRobin, "Round-robin", "Spread questions evenly across all servers in turn. If a server does not answer or answers with an error, the next server is tried."),
-        (DnsConfigKeys.UpstreamModeParallel, "Send to all, first answer wins", "Send each question to all servers at the same time and accept the first valid answer. All servers finish in the background so their response times are measured."),
+        (DnsConfigKeys.UpstreamModeParallel, "Send to all, first answer wins (default)", "Send each question to all servers at the same time and accept the first valid answer. All servers finish in the background so their response times are measured."),
     ];
 
     /// <summary>One line of the root server editor.</summary>
@@ -649,7 +649,7 @@
     {
         base.OnInitialized();
         resolutionDraft = NewDraft();
-        resolution = resolutionDraft.Add(DnsConfigKeys.Resolution, raw => raw?.Trim().ToLowerInvariant() == DnsConfigKeys.ResolutionRecursive ? DnsConfigKeys.ResolutionRecursive : DnsConfigKeys.ResolutionForward);
+        resolution = resolutionDraft.Add(DnsConfigKeys.Resolution, raw => ModularDnsServer.IsRecursiveResolution(raw) ? DnsConfigKeys.ResolutionRecursive : DnsConfigKeys.ResolutionForward);
         dnssec = resolutionDraft.ServerSwitch(DnsConfigKeys.RecursionDnssec, false);
         // An absent or empty value means the root servers of IANA: the field is empty then, and the editor shows that list.
         rootServers = resolutionDraft.Add(DnsConfigKeys.RootServers, raw => FormatRoots(SettingsDnsRules.SplitRoots(raw)));

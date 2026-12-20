@@ -38,6 +38,8 @@ public sealed class ListenerTests
     {
         await using var upstream = new Upstream();
         var io = new MemoryIoModule();
+        // The servers of this test are upstream servers: the default mode resolves from the root servers.
+        await io.SetConfigAsync(DnsConfigKeys.Resolution, DnsConfigKeys.ResolutionForward);
         await io.SetConfigAsync(DnsConfigKeys.Upstreams, upstream.EndPoint.ToString());
         Assert.IsTrue(await ModularDnsServer.InstallDefaultScriptAsync(io));
         await using var server = new ModularDnsServer(io, new ModularDnsServerOptions
@@ -98,6 +100,8 @@ public sealed class ListenerTests
         await using (var temporary = new Upstream()) closed = temporary.EndPoint;
 
         var io = new MemoryIoModule();
+        // The servers of this test are upstream servers: the default mode resolves from the root servers.
+        await io.SetConfigAsync(DnsConfigKeys.Resolution, DnsConfigKeys.ResolutionForward);
         await io.SetConfigAsync(DnsConfigKeys.Upstreams, closed.ToString());
         await ModularDnsServer.InstallDefaultScriptAsync(io);
         await using ModularDnsServer server = await StartAsync(io);
@@ -112,6 +116,8 @@ public sealed class ListenerTests
         await using var first = new Upstream();
         await using var second = new Upstream();
         var io = new MemoryIoModule();
+        // The servers of this test are upstream servers: the default mode resolves from the root servers.
+        await io.SetConfigAsync(DnsConfigKeys.Resolution, DnsConfigKeys.ResolutionForward);
         await io.SetConfigAsync(DnsConfigKeys.Upstreams, first.EndPoint.ToString());
         await io.SetConfigAsync(DnsConfigKeys.CacheEnabled, "false");
         await ModularDnsServer.InstallDefaultScriptAsync(io);
@@ -138,6 +144,8 @@ public sealed class ListenerTests
     {
         await using var upstream = new Upstream();
         var io = new MemoryIoModule();
+        // The servers of this test are upstream servers: the default mode resolves from the root servers.
+        await io.SetConfigAsync(DnsConfigKeys.Resolution, DnsConfigKeys.ResolutionForward);
         await io.SetConfigAsync(DnsConfigKeys.Upstreams, upstream.EndPoint.ToString());
         await ModularDnsServer.InstallDefaultScriptAsync(io);
         await io.SetConfigAsync(DnsConfigKeys.DohListen, "127.0.0.1:0");

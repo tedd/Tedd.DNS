@@ -4,15 +4,15 @@ namespace Tedd.DNS.ModularServer.Tests;
 public sealed class UpstreamModeConfigTests
 {
     [TestMethod]
-    [DataRow(null, DnsUpstreamMode.Failover)]
-    [DataRow("", DnsUpstreamMode.Failover)]
+    [DataRow(null, DnsUpstreamMode.Parallel)]
+    [DataRow("", DnsUpstreamMode.Parallel)]
     [DataRow("failover", DnsUpstreamMode.Failover)]
     [DataRow("round-robin", DnsUpstreamMode.RoundRobin)]
     [DataRow("roundrobin", DnsUpstreamMode.RoundRobin)]
     [DataRow("ROUND-ROBIN", DnsUpstreamMode.RoundRobin)]
     [DataRow("parallel", DnsUpstreamMode.Parallel)]
     [DataRow("all", DnsUpstreamMode.Parallel)]
-    [DataRow("unknown", DnsUpstreamMode.Failover)]
+    [DataRow("unknown", DnsUpstreamMode.Parallel)]
     public void ParseUpstreamMode_MapsExpectedValues(string? raw, DnsUpstreamMode expected)
     {
         Assert.AreEqual(expected, ModularDnsServer.ParseUpstreamMode(raw));

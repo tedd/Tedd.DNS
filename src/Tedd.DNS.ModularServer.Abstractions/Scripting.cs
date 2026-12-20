@@ -676,14 +676,16 @@ public static class DnsConfigKeys
     public const string Upstreams = "server.upstreams";
     /// <summary>
     /// How queries are sent when multiple upstream servers are configured:
-    /// <see cref="UpstreamModeFailover"/> (default, primary with failover),
+    /// <see cref="UpstreamModeFailover"/> (primary with failover),
     /// <see cref="UpstreamModeRoundRobin"/> (rotate across servers), or
-    /// <see cref="UpstreamModeParallel"/> (send to all and accept the first valid answer).
+    /// <see cref="UpstreamModeParallel"/> (send to all and accept the first valid answer; the default,
+    /// <see cref="DefaultUpstreamMode"/>).
     /// </summary>
     public const string UpstreamMode = "server.upstreamMode";
     /// <summary>
-    /// The resolution mode of <see cref="IDnsScriptHost.Client"/>: "forward" (default) sends the questions to the
-    /// upstream servers; "recursive" resolves them from the root servers.
+    /// The resolution mode of <see cref="IDnsScriptHost.Client"/>: "recursive" (the default,
+    /// <see cref="DefaultResolution"/>) resolves the questions from the root servers; "forward" sends them to the
+    /// upstream servers.
     /// </summary>
     public const string Resolution = "server.resolution";
     /// <summary>
@@ -819,20 +821,25 @@ public static class DnsConfigKeys
 
     public const string DefaultListen = "*";
     public const string DefaultDohProtocols = "http1, http2";
-    public const string DefaultUpstreams = "1.1.1.1, 1.0.0.1, 8.8.8.8";
+    /// <summary>The default of <see cref="Upstreams"/>: the IPv4 servers of Cloudflare, Google, and OpenDNS.</summary>
+    public const string DefaultUpstreams = "1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, 208.67.222.222, 208.67.220.220";
     public const string DefaultDiscoveryDomain = "home.lan";
     public const int DefaultDiscoveryTtl = 300;
     public const int DefaultDiscoveryBrowseSeconds = 300;
-    /// <summary>The value of <see cref="Resolution"/> for the upstream servers (the default).</summary>
+    /// <summary>The value of <see cref="Resolution"/> for the upstream servers.</summary>
     public const string ResolutionForward = "forward";
     /// <summary>The value of <see cref="Resolution"/> for the resolution from the root servers.</summary>
     public const string ResolutionRecursive = "recursive";
-    /// <summary>The value of <see cref="UpstreamMode"/> for primary with failover (the default).</summary>
+    /// <summary>The default of <see cref="Resolution"/>: the resolution from the root servers.</summary>
+    public const string DefaultResolution = ResolutionRecursive;
+    /// <summary>The value of <see cref="UpstreamMode"/> for primary with failover.</summary>
     public const string UpstreamModeFailover = "failover";
     /// <summary>The value of <see cref="UpstreamMode"/> for round-robin across upstream servers.</summary>
     public const string UpstreamModeRoundRobin = "round-robin";
     /// <summary>The value of <see cref="UpstreamMode"/> for sending to all upstream servers and accepting the first valid answer.</summary>
     public const string UpstreamModeParallel = "parallel";
+    /// <summary>The default of <see cref="UpstreamMode"/>: send to all upstream servers.</summary>
+    public const string DefaultUpstreamMode = UpstreamModeParallel;
     /// <summary>The default of <see cref="RecursionMinimiseLabels"/>: the root, the top-level domain, and the domain below it.</summary>
     public const int DefaultMinimiseLabels = 3;
     /// <summary>The default of <see cref="CacheStaleSeconds"/>: three days.</summary>
