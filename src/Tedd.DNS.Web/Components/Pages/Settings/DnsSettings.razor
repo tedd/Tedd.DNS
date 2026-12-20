@@ -53,7 +53,15 @@
                 }
                 else
                 {
-                    <ol class="settings-list settings-roots">
+                    <button type="button" class="settings-fold" aria-expanded="@(RootsShown ? "true" : "false")" aria-controls="dns-root-list" @onclick="() => rootsOpen = !RootsShown">
+                        <Icon Name="chevron-right" />
+                        <span>@RootsSummary()</span>
+                        <span class="settings-fold-action">@(RootsShown ? "Hide the list" : "Show the list")</span>
+                    </button>
+                }
+                @if (roots.Count != 0 && RootsShown)
+                {
+                    <ol class="settings-list settings-roots" id="dns-root-list">
                         @foreach (RootLine line in roots)
                         {
                             string? error = SettingsDnsRules.ValidateRoot(line.Text);
@@ -77,13 +85,16 @@
                         }
                     </ol>
                 }
-                <form class="input-group" style="margin-top:.5rem" @onsubmit="AddRoots">
-                    <input id="dns-root-new" class="input mono @(newRootError is null ? "" : "invalid")" placeholder="198.41.0.4" autocomplete="off" spellcheck="false" @bind="newRoot" @bind:event="oninput" />
-                    <button type="submit" class="btn" disabled="@string.IsNullOrWhiteSpace(newRoot)"><Icon Name="plus" /> Add</button>
-                </form>
-                @if (newRootError is not null)
+                @if (roots.Count == 0 || RootsShown)
                 {
-                    <div class="field-error" role="alert">@newRootError</div>
+                    <form class="input-group" style="margin-top:.5rem" @onsubmit="AddRoots">
+                        <input id="dns-root-new" class="input mono @(newRootError is null ? "" : "invalid")" placeholder="198.41.0.4" autocomplete="off" spellcheck="false" @bind="newRoot" @bind:event="oninput" />
+                        <button type="submit" class="btn" disabled="@string.IsNullOrWhiteSpace(newRoot)"><Icon Name="plus" /> Add</button>
+                    </form>
+                    @if (newRootError is not null)
+                    {
+                        <div class="field-error" role="alert">@newRootError</div>
+                    }
                 }
             </ChildContent>
         </SettingsRow>
@@ -611,6 +622,8 @@
     private List<RootLine> roots = [];
     private string newRoot = "";
     private string? newRootError;
+    /// <summary>The user opened the list of root servers. The list is long, so it starts closed.</summary>
+    private bool rootsOpen;
     private SettingsDraft upstreamDraft = default!, forwardDraft = default!, limitDraft = default!, engineDraft = default!;
     private SettingsField upstreams = default!, upstreamMode = default!, forwarding = default!, limitCount = default!, limitSeconds = default!, cacheEnabled = default!, cacheEntries = default!, cacheStale = default!, cacheQuickReply = default!, cacheQuick = default!, cacheRefreshAge = default!, cacheKeepFresh = default!, cacheShare = default!, cacheShareWrite = default!, unhandled = default!, syncSeconds = default!;
     private SettingsDraft dohDraft = default!;
@@ -682,6 +695,8 @@
             && raw?.Trim().ToLowerInvariant() is not ("false" or "0" or "off" or "no") ? "true" : "false");
         dohProtocols = dohDraft.Add(DnsConfigKeys.DohProtocols, raw => ModularDnsServer.FormatDohProtocols(ModularDnsServer.ParseDohProtocols(raw)));
         OnStoredValuesChanged();
+        // A changed list of root servers is one that the administrator must see; the list of IANA starts closed.
+        rootsOpen = rootServers.Stored.Length != 0;
         // The state of DNS over HTTPS changes after a save and after a change by another administrator.
         StartTimer(TimeSpan.FromSeconds(2));
     }
@@ -708,6 +723,21 @@
     }
 
     // ----- Resolution -----
+
+    /// <summary>
+    /// True if the list of root servers shows: the user opened it, or it has an entry or a message that the user must see
+    /// (an address that is not valid, a message of the save), which a closed list would hide.
+    /// </summary>
+    private bool RootsShown => rootsOpen || rootServers.Error is not null || newRootError is not null
+        || roots.Exists(line => SettingsDnsRules.ValidateRoot(line.Text) is not null);
+
+    /// <summary>The line that stands for the closed list: the number of addresses, and how many of them are in use.</summary>
+    private string RootsSummary()
+    {
+        int unused = ipv6.IsOn ? 0 : roots.Count(line => SettingsDnsRules.IsIPv6Root(line.Text));
+        string count = roots.Count == 1 ? "1 address" : $"{roots.Count} addresses";
+        return unused == 0 ? count : $"{count}, {unused} of them IPv6 and not in use";
+    }
 
     /// <summary>The stored form of a root list: empty for the root servers of IANA in their order, else the entries with ", " between them.</summary>
     private static string FormatRoots(IEnumerable<string> list)
