@@ -776,4 +776,70 @@ public sealed class BuiltInScriptTests
         Assert.AreEqual(Upstream, await host.AddressAsync("ads.example", client: "10.20.0.2"));
         Assert.AreEqual("0.0.0.0", await host.AddressAsync("ads.example", client: "10.30.0.2"));
     }
+
+    [TestMethod]
+    public async Task Blocking_VerdictCache_InvalidatesOnListRuleGroupChangesAndRespectsModeAndGroups()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync();
+        var blockList = new SubscribedList { Address = "memory-wc", Kind = ListKind.Block, Format = ListFormat.Wildcard };
+        var allowList = new SubscribedList { Address = "memory-allow", Kind = ListKind.Allow };
+        await host.Data.Lists.SaveAsync(blockList);
+        await host.Data.Lists.SaveAsync(allowList);
+        await host.Io.ReplaceListAsync(blockList.StoreName, ["*telemetry*.example.com"]);
+        await host.Io.ReplaceListAsync(allowList.StoreName, []);
+        await host.Data.RebuildRuntimeAsync();
+
+        // Populate cached verdicts: blocked by wildcard list + allowed domain.
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("events.telemetry.example.com"));
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("EVENTS.telemetry.example.com"), "Cached hit is case-insensitive.");
+        Assert.AreEqual("::", await host.AddressAsync("events.telemetry.example.com", DnsRecordType.AAAA), "Cached verdict applies across record types.");
+        Assert.AreEqual(Upstream, await host.AddressAsync("www.example.com"));
+        Assert.AreEqual(Upstream, await host.AddressAsync("www.example.com"));
+
+        // Exact query status is preserved on cached hits.
+        long blockedListBefore = host.Server.GetStatistics()[DnsQueryStatus.BlockedList];
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("events.telemetry.example.com"));
+        Assert.AreEqual(blockedListBefore + 1, host.Server.GetStatistics()[DnsQueryStatus.BlockedList]);
+
+        // Changing blocking.mode and blocking.ttl applies immediately even for cached verdicts.
+        await host.Settings.SetAsync(UiConfigKeys.BlockingMode, "nxdomain");
+        await host.Host.NotifyChangedAsync();
+        Assert.AreEqual(DnsResponseCode.NameError, (await host.AskAsync("events.telemetry.example.com"))!.ResponseCode);
+        await host.Settings.SetAsync(UiConfigKeys.BlockingMode, "null");
+        await host.Settings.SetAsync(UiConfigKeys.BlockingTtl, "42");
+        await host.Host.NotifyChangedAsync();
+        DnsMessage? withNewTtl = await host.AskAsync("events.telemetry.example.com");
+        Assert.AreEqual(42u, withNewTtl!.Answers[0].Ttl);
+
+        // Updating ONLY the subscribed block list (without rt.groups changing) invalidates cached verdicts.
+        await host.Io.ReplaceListAsync(blockList.StoreName, ["*ads*.example.com"]);
+        await host.Server.PollAsync();
+        Assert.AreEqual(Upstream, await host.AddressAsync("events.telemetry.example.com"), "Previously blocked domain must be allowed after list update.");
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("banner.ads.example.com"), "Newly blocked wildcard must take effect immediately.");
+
+        // Updating ONLY the subscribed allow list invalidates cached verdicts.
+        await host.Io.ReplaceListAsync(allowList.StoreName, ["banner.ads.example.com"]);
+        await host.Server.PollAsync();
+        Assert.AreEqual(Upstream, await host.AddressAsync("banner.ads.example.com"), "Allow list update must override previously cached block.");
+
+        // Updating ONLY a rule list (rt.g.default.deny) invalidates cached verdicts.
+        await host.Io.ReplaceListAsync("rt.g.default.deny", ["www.example.com"]);
+        await host.Server.PollAsync();
+        long blockedExactBefore = host.Server.GetStatistics()[DnsQueryStatus.BlockedExact];
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("www.example.com"));
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("www.example.com"));
+        Assert.AreEqual(blockedExactBefore + 2, host.Server.GetStatistics()[DnsQueryStatus.BlockedExact]);
+
+        // Multi-group isolation: another group does not inherit default's cached verdict.
+        await host.AddRuleAsync("www.example.com");
+        var open = new DnsGroup { Name = "Open" };
+        await host.Data.Groups.SaveAsync(open);
+        await host.Data.Clients.SaveAsync(new DnsClientEntry { Address = "192.168.50.10", GroupIds = [open.Id] });
+        await host.Data.RebuildRuntimeAsync();
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("www.example.com", client: "192.168.50.1"));
+        Assert.AreEqual(Upstream, await host.AddressAsync("www.example.com", client: "192.168.50.10"));
+        // Repeat both to hit the verdict cache for each group set.
+        Assert.AreEqual("0.0.0.0", await host.AddressAsync("www.example.com", client: "192.168.50.2"));
+        Assert.AreEqual(Upstream, await host.AddressAsync("www.example.com", client: "192.168.50.10"));
+    }
 }
