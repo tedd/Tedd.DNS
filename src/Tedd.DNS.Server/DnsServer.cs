@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Security;
@@ -15,11 +16,22 @@ namespace Tedd.DNS.Server;
 /// </summary>
 public sealed class DnsRequestContext
 {
+    private NetEndPoint _remoteEndPoint;
+    private NetEndPoint _localEndPoint;
+
     /// <summary>The address and port of the requester.</summary>
-    public NetEndPoint RemoteEndPoint { get; internal set; }
+    public NetEndPoint RemoteEndPoint { get => _remoteEndPoint; internal set => _remoteEndPoint = value; }
 
     /// <summary>The server address and port the request arrived on.</summary>
-    public NetEndPoint LocalEndPoint { get; internal set; }
+    public NetEndPoint LocalEndPoint { get => _localEndPoint; internal set => _localEndPoint = value; }
+
+    /// <summary>Direct reference to <see cref="RemoteEndPoint"/> to avoid copying on hot server paths.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public ref readonly NetEndPoint RemoteEndPointRef => ref _remoteEndPoint;
+
+    /// <summary>Direct reference to <see cref="LocalEndPoint"/> to avoid copying on hot server paths.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public ref readonly NetEndPoint LocalEndPointRef => ref _localEndPoint;
 
     public DnsTransportProtocol Protocol { get; internal set; }
 

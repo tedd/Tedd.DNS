@@ -25,7 +25,8 @@ internal sealed class LoadedScript(string name, string typeName, int order, IDns
     public readonly int Order = order;
     public readonly IDnsScript Instance = instance;
     public readonly ScriptHost Host = host;
-    public readonly bool HandlesRequest = Overrides(instance.GetType(), nameof(IDnsScript.OnRequestAsync));
+    public readonly bool HandlesRequest = Overrides(instance.GetType(), nameof(IDnsScript.OnRequestAsync)) || OverridesSyncRequest(instance.GetType());
+    public readonly bool HasSyncRequest = OverridesSyncRequest(instance.GetType());
     public readonly bool HandlesResponse = Overrides(instance.GetType(), nameof(IDnsScript.OnResponseAsync));
     public readonly bool HandlesSync = Overrides(instance.GetType(), nameof(IDnsScript.OnSyncAsync));
     public readonly bool HandlesDiscovery = Overrides(instance.GetType(), nameof(IDnsScript.OnDiscoveryAsync));
@@ -56,6 +57,14 @@ internal sealed class LoadedScript(string name, string typeName, int order, IDns
             return true;
         }
         return false;
+    }
+
+    private static bool OverridesSyncRequest(Type type)
+    {
+        if (!typeof(DnsScript).IsAssignableFrom(type)) return false;
+        MethodInfo? actual = type.GetMethod(nameof(DnsScript.TryOnRequest), BindingFlags.Instance | BindingFlags.Public,
+            [typeof(DnsScriptRequest), typeof(DnsScriptResponse)]);
+        return actual is not null && actual.DeclaringType != typeof(DnsScript);
     }
 
     /// <summary>Counts an exception and reports it, at most one time each second for each script.</summary>
@@ -231,11 +240,19 @@ internal sealed class ScriptGeneration
     private readonly ScriptLoadContext _context = new();
     private readonly List<(DnsScriptSource Source, List<string> Types, List<ScriptDiagnostic> Diagnostics)> _sources = [];
 
+    internal readonly record struct FastRequestEntry(DnsScript Script, bool IsSync);
+
     public LoadedScript[] All = [];
     public LoadedScript[] RequestChain = [];
+    /// <summary>Non-null when every script in <see cref="RequestChain"/> derives from <see cref="DnsScript"/>, enabling direct virtual dispatch.</summary>
+    public FastRequestEntry[]? FastRequestChain;
     public LoadedScript[] ResponseChain = [];
     public LoadedScript[] SyncChain = [];
     public LoadedScript[] DiscoveryChain = [];
+    /// <summary>True if any loaded script references <see cref="DnsScriptRequest.Timestamp"/> or <see cref="DnsScriptRequest.Elapsed"/>.</summary>
+    public bool NeedsTimestamp;
+    /// <summary>True if any loaded script writes to the query log (which reads <see cref="DnsScriptRequest.Elapsed"/> when logging is enabled).</summary>
+    public bool NeedsLogTimestamp;
     public readonly ConcurrentDictionary<string, object> Shared = new(StringComparer.Ordinal);
 
     private ScriptGeneration(ModularDnsServer server) => _server = server;
@@ -289,6 +306,10 @@ internal sealed class ScriptGeneration
                     await instance.StartupAsync(host, cancellationToken).ConfigureAwait(false);
                     loaded.Add(script);
                     types.Add(script.TypeName);
+                    if (source.Code.Contains("Timestamp", StringComparison.Ordinal) || source.Code.Contains("Elapsed", StringComparison.Ordinal))
+                        generation.NeedsTimestamp = true;
+                    if (source.Code.Contains(".Log.Write", StringComparison.Ordinal))
+                        generation.NeedsLogTimestamp = true;
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
@@ -300,6 +321,8 @@ internal sealed class ScriptGeneration
         }
         generation.All = [.. loaded];
         generation.RequestChain = [.. loaded.Where(s => s.HandlesRequest)];
+        if (generation.RequestChain.Length > 0 && Array.TrueForAll(generation.RequestChain, static s => s.Instance is DnsScript))
+            generation.FastRequestChain = Array.ConvertAll(generation.RequestChain, static s => new FastRequestEntry((DnsScript)s.Instance, s.HasSyncRequest));
         generation.ResponseChain = [.. loaded.Where(s => s.HandlesResponse)];
         generation.SyncChain = [.. loaded.Where(s => s.HandlesSync)];
         generation.DiscoveryChain = [.. loaded.Where(s => s.HandlesDiscovery)];

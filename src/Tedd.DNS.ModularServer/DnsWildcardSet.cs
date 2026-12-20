@@ -76,9 +76,14 @@ public sealed class DnsWildcardSet
     }
 
     /// <summary>True if one of the patterns matches the full name.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsMatch(ReadOnlySpan<char> name)
     {
-        if (_patterns.Length == 0) return false;
+        if (_patterns.Length == 0 || name.IsEmpty) return false;
+        char first = name[0];
+        char last = name[^1];
+        if ((uint)(first - 0x21) <= (0x7E - 0x21) && first != '#' && (uint)(last - 0x21) <= (0x7E - 0x21) && last != '.')
+            return _set.IsMatch(name);
         name = Normalize(name);
         return !name.IsEmpty && _set.IsMatch(name);
     }

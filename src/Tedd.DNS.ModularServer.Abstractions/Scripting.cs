@@ -1,8 +1,11 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Tedd.DNS.Client;
 
 namespace Tedd.DNS.Modular;
@@ -64,6 +67,13 @@ public abstract class DnsScript : IDnsScript
 
     /// <inheritdoc cref="IDnsScript.StartupAsync"/>
     public virtual ValueTask StartupAsync(CancellationToken cancellationToken) => default;
+    /// <summary>
+    /// Optional synchronous fast path for scripts that complete request handling without awaiting.
+    /// Return <see langword="true"/> when complete (whether handled or passed through); return <see langword="false"/>
+    /// to run <see cref="OnRequestAsync"/>.
+    /// </summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public virtual bool TryOnRequest(DnsScriptRequest request, DnsScriptResponse response) => false;
     /// <inheritdoc/>
     public virtual ValueTask OnRequestAsync(DnsScriptRequest request, DnsScriptResponse response, CancellationToken cancellationToken) => default;
     /// <inheritdoc/>
@@ -132,17 +142,52 @@ public sealed class DnsScriptRequest
     private readonly char[] _nameChars = new char[DnsName.MaxWireLength * 4];
     private int _nameWireLength;
     private int _nameCharsLength;
+    private long _timestamp;
     private string? _nameString;
     private DnsMessage? _message;
     private Dictionary<string, object?>? _items;
     private Memory<byte> _data;
+    private NetAddress _remoteAddress;
+    private NetEndPoint _localEndPoint;
+    private DnsHeader _header;
+
+    /// <summary>End offset of a simple uncompressed non-root single question (0 otherwise), for fast response writers.</summary>
+    internal int SimpleQuestionEnd { get; private set; }
+
+    /// <summary>Direct reference to <see cref="RemoteAddress"/> for zero-copy internal callers.</summary>
+    internal ref readonly NetAddress RemoteAddressRef
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => ref _remoteAddress;
+    }
+
+    /// <summary>Direct reference to the lower-cased wire name buffer for zero-bounds-check internal callers.</summary>
+    internal ref byte QuestionNameWireRef
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => ref MemoryMarshal.GetArrayDataReference(_nameWire);
+    }
+
+    /// <summary>Length in bytes of <see cref="QuestionNameWire"/>.</summary>
+    internal int QuestionNameWireLength
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _nameWireLength;
+    }
+
+    /// <summary>Span over the raw request wire bytes without Span-to-ReadOnlySpan conversion overhead.</summary>
+    internal Span<byte> BufferSpan
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _data.Span;
+    }
 
     /// <summary>The address of the requester. IPv4-mapped IPv6 addresses are given as IPv4.</summary>
-    public NetAddress RemoteAddress { get; private set; }
+    public NetAddress RemoteAddress => _remoteAddress;
     public int RemotePort { get; private set; }
     /// <summary>The server address that received the request.</summary>
-    public NetAddress LocalAddress { get; private set; }
-    public int LocalPort { get; private set; }
+    public NetAddress LocalAddress => _localEndPoint.Address.Unmap();
+    public int LocalPort => _localEndPoint.Port;
     public DnsTransportProtocol Protocol { get; private set; }
 
     /// <summary>The request in wire format.</summary>
@@ -151,7 +196,7 @@ public sealed class DnsScriptRequest
     /// <summary>The request buffer. <c>ForwardAsync</c> changes the identifier in it during the call and restores it.</summary>
     public Memory<byte> Buffer => _data;
 
-    public DnsHeader Header { get; private set; }
+    public DnsHeader Header => _header;
 
     /// <summary>False if the request has no readable question. The question properties are empty in that case.</summary>
     public bool HasQuestion { get; private set; }
@@ -162,7 +207,26 @@ public sealed class DnsScriptRequest
     public ReadOnlySpan<byte> QuestionNameWire => _nameWire.AsSpan(0, _nameWireLength);
 
     /// <summary>The question name in lower case without the last period ("example.com"). Empty for the root. No allocation.</summary>
-    public ReadOnlySpan<char> QuestionName => _nameChars.AsSpan(0, _nameCharsLength);
+    public ReadOnlySpan<char> QuestionName
+    {
+        get
+        {
+            int len = _nameCharsLength;
+            if (len < 0) len = FormatQuestionName();
+            return _nameChars.AsSpan(0, len);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int FormatQuestionName()
+    {
+        int chars = 0;
+        // The root name formats as "." or as nothing; scripts always see it as empty text.
+        if (_nameWireLength > 1 && DnsNameWire.TryFormat(_nameWire.AsSpan(0, _nameWireLength), _nameChars, out int formatted))
+            chars = formatted;
+        _nameCharsLength = chars;
+        return chars;
+    }
 
     /// <summary>The question name as a string. The first use for each request allocates the string.</summary>
     public string QuestionNameString => _nameString ??= new string(QuestionName);
@@ -175,10 +239,10 @@ public sealed class DnsScriptRequest
     public IDictionary<string, object?> Items => _items ??= [];
 
     /// <summary>The time of arrival from <see cref="Stopwatch.GetTimestamp"/>.</summary>
-    public long Timestamp { get; private set; }
+    public long Timestamp => _timestamp != 0 ? _timestamp : (_timestamp = Stopwatch.GetTimestamp());
 
     /// <summary>The time since arrival.</summary>
-    public TimeSpan Elapsed => Stopwatch.GetElapsedTime(Timestamp);
+    public TimeSpan Elapsed => _timestamp != 0 ? Stopwatch.GetElapsedTime(_timestamp) : TimeSpan.Zero;
 
     /// <summary>True if the requester is in the network <paramref name="network"/>/<paramref name="prefixLength"/>.</summary>
     public bool IsFrom(NetAddress network, int prefixLength) => RemoteAddress.IsInSubnet(network, prefixLength);
@@ -186,31 +250,205 @@ public sealed class DnsScriptRequest
     /// <summary>Loads a request into the object. For the server and for tests of scripts.</summary>
     [EditorBrowsable(EditorBrowsableState.Advanced)]
     public void Initialize(NetEndPoint remote, NetEndPoint local, DnsTransportProtocol protocol, Memory<byte> data)
+        => Initialize(in remote, in local, protocol, data, captureTimestamp: true);
+
+    /// <summary>Loads a request into a freshly <see cref="Reset"/> server-pooled object, skipping redundant reference clears.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void InitializePooled(in NetEndPoint remote, in NetEndPoint local, DnsTransportProtocol protocol, Memory<byte> data, bool captureTimestamp)
     {
-        RemoteAddress = remote.Address.Unmap();
+        _remoteAddress = remote.Address;
+        if (_remoteAddress.Length == 16 && _remoteAddress.IsIPv4MappedToIPv6) UnmapRemoteSlow();
         RemotePort = remote.Port;
-        LocalAddress = local.Address.Unmap();
-        LocalPort = local.Port;
+        _localEndPoint = local;
         Protocol = protocol;
         _data = data;
-        Timestamp = Stopwatch.GetTimestamp();
+        _timestamp = captureTimestamp ? Stopwatch.GetTimestamp() : 0;
+        _nameCharsLength = -1;
+        InitializeQuestionFast(data.Span);
+    }
+
+    /// <summary>Loads a request into the object, optionally skipping <see cref="Stopwatch.GetTimestamp"/> when no active script reads it.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Initialize(in NetEndPoint remote, in NetEndPoint local, DnsTransportProtocol protocol, Memory<byte> data, bool captureTimestamp)
+    {
+        _remoteAddress = remote.Address;
+        if (_remoteAddress.Length == 16 && _remoteAddress.IsIPv4MappedToIPv6) UnmapRemoteSlow();
+        RemotePort = remote.Port;
+        _localEndPoint = local;
+        Protocol = protocol;
+        _data = data;
+        _timestamp = captureTimestamp ? Stopwatch.GetTimestamp() : 0;
         _nameString = null;
         _message = null;
-        _items?.Clear();
+        if (_items is not null) ClearItemsSlow();
+        _nameCharsLength = -1;
+        InitializeQuestionFast(data.Span);
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void InitializeQuestionFast(Span<byte> span)
+    {
+        int spanLen = span.Length;
+        if (spanLen < DnsHeader.Size)
+        {
+            _header = default;
+            ClearQuestionSlow();
+            return;
+        }
+        ref byte src = ref MemoryMarshal.GetReference(span);
+        if (BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated && spanLen >= 16)
+        {
+            Vector128<byte> hVec = Vector128.Shuffle(
+                Vector128.LoadUnsafe(ref src),
+                Vector128.Create((byte)1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 12, 13, 14, 15));
+            Unsafe.As<DnsHeader, ulong>(ref _header) = hVec.AsUInt64().GetElement(0);
+            Unsafe.Add(ref Unsafe.As<DnsHeader, uint>(ref _header), 2) = hVec.AsUInt32().GetElement(2);
+        }
+        else
+        {
+            ReadHeaderSlow(ref src);
+        }
+        ushort qCount = _header.QuestionCount;
+        if (qCount == 0)
+        {
+            ClearQuestionSlow();
+            return;
+        }
+
+        // Fast path: scan only label length bytes to locate the end of an uncompressed question name, then copy + ASCII-lowercase in one SIMD pass.
+        int pos = DnsHeader.Size;
+        while (true)
+        {
+            if (pos >= spanLen) { ClearQuestionSlow(); return; }
+            byte labelLen = Unsafe.Add(ref src, pos);
+            if (labelLen == 0) { pos++; break; }
+            if (labelLen > 63)
+            {
+                ClearQuestionSlow();
+                InitializeQuestionSlow(ref src, spanLen);
+                return;
+            }
+            pos += 1 + labelLen;
+        }
+        int wireLen = pos - DnsHeader.Size;
+        if (wireLen > DnsName.MaxWireLength || pos + 4 > spanLen)
+        {
+            ClearQuestionSlow();
+            return;
+        }
+
+        // Label length bytes are in 0..63 (0x00..0x3F), disjoint from ASCII 'A'..'Z' (0x41..0x5A), so folding all bytes is exact.
+        // Because pos + 4 <= spanLen, there are at least wireLen + 4 readable bytes at src + DnsHeader.Size, and _nameWire has 255 bytes.
+        CopyLowerAscii(ref Unsafe.Add(ref src, DnsHeader.Size), ref MemoryMarshal.GetArrayDataReference(_nameWire), wireLen);
+        _nameWireLength = wireLen;
+        QuestionType = (DnsRecordType)BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, pos)));
+        QuestionClass = (DnsClass)BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, pos + 2)));
+        HasQuestion = true;
+        // Encodes QuestionCount==1, AnswerCount==0, AuthorityCount==0, AdditionalCount==0, non-root uncompressed name.
+        SimpleQuestionEnd = qCount == 1
+            && (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref src, 6)) | Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, 10))) == 0
+            && wireLen > 1
+            ? pos + 4
+            : 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ReadHeaderSlow(ref byte src)
+    {
+        _header.Id = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ushort>(ref src));
+        _header.RawFlags = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, 2)));
+        _header.QuestionCount = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, 4)));
+        _header.AnswerCount = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, 6)));
+        _header.AuthorityCount = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, 8)));
+        _header.AdditionalCount = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, 10)));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ClearQuestionSlow()
+    {
         _nameWireLength = 0;
-        _nameCharsLength = 0;
+        SimpleQuestionEnd = 0;
         QuestionType = 0;
         QuestionClass = 0;
         HasQuestion = false;
+    }
 
-        ReadOnlySpan<byte> span = data.Span;
-        DnsHeader.TryRead(span, out DnsHeader header);
-        Header = header;
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void UnmapRemoteSlow() => _remoteAddress = _remoteAddress.Unmap();
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ClearItemsSlow()
+    {
+        if (_items!.Count > 0) _items.Clear();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CopyLowerAscii(ref byte src, ref byte dst, int len)
+    {
+        if (Vector256.IsHardwareAccelerated && len >= 32)
+        {
+            Vector256<byte> vA = Vector256.Create((byte)'A');
+            Vector256<byte> vRange = Vector256.Create((byte)('Z' - 'A'));
+            Vector256<byte> vBit = Vector256.Create((byte)0x20);
+            if (len <= 64)
+            {
+                Vector256<byte> v0 = Vector256.LoadUnsafe(ref src);
+                (v0 | (Vector256.LessThanOrEqual(v0 - vA, vRange) & vBit)).StoreUnsafe(ref dst);
+                if (len > 32)
+                {
+                    nuint last = (nuint)(len - 32);
+                    Vector256<byte> v1 = Vector256.LoadUnsafe(ref src, last);
+                    (v1 | (Vector256.LessThanOrEqual(v1 - vA, vRange) & vBit)).StoreUnsafe(ref dst, last);
+                }
+                return;
+            }
+            nuint i = 0;
+            nuint end = (nuint)(len - 32);
+            while (i < end)
+            {
+                Vector256<byte> v = Vector256.LoadUnsafe(ref src, i);
+                (v | (Vector256.LessThanOrEqual(v - vA, vRange) & vBit)).StoreUnsafe(ref dst, i);
+                i += 32;
+            }
+            Vector256<byte> tail = Vector256.LoadUnsafe(ref src, end);
+            (tail | (Vector256.LessThanOrEqual(tail - vA, vRange) & vBit)).StoreUnsafe(ref dst, end);
+            return;
+        }
+        if (Vector128.IsHardwareAccelerated && len >= 12)
+        {
+            Vector128<byte> vA = Vector128.Create((byte)'A');
+            Vector128<byte> vRange = Vector128.Create((byte)('Z' - 'A'));
+            Vector128<byte> vBit = Vector128.Create((byte)0x20);
+            Vector128<byte> v0 = Vector128.LoadUnsafe(ref src);
+            (v0 | (Vector128.LessThanOrEqual(v0 - vA, vRange) & vBit)).StoreUnsafe(ref dst);
+            if (len > 16)
+            {
+                nuint last = (nuint)(len - 16);
+                Vector128<byte> v1 = Vector128.LoadUnsafe(ref src, last);
+                (v1 | (Vector128.LessThanOrEqual(v1 - vA, vRange) & vBit)).StoreUnsafe(ref dst, last);
+            }
+            return;
+        }
+        for (int i = 0; i < len; i++)
+        {
+            byte c = Unsafe.Add(ref src, i);
+            if ((uint)(c - 'A') <= ('Z' - 'A')) c = (byte)(c | 0x20);
+            Unsafe.Add(ref dst, i) = c;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void InitializeQuestionSlow(ref byte src, int spanLen)
+    {
+        ReadOnlySpan<byte> span = MemoryMarshal.CreateReadOnlySpan(ref src, spanLen);
         if (!DnsMessageInfo.TryGetQuestion(span, out DnsQuestionView question) || !question.TryGetName(_nameWire, out int length)) return;
         DnsNameWire.ToLower(_nameWire.AsSpan(0, length), _nameWire);
         _nameWireLength = length;
-        // The root name formats as "." or as nothing; scripts always see it as empty text.
-        if (length > 1 && DnsNameWire.TryFormat(_nameWire.AsSpan(0, length), _nameChars, out int chars)) _nameCharsLength = chars;
         QuestionType = question.Type;
         QuestionClass = question.Class;
         HasQuestion = true;
@@ -218,12 +456,13 @@ public sealed class DnsScriptRequest
 
     /// <summary>Releases the references to the request memory.</summary>
     [EditorBrowsable(EditorBrowsableState.Advanced)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Reset()
     {
         _data = default;
         _message = null;
         _nameString = null;
-        _items?.Clear();
+        if (_items is not null) ClearItemsSlow();
     }
 }
 
@@ -234,9 +473,22 @@ public sealed class DnsScriptRequest
 public sealed class DnsScriptResponse
 {
     private DnsScriptRequest _request = null!;
+    private Memory<byte> _buffer;
 
     /// <summary>The memory for the response in wire format.</summary>
-    public Memory<byte> Buffer { get; private set; }
+    public Memory<byte> Buffer
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _buffer;
+        private set => _buffer = value;
+    }
+
+    /// <summary>Direct reference to the response buffer memory without copying or creating a Span.</summary>
+    internal ref readonly Memory<byte> BufferRef
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => ref _buffer;
+    }
 
     /// <summary>The length of the response in <see cref="Buffer"/>. 0 with <see cref="Handled"/> set sends no response.</summary>
     public int Length { get; set; }
@@ -277,14 +529,38 @@ public sealed class DnsScriptResponse
     /// Answers with one address. An address that does not fit the question type (IPv4 for AAAA, IPv6 for A, or any other
     /// type) gives a response without records.
     /// </summary>
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     public void SetAddress(NetAddress address, uint ttl = 60, DnsQueryStatus status = DnsQueryStatus.Local)
     {
+        DnsScriptRequest req = _request;
+        int addrLen = address.Length;
+        int qEnd = req.SimpleQuestionEnd;
+        if (qEnd > 0 && ((addrLen == 4 && req.QuestionType == DnsRecordType.A) || (addrLen == 16 && req.QuestionType == DnsRecordType.AAAA)))
+        {
+            int written = DnsResponses.WriteSingleAddressFast(req.BufferSpan, _buffer.Span, qEnd, req.Header.RawFlags, in address, ttl);
+            if (written > 0)
+            {
+                Length = written;
+                Status = status;
+                Handled = true;
+                return;
+            }
+        }
+        SetAddressSlow(in address, ttl, status);
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void SetAddressSlow(in NetAddress address, uint ttl, DnsQueryStatus status)
+    {
+        DnsScriptRequest req = _request;
         Span<byte> bytes = stackalloc byte[16];
         int length = address.WriteBytes(bytes);
-        bool fits = (length == 4 && _request.QuestionType == DnsRecordType.A) || (length == 16 && _request.QuestionType == DnsRecordType.AAAA);
+        bool fits = (length == 4 && req.QuestionType == DnsRecordType.A) || (length == 16 && req.QuestionType == DnsRecordType.AAAA);
         Length = fits
-            ? DnsResponses.WriteAddresses(_request.Data.Span, Buffer.Span, bytes[..length], length, ttl)
-            : DnsResponses.WriteEmpty(_request.Data.Span, Buffer.Span, DnsResponseCode.NoError);
+            ? DnsResponses.WriteAddresses(req.Data.Span, Buffer.Span, bytes[..length], length, ttl)
+            : DnsResponses.WriteEmpty(req.Data.Span, Buffer.Span, DnsResponseCode.NoError);
         Status = status;
         Handled = true;
     }
@@ -408,7 +684,17 @@ public sealed class DnsScriptResponse
         }
     }
 
+    /// <summary>Marks a pre-written wire response as handled without re-entering public wrappers.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void SetFastResult(int length, DnsQueryStatus status)
+    {
+        Length = length;
+        Status = status;
+        Handled = true;
+    }
+
     /// <summary>Removes the response, so that the next script in the chain can answer.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Clear()
     {
         Length = 0;
@@ -417,8 +703,25 @@ public sealed class DnsScriptResponse
         Tag = 0;
     }
 
+    /// <summary>Permanently pairs this response with a reused <see cref="DnsScriptRequest"/> owned by the server.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public void BindRequest(DnsScriptRequest request) => _request = request;
+
+    /// <summary>Prepares a pre-bound response object for a request without rewriting <c>_request</c>.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void InitializeBound(Memory<byte> buffer)
+    {
+        Buffer = buffer;
+        Length = 0;
+        Handled = false;
+        Status = DnsQueryStatus.Unknown;
+        Tag = 0;
+    }
+
     /// <summary>Prepares the object for a request. For the server and for tests of scripts.</summary>
     [EditorBrowsable(EditorBrowsableState.Advanced)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Initialize(DnsScriptRequest request, Memory<byte> buffer)
     {
         _request = request;
@@ -426,8 +729,18 @@ public sealed class DnsScriptResponse
         Clear();
     }
 
+    /// <summary>Releases only the response memory buffer on a pre-bound response object.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void ResetBound()
+    {
+        Buffer = default;
+        Length = 0;
+    }
+
     /// <summary>Releases the references to the request and to the response memory.</summary>
     [EditorBrowsable(EditorBrowsableState.Advanced)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Reset()
     {
         Buffer = default;

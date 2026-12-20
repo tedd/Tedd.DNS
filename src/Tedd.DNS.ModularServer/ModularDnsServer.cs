@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Logging;
@@ -67,8 +68,21 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
 {
     private sealed class RequestState
     {
+        public readonly ModularDnsServer Owner;
         public readonly DnsScriptRequest Request = new();
         public readonly DnsScriptResponse Response = new();
+        public readonly bool Tracked;
+        public bool IsThreadCached;
+        public bool InUse;
+        public long Requests;
+        public readonly long[] ByStatus = new long[16];
+
+        public RequestState(ModularDnsServer owner, bool tracked)
+        {
+            Owner = owner;
+            Tracked = tracked;
+            Response.BindRequest(Request);
+        }
     }
 
     private const int UnhandledRefused = 0, UnhandledServerFailure = 1, UnhandledDrop = 2;
@@ -83,7 +97,11 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     private readonly SemaphoreSlim _pollLock = new(1, 1);
     private readonly SemaphoreSlim _pollSignal = new(0);
     private static readonly int MaxStatePoolSize = Math.Clamp(Environment.ProcessorCount * 64, 64, 2048);
+    [ThreadStatic]
+    private static RequestState? t_cachedState;
     private readonly ConcurrentQueue<RequestState> _statePool = new();
+    private readonly ConcurrentBag<RequestState> _trackedStates = [];
+    private int _trackedStateCount;
     private int _statePoolCount;
     private readonly ConcurrentDictionary<string, Lazy<Task<CachedKeyValueStore>>> _stores = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<Task<CachedValueList>>> _lists = new(StringComparer.Ordinal);
@@ -1246,11 +1264,18 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     {
         long[] byStatus = new long[_byStatus.Length];
         for (int i = 0; i < byStatus.Length; i++) byStatus[i] = Interlocked.Read(ref _byStatus[i]);
+        long requests = Interlocked.Read(ref _requests);
+        foreach (RequestState state in _trackedStates)
+        {
+            requests += Volatile.Read(ref state.Requests);
+            long[] sb = state.ByStatus;
+            for (int i = 0; i < byStatus.Length; i++) byStatus[i] += Volatile.Read(ref sb[i]);
+        }
         long scriptErrors = 0;
         foreach (LoadedScript script in _generation.All) scriptErrors += Interlocked.Read(ref script.Errors);
         RootClients? root = _root;
         (int cacheEntries, long cacheHits, long cacheMisses) = CacheTotals();
-        return new ModularServerStatistics(StartedAt, Interlocked.Read(ref _requests), byStatus, scriptErrors, _log.RecordsWritten, _log.RecordsDropped,
+        return new ModularServerStatistics(StartedAt, requests, byStatus, scriptErrors, _log.RecordsWritten, _log.RecordsDropped,
             cacheEntries, cacheHits, cacheMisses, _dns?.OpenTcpConnections ?? 0, Interlocked.Read(ref _polls), Interlocked.Read(ref _reloads),
             _recursive, root?.Resolver.ZoneCount ?? 0, root?.Resolver.StepCacheCount ?? 0, root?.Resolver.StepQueries ?? 0, root?.Resolver.ServerQueries ?? 0,
             root?.Validating.SecureCount ?? 0, root?.Validating.InsecureCount ?? 0, root?.Validating.BogusCount ?? 0, root?.Validating.IndeterminateCount ?? 0);
@@ -1258,59 +1283,378 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
 
     // ----- The request path -----
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private RequestState RentState()
+    {
+        RequestState? state = t_cachedState;
+        if (state is not null && !Volatile.Read(ref state.InUse) && ReferenceEquals(state.Owner, this))
+        {
+            state.InUse = true;
+            return state;
+        }
+        return RentStateSlow();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private RequestState RentStateSlow()
+    {
+        RequestState? state;
+        if (_statePool.TryDequeue(out state))
+        {
+            Interlocked.Decrement(ref _statePoolCount);
+        }
+        else
+        {
+            bool tracked = Interlocked.Increment(ref _trackedStateCount) <= MaxStatePoolSize;
+            if (!tracked) Interlocked.Decrement(ref _trackedStateCount);
+            state = new RequestState(this, tracked);
+            if (tracked) _trackedStates.Add(state);
+        }
+        if (t_cachedState is null)
+        {
+            state.IsThreadCached = true;
+            state.InUse = true;
+            t_cachedState = state;
+        }
+        return state;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ReturnState(RequestState state)
+    {
+        state.Request.Reset();
+        state.Response.ResetBound();
+        if (state.IsThreadCached)
+        {
+            Volatile.Write(ref state.InUse, false);
+            return;
+        }
+        ReturnStateSlow(state);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ReturnStateSlow(RequestState state)
+    {
+        if (state.Tracked)
+        {
+            Interlocked.Increment(ref _statePoolCount);
+            _statePool.Enqueue(state);
+            return;
+        }
+        if (Interlocked.Increment(ref _statePoolCount) <= MaxStatePoolSize) _statePool.Enqueue(state);
+        else Interlocked.Decrement(ref _statePoolCount);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ApplyUnhandled(DnsScriptResponse scriptResponse)
+    {
+        switch (_unhandled)
+        {
+            case UnhandledServerFailure: scriptResponse.SetServerFailure(); break;
+            case UnhandledDrop: scriptResponse.Drop(); break;
+            default: scriptResponse.SetRefused(); break;
+        }
+    }
+
     /// <summary>
     /// Runs one request through the scripts: <see cref="IDnsScript.OnRequestAsync"/> of each script in order until one
     /// handles the request, then <see cref="IDnsScript.OnResponseAsync"/> of each script.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<int> HandleAsync(DnsRequestContext context, Memory<byte> request, Memory<byte> response, CancellationToken cancellationToken)
+    [SkipLocalsInit]
+    public ValueTask<int> HandleAsync(DnsRequestContext context, Memory<byte> request, Memory<byte> response, CancellationToken cancellationToken)
     {
-        if (request.Length < DnsHeader.Size) return 0;
-        Interlocked.Increment(ref _requests);
+        if (request.Length < DnsHeader.Size) return default;
         ScriptGeneration generation = _generation;
-        if (_statePool.TryDequeue(out RequestState? state)) Interlocked.Decrement(ref _statePoolCount);
-        else state = new RequestState();
+        RequestState state = RentState();
+        if (state.Tracked) state.Requests++;
+        else Interlocked.Increment(ref _requests);
+
+        DnsScriptRequest scriptRequest = state.Request;
+        DnsScriptResponse scriptResponse = state.Response;
+        bool captureTimestamp = generation.NeedsTimestamp || (generation.NeedsLogTimestamp && _log.Enabled);
+
+        scriptRequest.InitializePooled(in context.RemoteEndPointRef, in context.LocalEndPointRef, context.Protocol, request, captureTimestamp);
+        scriptResponse.InitializeBound(response);
+
+        // A message with the response bit is not a request; an answer to it could start a loop between two servers.
+        if (scriptRequest.Header.IsResponse)
+        {
+            ReturnState(state);
+            return default;
+        }
+
+        int syncLength = TryRunRequestChainSync(generation, state, cancellationToken, out ValueTask<int> pendingTask);
+        return syncLength >= 0 ? new ValueTask<int>(syncLength) : pendingTask;
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int TryRunRequestChainSync(ScriptGeneration generation, RequestState state, CancellationToken cancellationToken, out ValueTask<int> pendingTask)
+    {
+        DnsScriptRequest scriptRequest = state.Request;
+        DnsScriptResponse scriptResponse = state.Response;
+        int responseCapacity = scriptResponse.Buffer.Length;
+        ScriptGeneration.FastRequestEntry[]? fastChain = generation.FastRequestChain;
+        if (fastChain is not null)
+        {
+            int count = fastChain.Length;
+            int i = 0;
+            try
+            {
+                ref ScriptGeneration.FastRequestEntry chainRef = ref MemoryMarshal.GetArrayDataReference(fastChain);
+                // Fast unrolled entry for script 0 (typically Blocking) without ValueTask stack slots on sync hits.
+                if (chainRef.IsSync)
+                {
+                    if (!chainRef.Script.TryOnRequest(scriptRequest, scriptResponse))
+                    {
+                        ValueTask vt = chainRef.Script.OnRequestAsync(scriptRequest, scriptResponse, cancellationToken);
+                        if (!vt.IsCompletedSuccessfully)
+                        {
+                            pendingTask = ContinueRequestAsync(generation, state, 0, vt, responseCapacity, cancellationToken);
+                            return -1;
+                        }
+                    }
+                    if (scriptResponse.Handled) goto RequestChainDone;
+                    i = 1;
+                }
+                for (; i < count; i++)
+                {
+                    ref ScriptGeneration.FastRequestEntry entry = ref Unsafe.Add(ref chainRef, (nuint)i);
+                    if (entry.IsSync)
+                    {
+                        if (!entry.Script.TryOnRequest(scriptRequest, scriptResponse))
+                        {
+                            ValueTask vt = entry.Script.OnRequestAsync(scriptRequest, scriptResponse, cancellationToken);
+                            if (!vt.IsCompletedSuccessfully)
+                            {
+                                pendingTask = ContinueRequestAsync(generation, state, i, vt, responseCapacity, cancellationToken);
+                                return -1;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        ValueTask vt = entry.Script.OnRequestAsync(scriptRequest, scriptResponse, cancellationToken);
+                        if (!vt.IsCompletedSuccessfully)
+                        {
+                            pendingTask = ContinueRequestAsync(generation, state, i, vt, responseCapacity, cancellationToken);
+                            return -1;
+                        }
+                    }
+                    if (scriptResponse.Handled) goto RequestChainDone;
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                ReturnState(state);
+                throw;
+            }
+            catch (Exception e)
+            {
+                pendingTask = HandleFastRequestException(generation, state, fastChain, i, e, responseCapacity, cancellationToken);
+                return -1;
+            }
+        }
+        else if (generation.RequestChain.Length > 0)
+        {
+            pendingTask = RunInterfaceRequestChain(generation, state, responseCapacity, cancellationToken);
+            return -1;
+        }
+
+    RequestChainDone:
+        if (!scriptResponse.Handled) ApplyUnhandled(scriptResponse);
+
+        if (generation.ResponseChain.Length > 0)
+        {
+            pendingTask = FinishWithResponseChain(generation, state, responseCapacity, cancellationToken);
+            return -1;
+        }
+
+        int statusIdx = (int)scriptResponse.Status & 15;
+        if (state.Tracked) Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(state.ByStatus), (nuint)statusIdx)++;
+        else Interlocked.Increment(ref _byStatus[statusIdx]);
+        int length = scriptResponse.Length;
+        if ((uint)length > (uint)responseCapacity) length = length < 0 ? 0 : responseCapacity;
+        ReturnState(state);
+        pendingTask = default;
+        return length;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask<int> HandleFastRequestException(ScriptGeneration generation, RequestState state, ScriptGeneration.FastRequestEntry[] fastChain, int failedIndex, Exception exception, int responseCapacity, CancellationToken cancellationToken)
+    {
+        DnsScriptRequest scriptRequest = state.Request;
+        DnsScriptResponse scriptResponse = state.Response;
+        generation.RequestChain[failedIndex].ReportError(this, "OnRequestAsync", exception);
+        // A half-written response of a failed script must not go out.
+        scriptResponse.Clear();
+
+        for (int i = failedIndex + 1; i < fastChain.Length; i++)
+        {
+            try
+            {
+                ScriptGeneration.FastRequestEntry entry = fastChain[i];
+                if (!entry.IsSync || !entry.Script.TryOnRequest(scriptRequest, scriptResponse))
+                {
+                    ValueTask vt = entry.Script.OnRequestAsync(scriptRequest, scriptResponse, cancellationToken);
+                    if (!vt.IsCompletedSuccessfully)
+                        return ContinueRequestAsync(generation, state, i, vt, responseCapacity, cancellationToken);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                ReturnState(state);
+                throw;
+            }
+            catch (Exception e)
+            {
+                generation.RequestChain[i].ReportError(this, "OnRequestAsync", e);
+                scriptResponse.Clear();
+            }
+            if (scriptResponse.Handled) break;
+        }
+
+        if (!scriptResponse.Handled) ApplyUnhandled(scriptResponse);
+
+        if (generation.ResponseChain.Length > 0)
+            return FinishWithResponseChain(generation, state, responseCapacity, cancellationToken);
+
+        int statusIdx = (int)scriptResponse.Status & 15;
+        if (state.Tracked) Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(state.ByStatus), (nuint)statusIdx)++;
+        else Interlocked.Increment(ref _byStatus[statusIdx]);
+        int length = scriptResponse.Length;
+        if ((uint)length > (uint)responseCapacity) length = length < 0 ? 0 : responseCapacity;
+        ReturnState(state);
+        return new ValueTask<int>(length);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask<int> RunInterfaceRequestChain(ScriptGeneration generation, RequestState state, int responseCapacity, CancellationToken cancellationToken)
+    {
+        DnsScriptRequest scriptRequest = state.Request;
+        DnsScriptResponse scriptResponse = state.Response;
+        LoadedScript[] requestChain = generation.RequestChain;
+        for (int i = 0; i < requestChain.Length; i++)
+        {
+            LoadedScript script = requestChain[i];
+            try
+            {
+                ValueTask vt = script.Instance.OnRequestAsync(scriptRequest, scriptResponse, cancellationToken);
+                if (!vt.IsCompletedSuccessfully)
+                    return ContinueRequestAsync(generation, state, i, vt, responseCapacity, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                ReturnState(state);
+                throw;
+            }
+            catch (Exception e)
+            {
+                script.ReportError(this, "OnRequestAsync", e);
+                scriptResponse.Clear();
+            }
+            if (scriptResponse.Handled) break;
+        }
+
+        if (!scriptResponse.Handled) ApplyUnhandled(scriptResponse);
+
+        if (generation.ResponseChain.Length > 0)
+            return FinishWithResponseChain(generation, state, responseCapacity, cancellationToken);
+
+        int statusIdx = (int)scriptResponse.Status & 15;
+        if (state.Tracked) Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(state.ByStatus), (nuint)statusIdx)++;
+        else Interlocked.Increment(ref _byStatus[statusIdx]);
+        int length = scriptResponse.Length;
+        if ((uint)length > (uint)responseCapacity) length = length < 0 ? 0 : responseCapacity;
+        ReturnState(state);
+        return new ValueTask<int>(length);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask<int> FinishWithResponseChain(ScriptGeneration generation, RequestState state, int responseCapacity, CancellationToken cancellationToken)
+    {
+        DnsScriptRequest scriptRequest = state.Request;
+        DnsScriptResponse scriptResponse = state.Response;
+        LoadedScript[] responseChain = generation.ResponseChain;
+        for (int i = 0; i < responseChain.Length; i++)
+        {
+            LoadedScript script = responseChain[i];
+            try
+            {
+                ValueTask vt = script.Instance.OnResponseAsync(scriptRequest, scriptResponse, cancellationToken);
+                if (!vt.IsCompletedSuccessfully)
+                    return ContinueResponseAsync(generation, state, i, vt, responseCapacity, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                ReturnState(state);
+                throw;
+            }
+            catch (Exception e)
+            {
+                script.ReportError(this, "OnResponseAsync", e);
+            }
+        }
+
+        int statusIdx = (int)scriptResponse.Status & 15;
+        if (state.Tracked) state.ByStatus[statusIdx]++;
+        else Interlocked.Increment(ref _byStatus[statusIdx]);
+        int length = scriptResponse.Length;
+        if ((uint)length > (uint)responseCapacity) length = length < 0 ? 0 : responseCapacity;
+        ReturnState(state);
+        return new ValueTask<int>(length);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<int> ContinueRequestAsync(ScriptGeneration generation, RequestState state, int index, ValueTask pending, int responseCapacity, CancellationToken cancellationToken)
+    {
         DnsScriptRequest scriptRequest = state.Request;
         DnsScriptResponse scriptResponse = state.Response;
         try
         {
-            scriptRequest.Initialize(context.RemoteEndPoint, context.LocalEndPoint, context.Protocol, request);
-            scriptResponse.Initialize(scriptRequest, response);
-
-            // A message with the response bit is not a request; an answer to it could start a loop between two servers.
-            if (scriptRequest.Header.IsResponse) return 0;
-
-            foreach (LoadedScript script in generation.RequestChain)
+            LoadedScript[] requestChain = generation.RequestChain;
+            try
             {
-                try
-                {
-                    await script.Instance.OnRequestAsync(scriptRequest, scriptResponse, cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception e)
-                {
-                    script.ReportError(this, "OnRequestAsync", e);
-                    // A half-written response of a failed script must not go out.
-                    scriptResponse.Clear();
-                }
-                if (scriptResponse.Handled) break;
+                await pending.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception e)
+            {
+                requestChain[index].ReportError(this, "OnRequestAsync", e);
+                scriptResponse.Clear();
             }
 
             if (!scriptResponse.Handled)
             {
-                switch (_unhandled)
+                for (int i = index + 1; i < requestChain.Length; i++)
                 {
-                    case UnhandledServerFailure: scriptResponse.SetServerFailure(); break;
-                    case UnhandledDrop: scriptResponse.Drop(); break;
-                    default: scriptResponse.SetRefused(); break;
+                    LoadedScript script = requestChain[i];
+                    try
+                    {
+                        await script.Instance.OnRequestAsync(scriptRequest, scriptResponse, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception e)
+                    {
+                        script.ReportError(this, "OnRequestAsync", e);
+                        scriptResponse.Clear();
+                    }
+                    if (scriptResponse.Handled) break;
                 }
             }
 
-            foreach (LoadedScript script in generation.ResponseChain)
+            if (!scriptResponse.Handled) ApplyUnhandled(scriptResponse);
+
+            LoadedScript[] responseChain = generation.ResponseChain;
+            for (int i = 0; i < responseChain.Length; i++)
             {
+                LoadedScript script = responseChain[i];
                 try
                 {
                     await script.Instance.OnResponseAsync(scriptRequest, scriptResponse, cancellationToken).ConfigureAwait(false);
@@ -1325,15 +1669,63 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
                 }
             }
 
-            Interlocked.Increment(ref _byStatus[(int)scriptResponse.Status & 15]);
-            return Math.Clamp(scriptResponse.Length, 0, response.Length);
+            int statusIdx = (int)scriptResponse.Status & 15;
+            if (state.Tracked) state.ByStatus[statusIdx]++;
+            else Interlocked.Increment(ref _byStatus[statusIdx]);
+            return Math.Clamp(scriptResponse.Length, 0, responseCapacity);
         }
         finally
         {
-            scriptRequest.Reset();
-            scriptResponse.Reset();
-            if (Interlocked.Increment(ref _statePoolCount) <= MaxStatePoolSize) _statePool.Enqueue(state);
-            else Interlocked.Decrement(ref _statePoolCount);
+            ReturnState(state);
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<int> ContinueResponseAsync(ScriptGeneration generation, RequestState state, int index, ValueTask pending, int responseCapacity, CancellationToken cancellationToken)
+    {
+        DnsScriptRequest scriptRequest = state.Request;
+        DnsScriptResponse scriptResponse = state.Response;
+        try
+        {
+            LoadedScript[] responseChain = generation.ResponseChain;
+            try
+            {
+                await pending.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception e)
+            {
+                responseChain[index].ReportError(this, "OnResponseAsync", e);
+            }
+
+            for (int i = index + 1; i < responseChain.Length; i++)
+            {
+                LoadedScript script = responseChain[i];
+                try
+                {
+                    await script.Instance.OnResponseAsync(scriptRequest, scriptResponse, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    script.ReportError(this, "OnResponseAsync", e);
+                }
+            }
+
+            int statusIdx = (int)scriptResponse.Status & 15;
+            if (state.Tracked) state.ByStatus[statusIdx]++;
+            else Interlocked.Increment(ref _byStatus[statusIdx]);
+            return Math.Clamp(scriptResponse.Length, 0, responseCapacity);
+        }
+        finally
+        {
+            ReturnState(state);
         }
     }
 }

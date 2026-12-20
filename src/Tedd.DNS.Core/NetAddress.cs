@@ -1,7 +1,10 @@
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
 
 namespace Tedd.DNS;
 
@@ -12,6 +15,8 @@ namespace Tedd.DNS;
 [StructLayout(LayoutKind.Auto)]
 public readonly struct NetAddress : IEquatable<NetAddress>, IComparable<NetAddress>, ISpanFormattable
 {
+    private static readonly ulong s_hashSeed = (ulong)Random.Shared.NextInt64();
+
     private readonly ulong _high;
     private readonly ulong _low;
     private readonly uint _scopeId;
@@ -67,11 +72,13 @@ public readonly struct NetAddress : IEquatable<NetAddress>, IComparable<NetAddre
     public bool IsIPv4MappedToIPv6 => _length == 16 && _high == 0 && (_low >> 32) == 0xFFFF;
 
     /// <summary>Converts an IPv4-mapped IPv6 address to IPv4. Other addresses are returned as they are.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public NetAddress Unmap() => IsIPv4MappedToIPv6 ? new NetAddress(_low << 32, 0, 4, 0) : this;
 
     public bool IsLoopback => _length == 4 ? (_high >> 56) == 127 : _length == 16 && ((_high == 0 && _low == 1) || (IsIPv4MappedToIPv6 && ((_low >> 24) & 0xFF) == 127));
 
     /// <summary>Writes the address octets in network order and returns the count.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int WriteBytes(Span<byte> destination)
     {
         if (_length == 4)
@@ -86,6 +93,21 @@ public readonly struct NetAddress : IEquatable<NetAddress>, IComparable<NetAddre
             return 16;
         }
         return 0;
+    }
+
+    /// <summary>Writes 4 or 16 address octets in network order directly to a pre-validated destination reference without creating a Span.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void WriteBytesUnchecked(ref byte dst)
+    {
+        if (_length == 4)
+        {
+            Unsafe.WriteUnaligned(ref dst, BinaryPrimitives.ReverseEndianness((uint)(_high >> 32)));
+        }
+        else if (_length == 16)
+        {
+            Unsafe.WriteUnaligned(ref dst, BinaryPrimitives.ReverseEndianness(_high));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 8), BinaryPrimitives.ReverseEndianness(_low));
+        }
     }
 
     public byte[] GetAddressBytes()
@@ -129,9 +151,35 @@ public readonly struct NetAddress : IEquatable<NetAddress>, IComparable<NetAddre
 
     public static implicit operator NetAddress(IPAddress address) => new(address);
 
-    public bool Equals(NetAddress other) => _high == other._high && _low == other._low && _length == other._length && _scopeId == other._scopeId;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Equals(NetAddress other) => _length == other._length && _high == other._high && (_length == 4 || (_low == other._low && _scopeId == other._scopeId));
+
+    /// <summary>By-reference equality check avoiding 24-byte struct copies on hot lookup paths.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Equals(in NetAddress other) => _length == other._length && _high == other._high && (_length == 4 || (_low == other._low && _scopeId == other._scopeId));
     public override bool Equals(object? obj) => obj is NetAddress a && Equals(a);
-    public override int GetHashCode() => HashCode.Combine(_high, _low, _length);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public override int GetHashCode() => (int)ComputeHash(s_hashSeed);
+
+    /// <summary>Computes a non-zero 32-bit hash using a caller-supplied seed, avoiding static initialization checks on hot paths.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public uint ComputeHash(ulong seed)
+    {
+        if (Sse42.X64.IsSupported)
+        {
+            ulong c = Sse42.X64.Crc32(seed, _high);
+            if (_length != 4)
+                c = Sse42.X64.Crc32(Sse42.X64.Crc32(c, _low), _scopeId | ((uint)_length << 24));
+            uint r = (uint)c;
+            return r == 0 ? 1u : r;
+        }
+        ulong h = (_high ^ seed) * 0x9E3779B97F4A7C15UL ^ _low;
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9UL ^ _length;
+        uint res = (uint)(h ^ (h >> 31));
+        return res == 0 ? 1u : res;
+    }
     public static bool operator ==(NetAddress a, NetAddress b) => a.Equals(b);
     public static bool operator !=(NetAddress a, NetAddress b) => !a.Equals(b);
 
