@@ -291,6 +291,34 @@ public sealed class BuiltInScriptTests
     }
 
     [TestMethod]
+    public async Task RateLimitStartsANewCountAfterANewWindowLength()
+    {
+        await using WebTestHost host = await WebTestHost.StartAsync((UiConfigKeys.RateLimitCount, "2"), (UiConfigKeys.RateLimitSeconds, "3600"));
+        for (int client = 1; client <= 50; client++)
+        {
+            Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("a.example.org", client: $"10.30.0.{client}"))!.ResponseCode);
+            Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("b.example.org", client: $"10.30.0.{client}"))!.ResponseCode);
+            Assert.AreEqual(DnsResponseCode.Refused, (await host.AskAsync("c.example.org", client: $"10.30.0.{client}"))!.ResponseCode);
+        }
+
+        // A longer window: the counters of the old windows are gone, and the limit applies to the new windows.
+        await host.Settings.SetAsync(UiConfigKeys.RateLimitSeconds, 86_400);
+        await host.Host.NotifyChangedAsync();
+        for (int client = 1; client <= 50; client++)
+        {
+            Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("d.example.org", client: $"10.30.0.{client}"))!.ResponseCode);
+            Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("e.example.org", client: $"10.30.0.{client}"))!.ResponseCode);
+            Assert.AreEqual(DnsResponseCode.Refused, (await host.AskAsync("f.example.org", client: $"10.30.0.{client}"))!.ResponseCode);
+        }
+
+        // A change of another setting keeps the counters.
+        await host.Settings.SetAsync(UiConfigKeys.RateLimitCount, 3);
+        await host.Host.NotifyChangedAsync();
+        Assert.AreEqual(DnsResponseCode.Refused, (await host.AskAsync("g.example.org", client: "10.30.0.1"))!.ResponseCode, "Three requests are counted, and this is the fourth.");
+        Assert.AreEqual(DnsResponseCode.NoError, (await host.AskAsync("g.example.org", client: "10.30.0.99"))!.ResponseCode);
+    }
+
+    [TestMethod]
     public async Task RateLimitIsExactUnderConcurrentRequestsFromSameClient()
     {
         await using WebTestHost host = await WebTestHost.StartAsync((UiConfigKeys.RateLimitCount, "5"), (UiConfigKeys.RateLimitSeconds, "3600"));

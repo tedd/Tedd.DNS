@@ -82,6 +82,17 @@ public sealed class RateLimit : DnsScript
             }
         }
 
+        /// <summary>Removes all counters and gives the memory back.</summary>
+        public void Clear()
+        {
+            lock (_lock)
+            {
+                _slots = [];
+                _count = 0;
+                _evictCursor = 0;
+            }
+        }
+
         public void Cleanup(long minWindow)
         {
             lock (_lock)
@@ -169,6 +180,8 @@ public sealed class RateLimit : DnsScript
     private readonly int _shardMask;
     private int _limit;
     private long _windowMilliseconds = 60_000;
+    /// <summary>The window length of the counters that the shards hold.</summary>
+    private long _countedWindowMilliseconds = 60_000;
 
     public RateLimit()
     {
@@ -192,6 +205,14 @@ public sealed class RateLimit : DnsScript
     {
         _limit = Math.Max(0, Host.Config.GetInt32("ratelimit.count", 0));
         _windowMilliseconds = Math.Clamp(Host.Config.GetInt32("ratelimit.seconds", 60), 1, 86_400) * 1000L;
+        // The number of a window is the time divided by the window length. After a new length, the counters have numbers
+        // of the old length: a counter of a client that sends no more requests can have a number that the cleanup never
+        // sees as old. All counters leave; each client starts a new count, as it does in each new window.
+        if (_windowMilliseconds != _countedWindowMilliseconds)
+        {
+            _countedWindowMilliseconds = _windowMilliseconds;
+            foreach (Shard shard in _shards) shard.Clear();
+        }
     }
 
     /// <summary>Runs when data changes. The token "config" means that a setting changed.</summary>

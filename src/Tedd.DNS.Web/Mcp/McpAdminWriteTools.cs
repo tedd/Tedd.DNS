@@ -108,6 +108,7 @@ public sealed class McpAdminWriteTools(McpData data, ScriptService scripts, IDns
             case DnsConfigKeys.DiscoveryBrowseSeconds: return Range(0, 86400);
             case DnsConfigKeys.SyncSeconds: return Range(1, 86400);
             case DnsConfigKeys.CacheMaxEntries: return Range(16, int.MaxValue);
+            case DnsConfigKeys.CacheKeepFreshCount: return Range(0, int.MaxValue);
             case DnsConfigKeys.LogFlushSeconds: return Range(1, 3600);
             case DnsConfigKeys.LogBufferBytes: return Range(65823, 67108864);
             case DnsConfigKeys.LogResponseBytes: return Range(0, 65535);

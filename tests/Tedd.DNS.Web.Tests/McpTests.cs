@@ -238,6 +238,12 @@ public sealed class McpTests
         await Assert.ThrowsExactlyAsync<McpException>(() => tools.SetSetting(DnsConfigKeys.CacheMaxEntries, "12x", CancellationToken.None));
         await Assert.ThrowsExactlyAsync<McpException>(() => tools.SetSetting(DnsConfigKeys.CacheMaxEntries, "3g", CancellationToken.None));
         Assert.AreEqual("250000", host.Settings.Current[DnsConfigKeys.CacheMaxEntries]);
+        // The count of the answers to keep fresh is a whole number, 0 or more.
+        await tools.SetSetting(DnsConfigKeys.CacheKeepFreshCount, "0", CancellationToken.None);
+        Assert.AreEqual("0", host.Settings.Current[DnsConfigKeys.CacheKeepFreshCount]);
+        await Assert.ThrowsExactlyAsync<McpException>(() => tools.SetSetting(DnsConfigKeys.CacheKeepFreshCount, "many", CancellationToken.None));
+        await Assert.ThrowsExactlyAsync<McpException>(() => tools.SetSetting(DnsConfigKeys.CacheKeepFreshCount, "-1", CancellationToken.None));
+        Assert.AreEqual("0", host.Settings.Current[DnsConfigKeys.CacheKeepFreshCount]);
         // A key of a duration does not take a count.
         await Assert.ThrowsExactlyAsync<McpException>(() => tools.SetSetting(DnsConfigKeys.SyncSeconds, "1k", CancellationToken.None));
     }
