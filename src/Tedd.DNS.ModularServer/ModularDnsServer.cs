@@ -575,8 +575,9 @@ public sealed partial class ModularDnsServer : IDnsRequestHandler, IAsyncDisposa
     {
         options.MaxEntries = Math.Max(16, _config.GetInt32(DnsConfigKeys.CacheMaxEntries, 100_000));
         options.StaleSeconds = Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheStaleSeconds, DnsConfigKeys.DefaultCacheStaleSeconds));
-        bool quickReply = _config.GetBoolean(DnsConfigKeys.CacheQuickReply, false);
-        options.QuickReplyStaleSeconds = quickReply ? Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheQuickReplySeconds, 3_600)) : 0;
+        // Serve stale: without its own window, each expired response that the grace period keeps is the answer at once.
+        bool quickReply = _config.GetBoolean(DnsConfigKeys.CacheQuickReply, DnsConfigKeys.DefaultCacheQuickReply);
+        options.QuickReplyStaleSeconds = quickReply ? Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheQuickReplySeconds, options.StaleSeconds)) : 0;
         // Early refresh sends only answers that are not expired, so it does not need quick reply.
         options.RefreshAgeSeconds = Math.Max(0, _config.GetInt64(DnsConfigKeys.CacheRefreshAgeSeconds, DnsConfigKeys.DefaultCacheRefreshAgeSeconds));
         options.KeepFreshCount = Math.Clamp(_config.GetInt32(DnsConfigKeys.CacheKeepFreshCount, DnsConfigKeys.DefaultCacheKeepFreshCount), 0, 1_000_000);

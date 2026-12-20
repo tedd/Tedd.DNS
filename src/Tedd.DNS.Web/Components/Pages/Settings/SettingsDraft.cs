@@ -160,9 +160,15 @@ public sealed class SettingsDraft(SettingsService settings)
     /// A duration. The store keeps a whole number of <paramref name="unitSeconds"/> (1: seconds, 86400: days); the form shows
     /// and takes text such as "1h 30m". Validate with <see cref="SettingsField.RequireDuration"/>.
     /// </summary>
-    public SettingsField Duration(string key, long defaultValue, long unitSeconds = 1)
+    public SettingsField Duration(string key, long defaultValue, long unitSeconds = 1) => Duration(key, () => defaultValue, unitSeconds);
+
+    /// <summary>
+    /// A duration whose default comes from another setting: <paramref name="defaultValue"/> is read again each time the
+    /// field follows the store, so that the field shows the value that the server uses.
+    /// </summary>
+    public SettingsField Duration(string key, Func<long> defaultValue, long unitSeconds = 1)
     {
-        string Read(string? raw) => SettingsField.FormatDuration((DnsDuration.TryParseConfigValue(key, raw, out long number) ? number : defaultValue) * unitSeconds, unitSeconds);
+        string Read(string? raw) => SettingsField.FormatDuration((DnsDuration.TryParseConfigValue(key, raw, out long number) ? number : defaultValue()) * unitSeconds, unitSeconds);
         string Write(string value)
         {
             if (unitSeconds > 1 && long.TryParse(value.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out long plain)) return plain.ToString(CultureInfo.InvariantCulture);

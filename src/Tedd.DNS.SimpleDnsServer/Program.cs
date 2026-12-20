@@ -47,11 +47,13 @@ IDnsClient upstreamClient = clients.Count == 1 ? clients[0] : new FailoverDnsCli
 CachingDnsClient? cache = null;
 if (configuration.GetValue("Cache:Enabled", true))
 {
+    long staleSeconds = configuration.GetValue("Cache:StaleSeconds", 259_200L);
     cache = new CachingDnsClient(upstreamClient, new DnsCacheOptions
     {
         MaxEntries = configuration.GetValue("Cache:MaxEntries", 100_000),
-        StaleSeconds = configuration.GetValue("Cache:StaleSeconds", 259_200L),
-        QuickReplyStaleSeconds = configuration.GetValue("Cache:QuickReply", false) ? configuration.GetValue("Cache:QuickReplySeconds", 3_600L) : 0,
+        StaleSeconds = staleSeconds,
+        // Serve stale: without its own window, each expired answer that the grace period keeps is sent at once.
+        QuickReplyStaleSeconds = configuration.GetValue("Cache:QuickReply", true) ? configuration.GetValue("Cache:QuickReplySeconds", staleSeconds) : 0,
         RefreshAgeSeconds = configuration.GetValue("Cache:RefreshAgeSeconds", 3_600L),
         KeepFreshCount = configuration.GetValue("Cache:KeepFreshCount", 1_000),
     });

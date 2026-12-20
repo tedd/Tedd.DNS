@@ -713,14 +713,23 @@ public static class DnsConfigKeys
     /// <summary>The maximum number of cached responses. Default 100000.</summary>
     public const string CacheMaxEntries = "cache.maxEntries";
     /// <summary>
-    /// The grace period in seconds after a cached response expires. A query for an expired response goes upstream first;
-    /// if the upstream servers fail, the stale response is the answer. Default <see cref="DefaultCacheStaleSeconds"/> (three days).
+    /// The grace period in seconds after a cached response expires: the response stays in the cache for this time. With
+    /// <see cref="CacheQuickReply"/> it is the answer at once and gets a refresh. Without it, a query for an expired
+    /// response goes upstream first; if the upstream servers fail, the stale response is the answer. Default <see cref="DefaultCacheStaleSeconds"/> (three days).
     /// 0 removes responses at expiry.
     /// </summary>
     public const string CacheStaleSeconds = "cache.staleSeconds";
-    /// <summary>"true" or "false" (default): quick reply. Answer from the cache at once and refresh the entry in the background.</summary>
+    /// <summary>
+    /// "true" (default, <see cref="DefaultCacheQuickReply"/>) or "false": quick reply (serve stale). An expired response in
+    /// the cache is the answer at once, and a refresh of the entry starts in the background at the same time.
+    /// </summary>
     public const string CacheQuickReply = "cache.quickReply";
-    /// <summary>With quick reply: the longest time since expiry for an answer from the cache with a refresh. Default 3600.</summary>
+    /// <summary>The default of <see cref="CacheQuickReply"/>: on.</summary>
+    public const bool DefaultCacheQuickReply = true;
+    /// <summary>
+    /// With quick reply: the longest time since expiry for an answer from the cache with a refresh. An absent value is the
+    /// grace period (<see cref="CacheStaleSeconds"/>): each response that the cache still keeps is served.
+    /// </summary>
     public const string CacheQuickReplySeconds = "cache.quickReplySeconds";
     /// <summary>
     /// Early refresh: the age in seconds at which a cached response that is not expired is the answer and gets a refresh in
