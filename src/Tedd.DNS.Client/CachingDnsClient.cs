@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
 namespace Tedd.DNS.Client;
@@ -147,8 +148,6 @@ public sealed class CachingDnsClient : IDnsClient
     /// <summary>The wait after a failed background refresh before the next one for the same entry, in milliseconds.</summary>
     private const long RefreshRetryMilliseconds = 30_000;
 
-    private static readonly ulong s_hashSeed = (ulong)Random.Shared.NextInt64();
-
     private readonly IDnsClient _inner;
     private readonly bool _ownsInner;
     private readonly DnsCacheOptions _options;
@@ -277,44 +276,7 @@ public sealed class CachingDnsClient : IDnsClient
     private static int ClampTtlMs(long deltaMs) => (int)Math.Clamp(deltaMs, int.MinValue + 1, int.MaxValue);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint HashKey(ReadOnlySpan<byte> key)
-    {
-        ulong h;
-        if (Sse42.X64.IsSupported)
-        {
-            int len = key.Length;
-            h = s_hashSeed ^ ((ulong)(uint)len * 0x9E3779B97F4A7C15UL);
-            ref byte r = ref MemoryMarshal.GetReference(key);
-            nuint i = 0;
-            nuint n = (nuint)len;
-            while (i + 8 <= n)
-            {
-                h = Sse42.X64.Crc32(h, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref r, i)));
-                i += 8;
-            }
-            if (i + 4 <= n)
-            {
-                h = Sse42.Crc32((uint)h, Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref r, i))) | (h & 0xFFFF_FFFF_0000_0000UL);
-                i += 4;
-            }
-            while (i < n)
-            {
-                h = Sse42.Crc32((uint)h, Unsafe.Add(ref r, i)) | (h & 0xFFFF_FFFF_0000_0000UL);
-                i++;
-            }
-            h ^= h >> 33;
-            h *= 0xFF51AFD7ED558CCDUL;
-            h ^= h >> 33;
-        }
-        else
-        {
-            var hc = new HashCode();
-            hc.AddBytes(key);
-            h = (uint)hc.ToHashCode();
-        }
-        uint result = (uint)h;
-        return result == 0 ? 1u : result;
-    }
+    private uint HashKey(ReadOnlySpan<byte> key) => DnsCacheSimd.HashWireKey(key, _keyPrefixLength);
 
     /// <summary>
     /// Moves the responses stored since the last call to <paramref name="output"/>, one for each key, and forgets them.
@@ -1730,26 +1692,411 @@ public sealed class CachingDnsClient : IDnsClient
     [SkipLocalsInit]
     public int TryGetCached(ReadOnlySpan<byte> query, Span<byte> responseBuffer)
     {
-        Span<byte> key = stackalloc byte[MaxKeyLength];
-        DnsTrafficMetrics? metrics = Metrics;
-        if (metrics is null)
-            return TryBuildKey(query, key, out int keyLength)
-                ? Lookup(key[..keyLength], query, responseBuffer, LookupMode.Normal, allowRefresh: true)
-                : 0;
-
-        return TryGetCachedWithMetrics(metrics, query, key, responseBuffer);
+        if (Metrics is { } metrics)
+            return TryGetCachedWithMetrics(metrics, query, responseBuffer);
+        return TryGetCachedZeroCopy(query, responseBuffer);
     }
 
+    [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private int TryGetCachedWithMetrics(DnsTrafficMetrics metrics, ReadOnlySpan<byte> query, Span<byte> key, Span<byte> responseBuffer)
+    private int TryGetCachedWithMetrics(DnsTrafficMetrics metrics, ReadOnlySpan<byte> query, Span<byte> responseBuffer)
     {
         long start = DnsTrafficMetrics.SampleLookup() ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        int length = TryBuildKey(query, key, out int keyLength)
-            ? Lookup(key[..keyLength], query, responseBuffer, LookupMode.Normal, allowRefresh: true)
-            : 0;
+        int length = TryGetCachedZeroCopy(query, responseBuffer);
         if (start != 0) metrics.RecordLookupTime(start);
         metrics.CountLookup(length > 0);
         return length;
+    }
+
+    /// <summary>
+    /// Zero-copy, zero-stackalloc hot lookup path: parses standard plain and EDNS(0) queries directly from the wire,
+    /// fuses SIMD ASCII case-folding into dual-lane CRC32 hashing, probes Gen 2 (1-hop 128B aligned inline slots)
+    /// reusing the pre-folded Vector128 registers for a 4-instruction SIMD compare, and copies inline responses
+    /// with overlapped Vector256/Vector128 loads/stores.
+    /// Cold helpers take only compact arguments so qLo/qHi never become address-taken stack spills!
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int TryGetCachedZeroCopy(ReadOnlySpan<byte> query, Span<byte> responseBuffer)
+    {
+        int qLen = query.Length;
+        if (!BitConverter.IsLittleEndian || (uint)(qLen - 17) > 265u)
+            return TryGetCachedFallback(query, responseBuffer);
+
+        ref byte qRef = ref MemoryMarshal.GetReference(query);
+        if ((Unsafe.Add(ref qRef, 2) & 0xF8) != 0) return 0;
+
+        ulong counts = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref qRef, 4));
+        int nameLen;
+        uint qtypeClass;
+        byte keyFlags;
+
+        if (counts == 0x0000_0000_0000_0100UL)
+        {
+            // Standard plain query: QD=1, AN=0, NS=0, AR=0
+            nameLen = qLen - 16;
+            if ((uint)(nameLen - 1) >= 255u || Unsafe.Add(ref qRef, (nuint)(qLen - 5)) != 0)
+                return TryGetCachedFallback(query, responseBuffer);
+            qtypeClass = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref qRef, (nuint)(qLen - 4)));
+            keyFlags = (byte)((Unsafe.Add(ref qRef, 3) & 0x10) >> 4);
+        }
+        else if (counts == 0x0100_0000_0000_0100UL && qLen >= 28)
+        {
+            // Standard EDNS(0) query: QD=1, AN=0, NS=0, AR=1 with 11-byte empty root OPT record
+            int optPos = qLen - 11;
+            nameLen = qLen - 27;
+            if ((uint)(nameLen - 1) >= 255u
+                || Unsafe.Add(ref qRef, (nuint)(optPos - 5)) != 0
+                || Unsafe.Add(ref qRef, (nuint)optPos) != 0
+                || Unsafe.Add(ref qRef, (nuint)(optPos + 1)) != 0
+                || Unsafe.Add(ref qRef, (nuint)(optPos + 2)) != (byte)DnsRecordType.OPT
+                || Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref qRef, (nuint)(optPos + 9))) != 0)
+                return TryGetCachedFallback(query, responseBuffer);
+
+            qtypeClass = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref qRef, (nuint)(optPos - 4)));
+            keyFlags = (byte)(((Unsafe.Add(ref qRef, 3) & 0x10) >> 4) | 4 | ((Unsafe.Add(ref qRef, (nuint)(optPos + 7)) & 0x80) >> 6));
+        }
+        else
+        {
+            return TryGetCachedFallback(query, responseBuffer);
+        }
+
+        ref byte qnameRef = ref Unsafe.Add(ref qRef, DnsHeader.Size);
+        uint hash = DnsCacheSimd.HashQNameAndMeta(ref qnameRef, nameLen, qtypeClass, keyFlags, out Vector128<byte> qLo, out Vector128<byte> qHi);
+
+        CacheSnapshot snap = _snapshot;
+        if (snap.Overlay is not null)
+            return LookupWithOverlayCompact(snap, hash, nameLen, qtypeClass, keyFlags, query, responseBuffer);
+
+        CompiledInlineTier? gen2 = snap.Gen2;
+        if (gen2 is not null)
+        {
+            int keyLen = nameLen + 5;
+            ushort expectedCanonical = (ushort)((keyLen & CompiledInlineTier.KeyLenMask) | (keyFlags << CompiledInlineTier.KeyFlagsShift) | CompiledInlineTier.CanonicalBit);
+            ref byte baseRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(gen2.Slots), (nuint)gen2.BaseOffset);
+            int mask = gen2.Mask;
+            int idx = (int)hash & mask;
+            while (true)
+            {
+                ref byte slotRef = ref Unsafe.Add(ref baseRef, (nuint)idx << CompiledInlineTier.SlotShift);
+                uint bh = Unsafe.ReadUnaligned<uint>(ref slotRef);
+                if (bh == 0u) break;
+                if (bh == hash)
+                {
+                    ushort klf = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffKeyLenAndFlags));
+                    if ((klf & CompiledInlineTier.CanonicalInlineCheckMask) == expectedCanonical)
+                    {
+                        int ttlMode = klf >> CompiledInlineTier.TtlModeShift;
+                        int respOff = ttlMode < 3
+                            ? CompiledInlineTier.HeaderSize + (ttlMode << 1)
+                            : CompiledInlineTier.HeaderSize + 2 + (Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize)) << 1);
+                        if (DnsCacheSimd.EqualsQuestionFolded(ref Unsafe.Add(ref slotRef, respOff + 12), ref qnameRef, nameLen, qtypeClass, qLo, qHi))
+                        {
+                            int served = ServeGen2InlineHitZeroCopy(ref slotRef, ttlMode, respOff, query, responseBuffer);
+                            if (served >= 0) return served;
+                            return TryGetCachedFallback(query, responseBuffer);
+                        }
+                    }
+                    else if ((klf & (CompiledInlineTier.OverflowBit | CompiledInlineTier.KeyLenMask)) == (CompiledInlineTier.OverflowBit | keyLen))
+                    {
+                        int ovServed = TryServeGen2OverflowCompact(gen2, ref slotRef, nameLen, qtypeClass, keyFlags, query, responseBuffer);
+                        if (ovServed >= 0) return ovServed;
+                        if (ovServed == -2) return TryGetCachedFallback(query, responseBuffer);
+                    }
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        if (snap.Gen3 is not null)
+            return TryGetCachedFallback(query, responseBuffer);
+
+        if (DnsCacheSimd.HasEmbeddedZero(ref qnameRef, nameLen, qLo, qHi))
+            return TryGetCachedFallback(query, responseBuffer);
+
+        return 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int ServeGen2InlineHitZeroCopy(
+        ref byte slotRef,
+        int ttlMode,
+        int respOff,
+        ReadOnlySpan<byte> query,
+        Span<byte> responseBuffer)
+    {
+        ref uint stateRef = ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffState));
+        uint state = Volatile.Read(ref stateRef);
+        if ((state & CacheEntryState.DeadMask) != 0u)
+            return (state & CacheEntryState.Superseded) != 0u ? -2 : 0;
+
+        long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffStoredAt));
+        long expiresAt = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs));
+        long now = Now;
+        if (now >= expiresAt)
+            return HandleExpiredGen2InlineCompact(ref slotRef, ttlMode, respOff, query, responseBuffer);
+
+        int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffRespLen));
+        if (respLen > responseBuffer.Length) return 0;
+
+        ref byte dstRef = ref MemoryMarshal.GetReference(responseBuffer);
+        DnsCacheSimd.CopyInlineResponse(ref Unsafe.Add(ref slotRef, respOff), ref dstRef, respLen);
+
+        // Stamp query ID and RD bit.
+        ref byte qRef = ref MemoryMarshal.GetReference(query);
+        Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<ushort>(ref qRef));
+        Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref dstRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
+
+        // Age TTLs inline (unrolled for 1-TTL and 2-TTL common cases).
+        long elapsedMs = now - storedAt;
+        if (elapsedMs >= 1000L && ttlMode != 0)
+        {
+            uint ageSeconds = (uint)Math.Min(uint.MaxValue, (ulong)elapsedMs / 1000UL);
+            if (ttlMode == 1)
+            {
+                uint off = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize));
+                if (off <= (uint)respLen - 4u) AgeSingleTtl(ref dstRef, off, ageSeconds);
+            }
+            else if (ttlMode == 2)
+            {
+                uint maxOff = (uint)respLen - 4u;
+                uint off0 = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize));
+                uint off1 = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize + 2));
+                if (off0 <= maxOff) AgeSingleTtl(ref dstRef, off0, ageSeconds);
+                if (off1 <= maxOff) AgeSingleTtl(ref dstRef, off1, ageSeconds);
+            }
+            else
+            {
+                AgeGen2InlineMultiTtls(ref slotRef, responseBuffer[..respLen], ageSeconds);
+            }
+        }
+
+        _hits.Increment();
+        if (_options.KeepFreshCount > 0)
+            CacheEntryState.RecordUse(ref stateRef, state);
+        if ((state & CacheEntryState.OriginMask) != 0u && Metrics is { } m)
+            RecordSavedIfEligible(ref stateRef, state, storedAt, Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffReplacedOffsetMs)), now, m);
+        if (_options.RefreshAgeSeconds > 0)
+            TryTriggerRefreshAheadCompact(ref slotRef, storedAt, expiresAt, now, query);
+        return respLen;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void AgeGen2InlineMultiTtls(ref byte slotRef, Span<byte> response, uint ageSeconds)
+    {
+        int ttlCount = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize));
+        ReadOnlySpan<ushort> ttls = MemoryMarshal.Cast<byte, ushort>(
+            MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize + 2), ttlCount << 1));
+        AgeTtls(response, ttls, ageSeconds);
+    }
+
+    /// <summary>
+    /// Fast zero-copy Gen 2 overflow match and serve (for multi-record/EDNS responses &gt; 96 bytes).
+    /// Returns &gt;0 on hit, 0 on definite miss/unservable, -1 if key did not match, -2 if superseded.
+    /// </summary>
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int TryServeGen2OverflowCompact(
+        CompiledInlineTier gen2,
+        ref byte slotRef,
+        int nameLen,
+        uint qtypeClass,
+        byte keyFlags,
+        ReadOnlySpan<byte> query,
+        Span<byte> responseBuffer)
+    {
+        int keyLen = nameLen + 5;
+        ushort ovFlags = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffOverflowFlags));
+        uint slabOff = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffOverflowSlabOffset));
+        ref byte qnameRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(query), DnsHeader.Size);
+        int respStart;
+
+        if ((ovFlags & CompiledInlineTier.OverflowInlineKeyFlag) != 0)
+        {
+            ref byte storedKeyRef = ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffOverflowInlineKey);
+            if (Unsafe.Add(ref storedKeyRef, (nuint)(nameLen + 4)) != keyFlags) return -1;
+            if (!EqualsOverflowQuestion(ref storedKeyRef, ref qnameRef, nameLen, qtypeClass)) return -1;
+            respStart = (int)slabOff;
+        }
+        else
+        {
+            ref byte storedKeyRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(gen2.OverflowSlab), (nuint)slabOff);
+            if (Unsafe.Add(ref storedKeyRef, (nuint)(nameLen + 4)) != keyFlags) return -1;
+            if (!EqualsOverflowQuestion(ref storedKeyRef, ref qnameRef, nameLen, qtypeClass)) return -1;
+            respStart = (int)slabOff + keyLen;
+        }
+
+        ref uint stateRef = ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffState));
+        uint state = Volatile.Read(ref stateRef);
+        if ((state & CacheEntryState.DeadMask) != 0u)
+            return (state & CacheEntryState.Superseded) != 0u ? -2 : 0;
+
+        long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffStoredAt));
+        int ttlMs = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs));
+        long expiresAt = storedAt + (long)ttlMs;
+        long now = Now;
+        int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffRespLen));
+        int ttlCount = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffOverflowTtlCount));
+
+        if (now >= expiresAt)
+            return TryGetCachedFallback(query, responseBuffer);
+
+        if (respLen > responseBuffer.Length) return 0;
+
+        ref byte dstRef = ref MemoryMarshal.GetReference(responseBuffer);
+        ref byte srcRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(gen2.OverflowSlab), (nuint)respStart);
+        Unsafe.CopyBlockUnaligned(ref dstRef, ref srcRef, (uint)respLen);
+
+        ref byte qRef = ref MemoryMarshal.GetReference(query);
+        Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<ushort>(ref qRef));
+        Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref dstRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
+
+        long elapsedMs = now - storedAt;
+        if (elapsedMs >= 1000L && ttlCount != 0)
+        {
+            uint ageSeconds = (uint)Math.Min(uint.MaxValue, (ulong)elapsedMs / 1000UL);
+            ref byte ttlBaseRef = ref Unsafe.Add(ref srcRef, (nuint)respLen);
+            uint maxOffset = (uint)respLen - 4u;
+            for (int i = 0; i < ttlCount; i++)
+            {
+                uint offset = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref ttlBaseRef, (nuint)(i << 1)));
+                if (offset <= maxOffset) AgeSingleTtl(ref dstRef, offset, ageSeconds);
+            }
+        }
+
+        _hits.Increment();
+        if (_options.KeepFreshCount > 0)
+            CacheEntryState.RecordUse(ref stateRef, state);
+        if ((state & CacheEntryState.OriginMask) != 0u && Metrics is { } m)
+            RecordSavedIfEligible(ref stateRef, state, storedAt, Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffReplacedOffsetMs)), now, m);
+        if (_options.RefreshAgeSeconds > 0)
+            TryTriggerRefreshAheadCompact(ref slotRef, storedAt, expiresAt, now, query);
+        return respLen;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool EqualsOverflowQuestion(ref byte storedRef, ref byte queryQNameRef, int nameLen, uint qtypeClass)
+    {
+        if (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref storedRef, (nuint)nameLen)) != qtypeClass) return false;
+        if (Sse2.IsSupported && nameLen >= 16)
+        {
+            nuint off = 0;
+            nuint limit = (nuint)(nameLen - 16);
+            while (off < limit)
+            {
+                if (DnsCacheSimd.FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref queryQNameRef, off))) != Vector128.LoadUnsafe(ref Unsafe.Add(ref storedRef, off)))
+                    return false;
+                off += 16;
+            }
+            return DnsCacheSimd.FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref queryQNameRef, limit))) == Vector128.LoadUnsafe(ref Unsafe.Add(ref storedRef, limit));
+        }
+        for (int i = 0; i < nameLen; i++)
+        {
+            byte b = Unsafe.Add(ref queryQNameRef, i);
+            if ((uint)(b - 'A') <= 25u) b |= 0x20;
+            if (b != Unsafe.Add(ref storedRef, i)) return false;
+        }
+        return true;
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int TryGetCachedFallback(ReadOnlySpan<byte> query, Span<byte> responseBuffer)
+    {
+        Span<byte> key = stackalloc byte[MaxKeyLength];
+        return TryBuildKey(query, key, out int keyLength)
+            ? Lookup(key[..keyLength], query, responseBuffer, LookupMode.Normal, allowRefresh: true)
+            : 0;
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int LookupWithOverlayCompact(
+        CacheSnapshot snap,
+        uint hash,
+        int nameLen,
+        uint qtypeClass,
+        byte keyFlags,
+        ReadOnlySpan<byte> query,
+        Span<byte> responseBuffer)
+    {
+        Span<byte> key = stackalloc byte[MaxKeyLength];
+        ref byte qnameRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(query), DnsHeader.Size);
+        ref byte dstKeyRef = ref MemoryMarshal.GetReference(key);
+        int keyLen = nameLen + 5;
+        if (Sse2.IsSupported && nameLen >= 16)
+        {
+            nuint off = 0;
+            nuint limit = (nuint)(nameLen - 16);
+            while (off < limit)
+            {
+                DnsCacheSimd.FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref qnameRef, off))).StoreUnsafe(ref Unsafe.Add(ref dstKeyRef, off));
+                off += 16;
+            }
+            DnsCacheSimd.FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref qnameRef, limit))).StoreUnsafe(ref Unsafe.Add(ref dstKeyRef, limit));
+        }
+        else
+        {
+            for (int i = 0; i < nameLen; i++)
+            {
+                byte b = Unsafe.Add(ref qnameRef, i);
+                if ((uint)(b - 'A') <= 25u) b |= 0x20;
+                Unsafe.Add(ref dstKeyRef, i) = b;
+            }
+        }
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstKeyRef, (nuint)nameLen), qtypeClass);
+        Unsafe.Add(ref dstKeyRef, (nuint)(nameLen + 4)) = keyFlags;
+
+        int res = LookupWithOverlay(snap, hash, key[..keyLen], query, responseBuffer, LookupMode.Normal, allowRefresh: true);
+        if (res == 0)
+        {
+            for (int i = 0; i < nameLen - 1; i++)
+            {
+                if (Unsafe.Add(ref qnameRef, i) == 0)
+                    return TryGetCachedFallback(query, responseBuffer);
+            }
+        }
+        return res;
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int HandleExpiredGen2InlineCompact(
+        ref byte slotRef,
+        int ttlMode,
+        int respOff,
+        ReadOnlySpan<byte> query,
+        Span<byte> responseBuffer)
+    {
+        Span<byte> key = stackalloc byte[MaxKeyLength];
+        if (!TryBuildKey(query, key, out int keyLen)) return 0;
+        uint hash = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffHash));
+        uint state = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffState)));
+        long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffStoredAt));
+        long expiresAt = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs));
+        return HandleExpiredGen2Inline(ref slotRef, ttlMode, respOff, state, storedAt, expiresAt, Now, hash, key[..keyLen], query, responseBuffer, LookupMode.Normal, allowRefresh: true);
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void TryTriggerRefreshAheadCompact(
+        ref byte slotRef,
+        long storedAt,
+        long expiresAt,
+        long now,
+        ReadOnlySpan<byte> query)
+    {
+        long refreshAge = ToMilliseconds(_options.RefreshAgeSeconds);
+        if (refreshAge <= 0 || now - storedAt < refreshAge || _lifetime.IsCancellationRequested) return;
+        ref int nextRefreshRef = ref Unsafe.As<byte, int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffNextRefreshOffsetMs));
+        int curRef = Volatile.Read(ref nextRefreshRef);
+        if (curRef != int.MaxValue && now >= storedAt + (long)curRef
+            && Interlocked.CompareExchange(ref nextRefreshRef, int.MaxValue, curRef) == curRef)
+        {
+            Span<byte> key = stackalloc byte[MaxKeyLength];
+            if (!TryBuildKey(query, key, out int keyLen)) return;
+            uint hash = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffHash));
+            LaunchRefresh(hash, key[..keyLen], storedAt, expiresAt, query, CacheRefreshReason.Ahead);
+        }
     }
 
     /// <summary>
@@ -1907,7 +2254,7 @@ public sealed class CachingDnsClient : IDnsClient
         if (respLen > responseBuffer.Length) return 0;
 
         ref byte dstRef = ref MemoryMarshal.GetReference(responseBuffer);
-        Unsafe.CopyBlockUnaligned(ref dstRef, ref Unsafe.Add(ref slotRef, respOff), (uint)respLen);
+        DnsCacheSimd.CopyInlineResponse(ref Unsafe.Add(ref slotRef, respOff), ref dstRef, respLen);
 
         // Stamp query ID and RD bit.
         ref byte qRef = ref MemoryMarshal.GetReference(query);

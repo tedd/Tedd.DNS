@@ -8,6 +8,390 @@ using System.Runtime.Intrinsics.X86;
 namespace Tedd.DNS.Client;
 
 /// <summary>
+/// SIMD ASCII case-folding, fused dual-lane CRC32 hashing, inline case-folded key equality,
+/// and inline overlapped response copying for zero-copy DNS cache lookups.
+/// </summary>
+internal static class DnsCacheSimd
+{
+    private static readonly ulong s_hashSeed = (ulong)Random.Shared.NextInt64();
+    private static readonly ulong s_hashSeed2 = (ulong)Random.Shared.NextInt64() | 1UL;
+
+    /// <summary>
+    /// Folds ASCII uppercase 'A'..'Z' (65..90) to lowercase 'a'..'z' (97..122) in 4 SIMD instructions.
+    /// Leaves all wire label lengths (0..63) and non-uppercase bytes completely unchanged.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector128<byte> FoldAscii128(Vector128<byte> v)
+    {
+        // (sbyte)(b + 37) > 101  <==>  65 <= b <= 90, exact for all byte values 0..255.
+        Vector128<sbyte> shifted = (v + Vector128.Create((byte)37)).AsSByte();
+        Vector128<byte> isUpper = Vector128.GreaterThan(shifted, Vector128.Create((sbyte)101)).AsByte();
+        return v | (isUpper & Vector128.Create((byte)0x20));
+    }
+
+    /// <summary>
+    /// Computes the exact cache hash of a non-partitioned DNS question ([QNAME][QTYPE][QCLASS][flags])
+    /// while ASCII-folding QNAME on the fly (never folding QTYPE/QCLASS or flags).
+    /// Also outputs pre-folded <paramref name="qLo"/> and <paramref name="qHi"/> vectors for 8..32 byte QNAMEs
+    /// so the subsequent Gen 2 key comparison avoids re-reading or re-folding the query buffer.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static uint HashQNameAndMeta(
+        ref byte qnameRef,
+        int nameLen,
+        uint qtypeClass,
+        byte flags,
+        out Vector128<byte> qLo,
+        out Vector128<byte> qHi)
+    {
+        ulong meta = (ulong)qtypeClass | ((ulong)flags << 32) | ((ulong)(uint)nameLen << 40);
+        if (Sse42.X64.IsSupported)
+        {
+            if ((uint)(nameLen - 16) <= 16u)
+            {
+                // 16..32 byte QNAMEs (covers ~90% of real DNS queries with 100% byte coverage in 2 SIMD loads).
+                ulong c0 = s_hashSeed ^ meta;
+                ulong c1 = s_hashSeed2 ^ (meta * 0x9E3779B97F4A7C15UL);
+                Vector128<byte> lo = FoldAscii128(Vector128.LoadUnsafe(ref qnameRef));
+                Vector128<byte> hi = FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref qnameRef, (nuint)(nameLen - 16))));
+                qLo = lo;
+                qHi = hi;
+                c0 = Sse42.X64.Crc32(c0, lo.AsUInt64().ToScalar());
+                c1 = Sse42.X64.Crc32(c1, Sse41.X64.IsSupported ? Sse41.X64.Extract(lo.AsUInt64(), 1) : lo.AsUInt64().GetElement(1));
+                c0 = Sse42.X64.Crc32(c0, hi.AsUInt64().ToScalar());
+                c1 = Sse42.X64.Crc32(c1, Sse41.X64.IsSupported ? Sse41.X64.Extract(hi.AsUInt64(), 1) : hi.AsUInt64().GetElement(1));
+                return FinalizeHash(c0, c1);
+            }
+            if ((uint)(nameLen - 8) < 8u)
+            {
+                // 8..15 byte QNAMEs: overlapped 8B head + 8B tail in a single Vector128.
+                ulong c0 = s_hashSeed ^ meta;
+                ulong c1 = s_hashSeed2 ^ (meta * 0x9E3779B97F4A7C15UL);
+                Vector128<byte> raw = Vector128.Create(
+                    Unsafe.ReadUnaligned<ulong>(ref qnameRef),
+                    Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref qnameRef, (nuint)(nameLen - 8)))).AsByte();
+                Vector128<byte> lo = FoldAscii128(raw);
+                qLo = lo;
+                qHi = default;
+                c0 = Sse42.X64.Crc32(c0, lo.AsUInt64().ToScalar());
+                c1 = Sse42.X64.Crc32(c1, Sse41.X64.IsSupported ? Sse41.X64.Extract(lo.AsUInt64(), 1) : lo.AsUInt64().GetElement(1));
+                return FinalizeHash(c0, c1);
+            }
+            qLo = default;
+            qHi = default;
+            return HashShortOrLongSse42(ref qnameRef, nameLen, meta);
+        }
+
+        qLo = default;
+        qHi = default;
+        return HashFallbackScalar(ref qnameRef, nameLen, meta);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint FinalizeHash(ulong c0, ulong c1)
+    {
+        ulong x = (uint)c0 | (c1 << 32);
+        x ^= x >> 33;
+        x *= 0xFF51AFD7ED558CCDUL;
+        x ^= x >> 33;
+        uint r = (uint)x;
+        return r == 0u ? 1u : r;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint HashShortOrLongSse42(ref byte p, int nameLen, ulong meta)
+    {
+        ulong c0 = s_hashSeed ^ meta;
+        ulong c1 = s_hashSeed2 ^ (meta * 0x9E3779B97F4A7C15UL);
+        if (nameLen > 32)
+        {
+            nuint off = 0;
+            nuint limit = (nuint)(nameLen - 16);
+            while (off < limit)
+            {
+                Vector128<byte> v = FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref p, off)));
+                c0 = Sse42.X64.Crc32(c0, v.AsUInt64().ToScalar());
+                c1 = Sse42.X64.Crc32(c1, Sse41.X64.IsSupported ? Sse41.X64.Extract(v.AsUInt64(), 1) : v.AsUInt64().GetElement(1));
+                off += 16;
+            }
+            Vector128<byte> tail = FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref p, limit)));
+            c0 = Sse42.X64.Crc32(c0, tail.AsUInt64().ToScalar());
+            c1 = Sse42.X64.Crc32(c1, Sse41.X64.IsSupported ? Sse41.X64.Extract(tail.AsUInt64(), 1) : tail.AsUInt64().GetElement(1));
+            return FinalizeHash(c0, c1);
+        }
+        for (int i = 0; i < nameLen; i++)
+        {
+            byte b = Unsafe.Add(ref p, i);
+            if ((uint)(b - 'A') <= 25u) b |= 0x20;
+            c0 = Sse42.Crc32((uint)c0, b);
+        }
+        return FinalizeHash(c0, c1);
+    }
+
+    /// <summary>
+    /// Checks on a zero-copy miss whether QNAME[0..nameLen-2] contains an embedded 0x00 byte, which indicates
+    /// trailing wire bytes (such as padding or an extra OPT record) requiring fallback to <see cref="CachingDnsClient.TryBuildKey"/>.
+    /// Zero cost on cache hits.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool HasEmbeddedZero(ref byte qnameRef, int nameLen, Vector128<byte> qLo, Vector128<byte> qHi)
+    {
+        if (Sse2.IsSupported)
+        {
+            if ((uint)(nameLen - 16) <= 16u)
+            {
+                int mLo = Sse2.MoveMask(Sse2.CompareEqual(qLo, Vector128<byte>.Zero));
+                int mHi = Sse2.MoveMask(Sse2.CompareEqual(qHi, Vector128<byte>.Zero));
+                // Bit 15 of qHi is the expected root 0x00 terminator; for nameLen == 16, bit 15 of qLo is also that same byte.
+                if (mHi != 0x8000) return true;
+                return nameLen == 16 ? mLo != 0x8000 : mLo != 0;
+            }
+            if ((uint)(nameLen - 8) < 8u)
+            {
+                int m = Sse2.MoveMask(Sse2.CompareEqual(qLo, Vector128<byte>.Zero));
+                // Bit 15 is byte (nameLen-1) = 0x00; no other bit should be set.
+                return m != 0x8000;
+            }
+        }
+        return HasEmbeddedZeroSlow(ref qnameRef, nameLen);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool HasEmbeddedZeroSlow(ref byte p, int nameLen)
+    {
+        for (int i = 0; i < nameLen - 1; i++)
+            if (Unsafe.Add(ref p, i) == 0) return true;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint HashFallbackScalar(ref byte p, int nameLen, ulong meta)
+    {
+        ulong h = s_hashSeed ^ meta;
+        for (int i = 0; i < nameLen; i++)
+        {
+            byte b = Unsafe.Add(ref p, i);
+            if ((uint)(b - 'A') <= 25u) b |= 0x20;
+            h = (h ^ b) * 0x100000001B3UL;
+        }
+        h ^= h >> 33;
+        h *= 0xFF51AFD7ED558CCDUL;
+        h ^= h >> 33;
+        uint r = (uint)h;
+        return r == 0u ? 1u : r;
+    }
+
+    /// <summary>Hashes a pre-built wire key (non-partitioned or 4-byte partitioned) using the exact same algorithm.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static uint HashWireKey(ReadOnlySpan<byte> key, int keyPrefixLength)
+    {
+        if (keyPrefixLength == 0 && key.Length >= 6)
+        {
+            int nameLen = key.Length - 5;
+            ref byte r = ref MemoryMarshal.GetReference(key);
+            uint qtypeClass = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref r, (nuint)nameLen));
+            byte flags = Unsafe.Add(ref r, (nuint)(nameLen + 4));
+            return HashQNameAndMeta(ref r, nameLen, qtypeClass, flags, out _, out _);
+        }
+        return HashExactBytes(key);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint HashExactBytes(ReadOnlySpan<byte> key)
+    {
+        ulong h;
+        if (Sse42.X64.IsSupported)
+        {
+            int len = key.Length;
+            h = s_hashSeed ^ ((ulong)(uint)len * 0x9E3779B97F4A7C15UL);
+            ref byte r = ref MemoryMarshal.GetReference(key);
+            nuint i = 0;
+            nuint n = (nuint)len;
+            while (i + 8 <= n)
+            {
+                h = Sse42.X64.Crc32(h, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref r, i)));
+                i += 8;
+            }
+            if (i + 4 <= n)
+            {
+                h = Sse42.Crc32((uint)h, Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref r, i))) | (h & 0xFFFF_FFFF_0000_0000UL);
+                i += 4;
+            }
+            while (i < n)
+            {
+                h = Sse42.Crc32((uint)h, Unsafe.Add(ref r, i)) | (h & 0xFFFF_FFFF_0000_0000UL);
+                i++;
+            }
+            h ^= h >> 33;
+            h *= 0xFF51AFD7ED558CCDUL;
+            h ^= h >> 33;
+        }
+        else
+        {
+            var hc = new HashCode();
+            hc.AddBytes(key);
+            h = (uint)hc.ToHashCode();
+        }
+        uint result = (uint)h;
+        return result == 0u ? 1u : result;
+    }
+
+    /// <summary>
+    /// Compares a stored lowercase wire question ([QNAME][QTYPE][QCLASS]) against an incoming raw wire query,
+    /// reusing the pre-folded <paramref name="qLo"/> and <paramref name="qHi"/> registers from hashing.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool EqualsQuestionFolded(
+        ref byte storedQuestionRef,
+        ref byte queryQNameRef,
+        int nameLen,
+        uint qtypeClass,
+        Vector128<byte> qLo,
+        Vector128<byte> qHi)
+    {
+        // Exact compare of QTYPE + QCLASS first (never case-folded!).
+        if (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref storedQuestionRef, (nuint)nameLen)) != qtypeClass)
+            return false;
+
+        if (Sse2.IsSupported)
+        {
+            if ((uint)(nameLen - 16) <= 16u)
+            {
+                nuint tail = (nuint)(nameLen - 16);
+                Vector128<byte> d0 = qLo ^ Vector128.LoadUnsafe(ref storedQuestionRef);
+                Vector128<byte> d1 = qHi ^ Vector128.LoadUnsafe(ref Unsafe.Add(ref storedQuestionRef, tail));
+                return (d0 | d1) == Vector128<byte>.Zero;
+            }
+            if ((uint)(nameLen - 8) < 8u)
+            {
+                Vector128<byte> s = Vector128.Create(
+                    Unsafe.ReadUnaligned<ulong>(ref storedQuestionRef),
+                    Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref storedQuestionRef, (nuint)(nameLen - 8)))).AsByte();
+                return (qLo ^ s) == Vector128<byte>.Zero;
+            }
+        }
+        return EqualsQNameFoldedSlow(ref storedQuestionRef, ref queryQNameRef, nameLen);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool EqualsQNameFoldedSlow(ref byte storedLowerRef, ref byte queryRef, int nameLen)
+    {
+        if (Sse2.IsSupported && nameLen > 32)
+        {
+            nuint off = 0;
+            nuint limit = (nuint)(nameLen - 16);
+            while (off < limit)
+            {
+                Vector128<byte> folded = FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref queryRef, off)));
+                if (folded != Vector128.LoadUnsafe(ref Unsafe.Add(ref storedLowerRef, off)))
+                    return false;
+                off += 16;
+            }
+            Vector128<byte> tailFolded = FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref queryRef, limit)));
+            return tailFolded == Vector128.LoadUnsafe(ref Unsafe.Add(ref storedLowerRef, limit));
+        }
+
+        for (int i = 0; i < nameLen; i++)
+        {
+            byte b = Unsafe.Add(ref queryRef, i);
+            if ((uint)(b - 'A') <= 25u) b |= 0x20;
+            if (b != Unsafe.Add(ref storedLowerRef, i)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>Writes the folded lowercase wire key ([QNAME][QTYPE][QCLASS][flags]) into <paramref name="dstKeyRef"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void BuildFoldedKeyFromQuery(
+        ref byte queryQNameRef,
+        int nameLen,
+        uint qtypeClass,
+        byte flags,
+        Vector128<byte> qLo,
+        Vector128<byte> qHi,
+        ref byte dstKeyRef)
+    {
+        if (Sse2.IsSupported && (uint)(nameLen - 16) <= 16u)
+        {
+            qLo.StoreUnsafe(ref dstKeyRef);
+            qHi.StoreUnsafe(ref Unsafe.Add(ref dstKeyRef, (nuint)(nameLen - 16)));
+        }
+        else if (Sse2.IsSupported && (uint)(nameLen - 8) < 8u)
+        {
+            Unsafe.WriteUnaligned(ref dstKeyRef, qLo.AsUInt64().GetElement(0));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstKeyRef, (nuint)(nameLen - 8)), qLo.AsUInt64().GetElement(1));
+        }
+        else
+        {
+            CopyFoldedSlow(ref queryQNameRef, ref dstKeyRef, nameLen);
+        }
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstKeyRef, (nuint)nameLen), qtypeClass);
+        Unsafe.Add(ref dstKeyRef, (nuint)(nameLen + 4)) = flags;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void CopyFoldedSlow(ref byte src, ref byte dst, int len)
+    {
+        if (Sse2.IsSupported && len > 32)
+        {
+            nuint off = 0;
+            nuint limit = (nuint)(len - 16);
+            while (off < limit)
+            {
+                FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off))).StoreUnsafe(ref Unsafe.Add(ref dst, off));
+                off += 16;
+            }
+            FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref src, limit))).StoreUnsafe(ref Unsafe.Add(ref dst, limit));
+            return;
+        }
+        for (int i = 0; i < len; i++)
+        {
+            byte b = Unsafe.Add(ref src, i);
+            if ((uint)(b - 'A') <= 25u) b |= 0x20;
+            Unsafe.Add(ref dst, i) = b;
+        }
+    }
+
+    /// <summary>Inline overlapped SIMD copy for Gen 2 inline responses (12..96 bytes) avoiding CORINFO_HELP_MEMCPY.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void CopyInlineResponse(ref byte src, ref byte dst, int len)
+    {
+        if (Avx.IsSupported && len >= 32)
+        {
+            nuint tail = (nuint)(len - 32);
+            if (len <= 64)
+            {
+                Vector256<byte> v0 = Vector256.LoadUnsafe(ref src);
+                Vector256<byte> v1 = Vector256.LoadUnsafe(ref Unsafe.Add(ref src, tail));
+                v0.StoreUnsafe(ref dst);
+                v1.StoreUnsafe(ref Unsafe.Add(ref dst, tail));
+                return;
+            }
+            Vector256<byte> a0 = Vector256.LoadUnsafe(ref src);
+            Vector256<byte> a1 = Vector256.LoadUnsafe(ref Unsafe.Add(ref src, 32));
+            Vector256<byte> a2 = Vector256.LoadUnsafe(ref Unsafe.Add(ref src, tail));
+            a0.StoreUnsafe(ref dst);
+            a1.StoreUnsafe(ref Unsafe.Add(ref dst, 32));
+            a2.StoreUnsafe(ref Unsafe.Add(ref dst, tail));
+            return;
+        }
+        if (Sse2.IsSupported && len >= 16)
+        {
+            if (len <= 32)
+            {
+                nuint tail = (nuint)(len - 16);
+                Vector128<byte> v0 = Vector128.LoadUnsafe(ref src);
+                Vector128<byte> v1 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, tail));
+                v0.StoreUnsafe(ref dst);
+                v1.StoreUnsafe(ref Unsafe.Add(ref dst, tail));
+                return;
+            }
+        }
+        Unsafe.CopyBlockUnaligned(ref dst, ref src, (uint)len);
+    }
+}
+
+/// <summary>
 /// Shared bit masks and atomic state helpers for lock-free cache entries across Gen 1 (Active),
 /// Gen 2 (Compiled Inline128), and Gen 3 (Compiled SwissTable64 + Slab Archive).
 /// </summary>
