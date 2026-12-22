@@ -244,7 +244,11 @@ public sealed class CachingDnsClient : IDnsClient
             lock (_writeLock)
             {
                 _metrics = value;
-                RefreshFastGen2UnderLock(_snapshot);
+                CompiledInlineTier? steady = _useSystemClock && _snapshot.Overlay is null && _snapshot.Gen3 is null
+                    ? (_fastGen2WithMetrics ?? _snapshot.Gen2)
+                    : null;
+                _fastGen2WithMetrics = steady;
+                _fastGen2 = value is null ? steady : null;
             }
         }
     }

@@ -827,6 +827,7 @@ internal sealed class CompiledInlineTier
             // Lock-free, contention-free cooldown using caller's thread-local hit count (zero shared writes on 16 cores!).
             if ((threadHitCount & 262_143L) == 0L)
             {
+                Volatile.Write(ref _hotSamples, null);
                 Volatile.Write(ref _hotSamplePos, 0);
                 Volatile.Write(ref _hotBuilding, 0);
                 Volatile.Write(ref HotSamplingActive, 1);
@@ -854,6 +855,7 @@ internal sealed class CompiledInlineTier
 
     internal void EnterHotSamplingCooldown()
     {
+        Volatile.Write(ref _hotSamples, null);
         Volatile.Write(ref _hotBuilding, 0);
         Volatile.Write(ref HotSamplingActive, 2);
     }
@@ -926,6 +928,7 @@ internal sealed class CompiledInlineTier
     /// <summary>Re-arms hot-key sampling after a workload shift detaches an obsolete L0 hot table.</summary>
     internal void ResetHotSampling()
     {
+        Volatile.Write(ref _hotSamples, null);
         Volatile.Write(ref _hotSamplePos, 0);
         Volatile.Write(ref _hotBuilding, 0);
         Volatile.Write(ref HotSamplingActive, InitialLiveCount >= 1024 ? (byte)1 : (byte)0);
