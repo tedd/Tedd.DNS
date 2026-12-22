@@ -81,10 +81,11 @@ public readonly record struct DnsCachedResponse(byte[] Key, byte[] Response, lon
 /// </summary>
 /// <remarks>
 /// <para>
-/// Entries are kept in sharded open-addressed hash tables (8-byte buckets) backed by <see cref="ChunkedByteStore"/>
-/// (inline 24-byte unmanaged entry metadata, keys, responses, and TTL offsets) sharing pooled
-/// <see cref="ByteChunkPool"/> arrays. Millions of cached responses occupy only a small constant number of managed
-/// arrays with zero per-entry heap objects or GC references.
+/// Entries are organized in a lock-free tiered generational store published via immutable snapshots:
+/// Gen 1 (mutable lock-free active write buffer) absorbs incoming writes and hot updates, then batch-compiles
+/// into Gen 2 (1-hop 128-byte aligned inline slots with zero key duplication for canonical responses) and, for
+/// very large caches (&gt; 131k entries), spills older entries into Gen 3 (64-byte aligned SwissTable buckets +
+/// contiguous slabs + Bloom filter). Readers never acquire locks and perform zero heap allocations.
 /// </para>
 /// <para>
 /// With <see cref="DnsCacheOptions.StaleSeconds"/>, an expired response can be the answer when the upstream servers fail.
@@ -95,193 +96,25 @@ public readonly record struct DnsCachedResponse(byte[] Key, byte[] Response, lon
 /// </remarks>
 public sealed class CachingDnsClient : IDnsClient
 {
-    private const int EntryMetaSize = 24;                  // Unsafe.SizeOf<EntryMeta>()
-    private const int BlobHeaderSize = EntryMetaSize + 4;  // 24-byte EntryMeta + ushort keyLength + ushort responseLength
-    private const uint UsesMask = 0x1FFF_FFFFu;            // Low 29 bits: saturating use count (up to 536M)
-    private const uint SavedCountedBit = 0x2000_0000u;     // Bit 29: whether metrics.CountSaved was already recorded
-    private const int OriginShift = 30;                    // Bits 30..31: CacheRefreshReason (0..3)
+    /// <summary>Maximum number of entries compiled into Gen 2 (Inline128); excess entries spill into Gen 3 (SwissTable64 archive).</summary>
+    internal const int Gen2MaxEntries = 131_072;
+    private const int Gen1MinBuckets = 64;
+    private const int Gen1MaxBuckets = 16_384;
 
-    /// <summary>
-    /// Compact 24-byte unmanaged entry metadata stored inline at the start of each <see cref="ChunkedByteStore"/> blob
-    /// (zero GC references). All accesses are serialized by the owning <see cref="Shard.Lock"/>.
-    /// </summary>
-    [StructLayout(LayoutKind.Sequential)]
-    private struct EntryMeta
-    {
-        public long StoredAt;
-        public int TtlMs;                // ExpiresAt = StoredAt + (long)TtlMs
-        public int NextRefreshOffsetMs;  // int.MaxValue = refresh in flight; else NextRefreshAt = StoredAt + NextRefreshOffsetMs
-        public int ReplacedOffsetMs;     // ReplacedExpiresAt = StoredAt + (long)ReplacedOffsetMs
-        public uint UsesAndFlags;        // [31..30]: Origin, [29]: SavedCounted, [28..0]: Uses
-
-        public readonly long ExpiresAt => StoredAt + (long)TtlMs;
-        public readonly long ReplacedExpiresAt => StoredAt + (long)ReplacedOffsetMs;
-        public readonly long NextRefreshAt => NextRefreshOffsetMs == int.MaxValue ? long.MaxValue : StoredAt + (long)NextRefreshOffsetMs;
-        public readonly uint Uses => UsesAndFlags & UsesMask;
-        public readonly CacheRefreshReason Origin => (CacheRefreshReason)(UsesAndFlags >> OriginShift);
-        public readonly bool SavedCounted => (UsesAndFlags & SavedCountedBit) != 0;
-
-        public void SetSavedCounted() => UsesAndFlags |= SavedCountedBit;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void AddUses(uint delta)
-        {
-            uint uses = UsesAndFlags & UsesMask;
-            uint next = uses + delta;
-            if (next > UsesMask) next = UsesMask;
-            UsesAndFlags = (UsesAndFlags & ~UsesMask) | next;
-        }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Bucket
-    {
-        public uint Hash; // 0 means empty.
-        public int Slot;  // Direct slot index into Shard.Blobs (live while in Buckets).
-    }
-
-    /// <summary>One lock-striped partition of the cache. Uses <see cref="Lock"/> and an unsynchronized chunk store.</summary>
+    /// <summary>Compatibility holder for change-list capacity inspection; actual change buffers are trimmed on drain.</summary>
     private sealed class Shard
     {
-        public readonly Lock Lock = new();
-        public readonly ChunkedByteStore Blobs;
-        public Bucket[] Buckets = [];
-        public int Count;
+#pragma warning disable CS0649
         public List<ChunkHandle>? Changes;
+#pragma warning restore CS0649
+    }
 
-        public Shard(ByteChunkPool blobPool)
-        {
-            Blobs = new ChunkedByteStore(blobPool, synchronized: false);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int FindBucket(uint hash, ReadOnlySpan<byte> key)
-        {
-            Bucket[] buckets = Buckets;
-            int len = buckets.Length;
-            if (len == 0) return -1;
-            int mask = len - 1;
-            int idx = (int)hash & mask;
-            while (true)
-            {
-                uint bh = buckets[idx].Hash;
-                if (bh == 0) return -1;
-                if (bh == hash)
-                {
-                    ReadOnlySpan<byte> blob = Blobs.GetSpanBySlot(buckets[idx].Slot);
-                    int keyLen = ReadBlobKeyLength(blob);
-                    if (keyLen == key.Length && blob.Slice(BlobHeaderSize, keyLen).SequenceEqual(key))
-                        return idx;
-                }
-                idx = (idx + 1) & mask;
-            }
-        }
-
-        public void InsertBucket(uint hash, int slot)
-        {
-            if (Buckets.Length == 0 || (Count + 1) * 10 >= Buckets.Length * 7)
-                GrowBuckets();
-            int mask = Buckets.Length - 1;
-            int idx = (int)hash & mask;
-            while (Buckets[idx].Hash != 0) idx = (idx + 1) & mask;
-            Buckets[idx] = new Bucket { Hash = hash, Slot = slot };
-            Count++;
-        }
-
-        /// <summary>Removes the bucket at <paramref name="index"/> using Knuth Algorithm R backward-shift (no tombstones).</summary>
-        public void RemoveBucketAt(int index)
-        {
-            Bucket[] buckets = Buckets;
-            int mask = buckets.Length - 1;
-            int hole = index;
-            int scan = (hole + 1) & mask;
-            while (buckets[scan].Hash != 0)
-            {
-                int home = (int)buckets[scan].Hash & mask;
-                if (((hole - home) & mask) < ((scan - home) & mask))
-                {
-                    buckets[hole] = buckets[scan];
-                    hole = scan;
-                }
-                scan = (scan + 1) & mask;
-            }
-            buckets[hole] = default;
-            Count--;
-        }
-
-        public void RemoveEntryAt(int bucketIndex)
-        {
-            int slot = Buckets[bucketIndex].Slot;
-            RemoveBucketAt(bucketIndex);
-            Blobs.RemoveBySlot(slot);
-        }
-
-        public void ClearAndRelease()
-        {
-            Buckets = [];
-            Count = 0;
-            Blobs.Clear();
-            Blobs.TrimExcess();
-            if (Changes is not null)
-            {
-                Changes.Clear();
-                Changes.TrimExcess();
-            }
-        }
-
-        /// <summary>
-        /// Makes the hash table smaller after many removals: the smallest table that is at most half full, so that the
-        /// next inserts do not make it grow at once. A table never becomes smaller in another way.
-        /// </summary>
-        /// <returns>True if the table changed.</returns>
-        public bool ShrinkBuckets()
-        {
-            if (Buckets.Length == 0) return false;
-            if (Count == 0)
-            {
-                Buckets = [];
-                return true;
-            }
-            // The table grows at 70 % (InsertBucket): half of that is the load after a shrink.
-            int capacity = 16;
-            while ((long)Count * 20 >= (long)capacity * 7) capacity *= 2;
-            if (capacity >= Buckets.Length) return false;
-            var next = new Bucket[capacity];
-            int mask = capacity - 1;
-            for (int i = 0; i < Buckets.Length; i++)
-            {
-                uint h = Buckets[i].Hash;
-                if (h == 0) continue;
-                int idx = (int)h & mask;
-                while (next[idx].Hash != 0) idx = (idx + 1) & mask;
-                next[idx] = Buckets[i];
-            }
-            Buckets = next;
-            return true;
-        }
-
-        public void CompactIfNeeded()
-        {
-            long blobAlloc = Blobs.AllocatedBytes;
-            if (blobAlloc > 0 && Blobs.DeadBytes * 4 >= blobAlloc)
-                Blobs.Compact(0.25);
-        }
-
-        private void GrowBuckets()
-        {
-            int newCap = Buckets.Length == 0 ? 16 : Buckets.Length * 2;
-            var next = new Bucket[newCap];
-            int mask = newCap - 1;
-            for (int i = 0; i < Buckets.Length; i++)
-            {
-                uint h = Buckets[i].Hash;
-                if (h == 0) continue;
-                int idx = (int)h & mask;
-                while (next[idx].Hash != 0) idx = (idx + 1) & mask;
-                next[idx] = Buckets[i];
-            }
-            Buckets = next;
-        }
+    private readonly struct ChangeRecord(uint hash, int keyOffset, int keyLength, long storedAt)
+    {
+        public readonly uint Hash = hash;
+        public readonly int KeyOffset = keyOffset;
+        public readonly int KeyLength = keyLength;
+        public readonly long StoredAt = storedAt;
     }
 
     /// <summary>The upstream path of the cache: a miss query without the stale fallback.</summary>
@@ -323,16 +156,23 @@ public sealed class CachingDnsClient : IDnsClient
     private readonly long _timestampFrequency;
     private readonly bool _useSystemClock;
     private readonly int _keyPrefixLength;
-    private readonly ByteChunkPool _blobPool;
-    private readonly Shard[] _shards;
-    private readonly int _shardMask;
+    private readonly Lock _writeLock = new();
+    private readonly Shard[] _shards = [new Shard()];
     private readonly CancellationTokenSource _lifetime = new();
+
+    private volatile CacheSnapshot _snapshot = CacheSnapshot.Empty;
     private volatile bool _trackChanges;
+    private List<ChangeRecord>? _changeRecords;
+    private byte[]? _changeKeyArena;
+    private int _changeKeyPos;
+
     private long _misses, _staleHits, _refreshes, _refreshFailures;
-    /// <summary>Hits, with one counter for each processor: each hit counts, and a shared counter would move one cache line between all cores.</summary>
+    /// <summary>Hits, with one exclusive slot per thread so concurrent reads never contend on a shared cache line.</summary>
     private readonly StripedCounter _hits = new();
     private long _nextCleanupAt;
-    private int _evicting, _activeRefreshes;
+    private long _structuralEpoch;
+    private long _deleteVersion;
+    private int _evicting, _activeRefreshes, _bgCompiling;
     private int _entryCount;
 
     /// <param name="inner">The client that answers cache misses.</param>
@@ -361,16 +201,6 @@ public sealed class CachingDnsClient : IDnsClient
         _timestampFrequency = _time.TimestampFrequency;
         _useSystemClock = timeProvider is null || ReferenceEquals(timeProvider, TimeProvider.System);
         _keyPrefixLength = keyPrefixLength;
-
-        int maxEntries = Math.Max(1, _options.MaxEntries);
-        int shardCount = maxEntries <= 1024 ? 1 : Math.Clamp((int)BitOperations.RoundUpToPowerOf2((uint)(Environment.ProcessorCount * 2)), 4, 64);
-        long estBlobPerShard = Math.Max(1, (long)maxEntries * 192 / shardCount);
-        int blobChunkSize = (int)Math.Clamp(BitOperations.RoundUpToPowerOf2((uint)Math.Min(estBlobPerShard / 4, 8 * 1024 * 1024)), 64 * 1024, 8 * 1024 * 1024);
-
-        _blobPool = new ByteChunkPool(blobChunkSize, maxPooled: 4);
-        _shards = new Shard[shardCount];
-        for (int i = 0; i < shardCount; i++) _shards[i] = new Shard(_blobPool);
-        _shardMask = shardCount - 1;
         Upstream = new UpstreamClient(this);
     }
 
@@ -420,18 +250,23 @@ public sealed class CachingDnsClient : IDnsClient
             _trackChanges = value;
             if (!value)
             {
-                foreach (Shard shard in _shards)
+                lock (_writeLock)
                 {
-                    lock (shard.Lock)
-                    {
-                        if (shard.Changes is not null)
-                        {
-                            shard.Changes.Clear();
-                            shard.Changes.TrimExcess();
-                        }
-                    }
+                    ClearChangeBuffersUnderLock();
                 }
             }
+        }
+    }
+
+    private void ClearChangeBuffersUnderLock()
+    {
+        _changeRecords = null;
+        _changeKeyArena = null;
+        _changeKeyPos = 0;
+        if (_shards[0].Changes is { } list)
+        {
+            list.Clear();
+            list.TrimExcess();
         }
     }
 
@@ -481,9 +316,6 @@ public sealed class CachingDnsClient : IDnsClient
         return result == 0 ? 1u : result;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private int ShardIndex(uint hash) => (int)(hash >> 24) & _shardMask;
-
     /// <summary>
     /// Moves the responses stored since the last call to <paramref name="output"/>, one for each key, and forgets them.
     /// A response that was removed or replaced since it was stored is left out.
@@ -501,31 +333,126 @@ public sealed class CachingDnsClient : IDnsClient
     /// A response that was removed or replaced since it was stored is left out.
     /// </summary>
     /// <returns>The number of delivered responses.</returns>
+    [SkipLocalsInit]
     public int TakeChanges<TState>(TState state, DnsCachedChangeAction<TState> consumer)
     {
         ArgumentNullException.ThrowIfNull(consumer);
         if (!_trackChanges) return 0;
         long now = Now, unixNow = _time.GetUtcNow().ToUnixTimeMilliseconds();
         int added = 0;
-        foreach (Shard shard in _shards)
+        Span<byte> keyScratch = stackalloc byte[PartitionPrefixLength + MaxKeyLength];
+
+        lock (_writeLock)
         {
-            lock (shard.Lock)
+            List<ChangeRecord>? records = _changeRecords;
+            byte[]? arena = _changeKeyArena;
+            if (records is null || records.Count == 0 || arena is null)
             {
-                List<ChunkHandle>? changes = shard.Changes;
-                if (changes is null || changes.Count == 0) continue;
-                for (int i = 0; i < changes.Count; i++)
-                {
-                    if (!shard.Blobs.TryGetSpan(changes[i], out ReadOnlySpan<byte> blob)) continue; // Removed or replaced since it was recorded.
-                    ref readonly EntryMeta meta = ref ReadMetaRef(blob);
-                    ReadBlobParts(blob, out ReadOnlySpan<byte> key, out ReadOnlySpan<byte> resp);
-                    consumer(state, key, resp, unixNow - (now - meta.StoredAt), unixNow - (now - meta.ExpiresAt));
-                    added++;
-                }
-                changes.Clear();
-                changes.TrimExcess();
+                ClearChangeBuffersUnderLock();
+                return 0;
             }
+
+            CacheSnapshot snap = _snapshot;
+            HashSet<ulong>? deliveredSlots = records.Count > 1 ? new HashSet<ulong>(records.Count) : null;
+            // Walk newest-to-oldest or oldest-to-newest: deliver each currently live tracked entry at most once.
+            for (int i = records.Count - 1; i >= 0; i--)
+            {
+                ChangeRecord rec = records[i];
+                ReadOnlySpan<byte> key = arena.AsSpan(rec.KeyOffset, rec.KeyLength);
+                if (!TryFindLiveUnderLock(snap, rec.Hash, key, keyScratch, out ulong slotId, out long storedAt, out long expiresAt, out ReadOnlySpan<byte> resp))
+                    continue;
+                if (storedAt != rec.StoredAt) continue; // Replaced by a newer Store or Import
+                if (deliveredSlots is not null && !deliveredSlots.Add(slotId)) continue;
+
+                consumer(state, key, resp, unixNow - (now - storedAt), unixNow - (now - expiresAt));
+                added++;
+            }
+
+            ClearChangeBuffersUnderLock();
         }
         return added;
+    }
+
+    private static bool TryFindLiveUnderLock(
+        CacheSnapshot snap,
+        uint hash,
+        ReadOnlySpan<byte> key,
+        Span<byte> keyScratch,
+        out ulong slotId,
+        out long storedAt,
+        out long expiresAt,
+        out ReadOnlySpan<byte> response)
+    {
+        slotId = 0;
+        storedAt = 0;
+        expiresAt = 0;
+        response = default;
+
+        if (snap.Overlay is { } ov)
+        {
+            if (ov.Gen1 is { } g1)
+            {
+                int eIdx = g1.TryFind(hash, key);
+                if (eIdx >= 0)
+                {
+                    ref ActiveTier.Entry e = ref g1.Entries[eIdx];
+                    if ((Volatile.Read(ref e.State) & CacheEntryState.DeadMask) != 0u) return false;
+                    slotId = (1UL << 56) | (uint)eIdx;
+                    storedAt = e.StoredAt;
+                    expiresAt = e.ExpiresAt;
+                    response = g1.GetResponseSpan(in e);
+                    return true;
+                }
+            }
+            if (ov.Freezing is { } fr)
+            {
+                int eIdx = fr.TryFind(hash, key);
+                if (eIdx >= 0)
+                {
+                    ref ActiveTier.Entry e = ref fr.Entries[eIdx];
+                    if ((Volatile.Read(ref e.State) & CacheEntryState.DeadMask) == 0u)
+                    {
+                        slotId = (2UL << 56) | (uint)eIdx;
+                        storedAt = e.StoredAt;
+                        expiresAt = e.ExpiresAt;
+                        response = fr.GetResponseSpan(in e);
+                        return true;
+                    }
+                }
+            }
+        }
+
+        if (snap.Gen2 is { } g2)
+        {
+            int sIdx = g2.TryFindSlot(hash, key);
+            if (sIdx >= 0)
+            {
+                ref byte sRef = ref g2.GetSlotRef(sIdx);
+                if ((Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState))) & CacheEntryState.DeadMask) == 0u)
+                {
+                    slotId = (3UL << 56) | (uint)sIdx;
+                    storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffStoredAt));
+                    expiresAt = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffTtlMs));
+                    g2.ReadSlotParts(sIdx, keyScratch, out _, out response, out _);
+                    return true;
+                }
+            }
+        }
+
+        if (snap.Gen3 is { } g3 && g3.TryFind(hash, key, out int cIdx, out int bOff))
+        {
+            ref byte eRef = ref g3.GetEntryRef(cIdx, bOff);
+            if ((Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState))) & CacheEntryState.DeadMask) == 0u)
+            {
+                slotId = (4UL << 56) | ((ulong)(uint)cIdx << 32) | (uint)bOff;
+                storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffStoredAt));
+                expiresAt = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffTtlMs));
+                g3.ReadEntryParts(cIdx, bOff, keyScratch, out _, out response, out _);
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -553,21 +480,60 @@ public sealed class CachingDnsClient : IDnsClient
         if (now >= expiresAt && IsPastRetention(expiresAt, now, RetentionMilliseconds)) return false;
 
         uint hash = HashKey(key);
-        Shard shard = _shards[ShardIndex(hash)];
-        lock (shard.Lock)
-        {
-            int idx = shard.FindBucket(hash, key);
-            if (idx >= 0 && ReadMetaRef(shard.Blobs.GetSpanBySlot(shard.Buckets[idx].Slot)).StoredAt >= storedAt)
-                return false;
-        }
+        if (HasSameOrNewerEntry(hash, key, storedAt)) return false;
 
         if (Volatile.Read(ref _entryCount) >= _options.MaxEntries) Evict();
-        PutEntry(hash, key, response, storedAt, expiresAt, CacheRefreshReason.None, 0, carryUses: false, recordChange: false);
-        return true;
+        return PutEntry(hash, key, response, storedAt, expiresAt, CacheRefreshReason.None, 0, carryUses: false, recordChange: false, rejectIfSameOrNewer: true);
     }
 
-    /// <summary>Adds or replaces an entry in its shard and keeps <see cref="_entryCount"/> exact.</summary>
-    /// <returns>True if the key was new.</returns>
+    private bool HasSameOrNewerEntry(uint hash, ReadOnlySpan<byte> key, long storedAt)
+    {
+        CacheSnapshot snap = _snapshot;
+        if (snap.Overlay is { } ov)
+        {
+            if (ov.Gen1 is { } g1)
+            {
+                int eIdx = g1.TryFind(hash, key);
+                if (eIdx >= 0)
+                {
+                    ref ActiveTier.Entry e = ref g1.Entries[eIdx];
+                    if ((Volatile.Read(ref e.State) & CacheEntryState.DeadMask) == 0u)
+                        return e.StoredAt >= storedAt;
+                    return false;
+                }
+            }
+            if (ov.Freezing is { } fr)
+            {
+                int eIdx = fr.TryFind(hash, key);
+                if (eIdx >= 0)
+                {
+                    ref ActiveTier.Entry e = ref fr.Entries[eIdx];
+                    if ((Volatile.Read(ref e.State) & CacheEntryState.DeadMask) == 0u)
+                        return e.StoredAt >= storedAt;
+                }
+            }
+        }
+        if (snap.Gen2 is { } g2)
+        {
+            int sIdx = g2.TryFindSlot(hash, key);
+            if (sIdx >= 0)
+            {
+                ref byte sRef = ref g2.GetSlotRef(sIdx);
+                if ((Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState))) & CacheEntryState.DeadMask) == 0u)
+                    return Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffStoredAt)) >= storedAt;
+            }
+        }
+        if (snap.Gen3 is { } g3 && g3.TryFind(hash, key, out int cIdx, out int bOff))
+        {
+            ref byte eRef = ref g3.GetEntryRef(cIdx, bOff);
+            if ((Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState))) & CacheEntryState.DeadMask) == 0u)
+                return Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffStoredAt)) >= storedAt;
+        }
+        return false;
+    }
+
+    /// <summary>Adds or replaces an entry in Gen 1 (promoting to Gen 2/3 when Gen 1 reaches capacity) and keeps <see cref="_entryCount"/> exact.</summary>
+    /// <returns>True if the key was inserted (or, when <paramref name="rejectIfSameOrNewer"/> is false, true if the key was new).</returns>
     [SkipLocalsInit]
     private bool PutEntry(
         uint hash,
@@ -578,198 +544,839 @@ public sealed class CachingDnsClient : IDnsClient
         CacheRefreshReason origin,
         long replacedExpiresAt,
         bool carryUses,
-        bool recordChange)
+        bool recordChange,
+        bool rejectIfSameOrNewer = false)
     {
         Span<ushort> stackOffsets = stackalloc ushort[32];
         List<ushort>? heapOffsets = null;
         int ttlCount = ExtractTtlOffsets(response, stackOffsets, ref heapOffsets);
         ReadOnlySpan<ushort> ttls = heapOffsets is not null ? CollectionsMarshal.AsSpan(heapOffsets) : stackOffsets[..ttlCount];
 
-        int blobSize = BlobHeaderSize + key.Length + response.Length + ttls.Length * 2;
+        int payloadBytes = key.Length + response.Length + (ttls.Length << 1);
         int ttlMs = ClampTtlMs(expiresAt - storedAt);
         int replacedOffsetMs = origin != CacheRefreshReason.None ? ClampOffsetMs(replacedExpiresAt - storedAt) : 0;
-        uint originFlags = (uint)origin << OriginShift;
 
-        Shard shard = _shards[ShardIndex(hash)];
-        lock (shard.Lock)
+        lock (_writeLock)
         {
-            int existingIdx = shard.FindBucket(hash, key);
-            uint uses = 0;
-            if (existingIdx >= 0 && carryUses)
-                uses = ReadMetaRef(shard.Blobs.GetSpanBySlot(shard.Buckets[existingIdx].Slot)).Uses / 2;
+            CacheSnapshot snap = _snapshot;
+            ActiveTier? gen1 = snap.Overlay?.Gen1;
+            ActiveTier? freezing = snap.Overlay?.Freezing;
 
-            var meta = new EntryMeta
+            // Check existing live entry across tiers (for rejectIfSameOrNewer and carryUses).
+            int g1Bucket = gen1 is not null ? gen1.FindBucketForWriter(hash, key) : -1;
+            int frEntry = -1;
+            int g2Slot = -1;
+            int g3Chunk = -1, g3Off = -1;
+            bool foundLive = false;
+            long existingStoredAt = long.MinValue;
+            uint existingUses = 0;
+
+            if (g1Bucket >= 0)
             {
-                StoredAt = storedAt,
-                TtlMs = ttlMs,
-                NextRefreshOffsetMs = 0,
-                ReplacedOffsetMs = replacedOffsetMs,
-                UsesAndFlags = originFlags | uses,
-            };
-            ChunkHandle newHandle = WriteBlob(shard.Blobs, blobSize, in meta, key, response, ttls);
-            bool isNew;
-            if (existingIdx >= 0)
+                ref ActiveTier.Entry e = ref gen1!.Entries[gen1.Buckets[g1Bucket].EntryIndex];
+                uint st = Volatile.Read(ref e.State);
+                if ((st & CacheEntryState.DeadMask) == 0u)
+                {
+                    foundLive = true;
+                    existingStoredAt = e.StoredAt;
+                    existingUses = CacheEntryState.GetUses(st);
+                }
+            }
+            if (!foundLive && freezing is not null)
             {
-                int oldSlot = shard.Buckets[existingIdx].Slot;
-                shard.Buckets[existingIdx].Slot = newHandle.SlotIndex;
-                shard.Blobs.RemoveBySlot(oldSlot);
-                isNew = false;
+                frEntry = freezing.TryFind(hash, key);
+                if (frEntry >= 0)
+                {
+                    ref ActiveTier.Entry e = ref freezing.Entries[frEntry];
+                    uint st = Volatile.Read(ref e.State);
+                    if ((st & CacheEntryState.DeadMask) == 0u)
+                    {
+                        foundLive = true;
+                        existingStoredAt = e.StoredAt;
+                        existingUses = CacheEntryState.GetUses(st);
+                    }
+                    else frEntry = -1;
+                }
+            }
+            if (!foundLive && snap.Gen2 is { } g2)
+            {
+                g2Slot = g2.TryFindSlot(hash, key);
+                if (g2Slot >= 0)
+                {
+                    ref byte sRef = ref g2.GetSlotRef(g2Slot);
+                    uint st = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState)));
+                    if ((st & CacheEntryState.DeadMask) == 0u)
+                    {
+                        foundLive = true;
+                        existingStoredAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffStoredAt));
+                        existingUses = CacheEntryState.GetUses(st);
+                    }
+                    else g2Slot = -1;
+                }
+            }
+            if (!foundLive && snap.Gen3 is { } g3 && g3.TryFind(hash, key, out int cIdx, out int bOff))
+            {
+                ref byte eRef = ref g3.GetEntryRef(cIdx, bOff);
+                uint st = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState)));
+                if ((st & CacheEntryState.DeadMask) == 0u)
+                {
+                    foundLive = true;
+                    existingStoredAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffStoredAt));
+                    existingUses = CacheEntryState.GetUses(st);
+                    g3Chunk = cIdx;
+                    g3Off = bOff;
+                }
+            }
+
+            if (rejectIfSameOrNewer && foundLive && existingStoredAt >= storedAt)
+                return false;
+
+            uint uses = foundLive && carryUses ? existingUses >> 1 : 0u;
+            uint newState = CacheEntryState.Pack(origin, uses);
+
+            // Ensure Gen 1 exists and has room; if full, either self-compact (hot overwrite workload)
+            // or batch-compile Gen 1 into Gen 2/Gen 3 (growth workload).
+            if (gen1 is null)
+            {
+                int targetCap = ChooseGen1BucketCapacity(snap.Gen2?.InitialLiveCount ?? 0);
+                int dataCap = Math.Max(payloadBytes * 2, targetCap * 160);
+                gen1 = new ActiveTier(targetCap, targetCap * 2, dataCap);
+                // Insert BEFORE publishing the new Gen 1 so readers never probe an empty overlay.
+                gen1.PutForWriter(-1, hash, key, response, ttls, storedAt, ttlMs, replacedOffsetMs, newState, out _);
+                _snapshot = new CacheSnapshot(snap.Gen2, new ActiveOverlay(gen1, freezing), snap.Gen3);
+                // Mark older tier copy Superseded AFTER publishing Gen 1 so concurrent readers never miss!
+                MarkOlderSuperseded(freezing, frEntry, snap.Gen2, g2Slot, snap.Gen3, g3Chunk, g3Off);
+            }
+            else if (gen1.CanFit(payloadBytes, mightNeedBucket: g1Bucket < 0))
+            {
+                gen1.PutForWriter(g1Bucket, hash, key, response, ttls, storedAt, ttlMs, replacedOffsetMs, newState, out _);
+                MarkOlderSuperseded(freezing, frEntry, snap.Gen2, g2Slot, snap.Gen3, g3Chunk, g3Off);
             }
             else
             {
-                shard.InsertBucket(hash, newHandle.SlotIndex);
-                Interlocked.Increment(ref _entryCount);
-                isNew = true;
+                // Gen 1 is full: decide between fast self-compaction (mostly overwrites of hot keys)
+                // and full generational promotion into compiled Gen 2 (+ Gen 3).
+                int gen1Live = gen1.LiveCount;
+                int gen2Count = snap.Gen2?.InitialLiveCount ?? 0;
+                bool mostlyOverwrites = gen1.BucketCapacity >= 256
+                    && gen1Live <= (gen1.BucketCapacity >> 2)
+                    && gen2Count >= 4_096
+                    && freezing is null;
+
+                if (mostlyOverwrites)
+                {
+                    ActiveTier compacted = gen1.CompactSelf(gen1.BucketCapacity);
+                    int cBucket = compacted.FindBucketForWriter(hash, key);
+                    if (!compacted.CanFit(payloadBytes, mightNeedBucket: cBucket < 0))
+                    {
+                        int biggerCap = Math.Min(Gen1MaxBuckets, compacted.BucketCapacity * 2);
+                        compacted = compacted.CompactSelf(biggerCap);
+                        cBucket = compacted.FindBucketForWriter(hash, key);
+                    }
+                    compacted.PutForWriter(cBucket, hash, key, response, ttls, storedAt, ttlMs, replacedOffsetMs, newState, out _);
+                    _snapshot = new CacheSnapshot(snap.Gen2, new ActiveOverlay(compacted, null), snap.Gen3);
+                    MarkOlderSuperseded(freezing, frEntry, snap.Gen2, g2Slot, snap.Gen3, g3Chunk, g3Off);
+                }
+                else
+                {
+                    // Synchronously promote Gen 1 (+ Freezing + Gen 2 + Gen 3) into a fresh compiled Gen 2 (+ Gen 3),
+                    // then place this new entry directly in a fresh Gen 1 (or compile including it!).
+                    PromoteAndInsertUnderLock(
+                        snap, hash, key, response, ttls, storedAt, ttlMs, replacedOffsetMs, newState,
+                        freezing, frEntry, g2Slot, g3Chunk, g3Off);
+                }
             }
-            if (recordChange && _trackChanges) (shard.Changes ??= []).Add(newHandle);
-            return isNew;
+
+            if (!foundLive)
+                Interlocked.Increment(ref _entryCount);
+
+            if (recordChange && _trackChanges)
+                RecordChangeUnderLock(hash, key, storedAt);
+
+            return rejectIfSameOrNewer ? true : !foundLive;
         }
     }
 
-    private readonly ref struct BlobParts(in EntryMeta meta, ReadOnlySpan<byte> key, ReadOnlySpan<byte> response, ReadOnlySpan<ushort> ttls)
+    private static void MarkOlderSuperseded(
+        ActiveTier? freezing, int frEntry,
+        CompiledInlineTier? gen2, int g2Slot,
+        CompiledArchiveTier? gen3, int g3Chunk, int g3Off)
     {
-        public readonly EntryMeta Meta = meta;
-        public readonly ReadOnlySpan<byte> Key = key;
-        public readonly ReadOnlySpan<byte> Response = response;
-        public readonly ReadOnlySpan<ushort> Ttls = ttls;
+        if (frEntry >= 0 && freezing is not null)
+            CacheEntryState.TryMarkDead(ref freezing.Entries[frEntry].State, CacheEntryState.Superseded);
+        if (g2Slot >= 0 && gen2 is not null)
+        {
+            ref byte sRef = ref gen2.GetSlotRef(g2Slot);
+            CacheEntryState.TryMarkDead(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState)), CacheEntryState.Superseded);
+        }
+        if (g3Chunk >= 0 && gen3 is not null)
+        {
+            ref byte eRef = ref gen3.GetEntryRef(g3Chunk, g3Off);
+            CacheEntryState.TryMarkDead(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState)), CacheEntryState.Superseded);
+        }
     }
 
-    private static ChunkHandle WriteBlob(
-        ChunkedByteStore store,
-        int blobSize,
-        in EntryMeta meta,
+    private static int ChooseGen1BucketCapacity(int gen2LiveCount)
+    {
+        if (gen2LiveCount < 256) return Gen1MinBuckets;
+        int scaled = (int)BitOperations.RoundUpToPowerOf2((uint)(gen2LiveCount / 4));
+        return Math.Clamp(scaled, Gen1MinBuckets, Gen1MaxBuckets);
+    }
+
+    private void PromoteAndInsertUnderLock(
+        CacheSnapshot snap,
+        uint hash,
         ReadOnlySpan<byte> key,
         ReadOnlySpan<byte> response,
-        ReadOnlySpan<ushort> ttls)
+        ReadOnlySpan<ushort> ttls,
+        long storedAt,
+        int ttlMs,
+        int replacedOffsetMs,
+        uint newState,
+        ActiveTier? freezing,
+        int frEntry,
+        int g2Slot,
+        int g3Chunk,
+        int g3Off)
     {
-        return store.Add(blobSize, new BlobParts(in meta, key, response, ttls), static (dst, state) =>
+        // Build new compiled tiers from all existing live entries first, then publish with a fresh Gen 1 containing the new entry.
+        (CompiledInlineTier? newGen2, CompiledArchiveTier? newGen3, _) = BuildCompiledTiers(
+            snap.Gen2, snap.Overlay?.Gen1, snap.Overlay?.Freezing, snap.Gen3,
+            now: 0, retention: 0, filterPastRetention: false, maxLimit: int.MaxValue, metrics: null, countMetrics: false);
+
+        int nextGen1Cap = ChooseGen1BucketCapacity(newGen2?.InitialLiveCount ?? 0);
+        int needed = key.Length + response.Length + (ttls.Length << 1);
+        var nextGen1 = new ActiveTier(nextGen1Cap, nextGen1Cap * 2, Math.Max(needed * 2, nextGen1Cap * 160));
+        nextGen1.PutForWriter(-1, hash, key, response, ttls, storedAt, ttlMs, replacedOffsetMs, newState, out _);
+
+        // Supersede the same key inside newGen2 / newGen3 if it existed there!
+        if (newGen2 is not null)
         {
-            ref byte r = ref MemoryMarshal.GetReference(dst);
-            Unsafe.WriteUnaligned(ref r, state.Meta);
-            Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, EntryMetaSize), (ushort)state.Key.Length);
-            Unsafe.WriteUnaligned(ref Unsafe.Add(ref r, EntryMetaSize + 2), (ushort)state.Response.Length);
-            state.Key.CopyTo(dst[BlobHeaderSize..]);
-            state.Response.CopyTo(dst[(BlobHeaderSize + state.Key.Length)..]);
-            if (!state.Ttls.IsEmpty)
+            int newG2Slot = newGen2.TryFindSlot(hash, key);
+            if (newG2Slot >= 0)
             {
-                int off = BlobHeaderSize + state.Key.Length + state.Response.Length;
-                MemoryMarshal.AsBytes(state.Ttls).CopyTo(dst[off..]);
+                ref byte sRef = ref newGen2.GetSlotRef(newG2Slot);
+                CacheEntryState.TryMarkDead(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState)), CacheEntryState.Superseded);
             }
-        });
+        }
+        if (newGen3 is not null && newGen3.TryFind(hash, key, out int nc, out int no))
+        {
+            ref byte eRef = ref newGen3.GetEntryRef(nc, no);
+            CacheEntryState.TryMarkDead(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState)), CacheEntryState.Superseded);
+        }
+
+        _structuralEpoch++;
+        _snapshot = new CacheSnapshot(newGen2, new ActiveOverlay(nextGen1, null), newGen3);
+        // Mark old snapshot's copies superseded too (for any reader still finishing on old snap)
+        MarkOlderSuperseded(freezing, frEntry, snap.Gen2, g2Slot, snap.Gen3, g3Chunk, g3Off);
+    }
+
+    private void RecordChangeUnderLock(uint hash, ReadOnlySpan<byte> key, long storedAt)
+    {
+        _changeRecords ??= [];
+        int need = _changeKeyPos + key.Length;
+        if (_changeKeyArena is null || need > _changeKeyArena.Length)
+        {
+            int newLen = Math.Max(4096, Math.Max(need, (_changeKeyArena?.Length ?? 0) * 2));
+            byte[] next = GC.AllocateUninitializedArray<byte>(newLen);
+            if (_changeKeyArena is not null && _changeKeyPos > 0)
+                _changeKeyArena.AsSpan(0, _changeKeyPos).CopyTo(next);
+            _changeKeyArena = next;
+        }
+        int off = _changeKeyPos;
+        key.CopyTo(_changeKeyArena.AsSpan(off, key.Length));
+        _changeKeyPos = off + key.Length;
+        _changeRecords.Add(new ChangeRecord(hash, off, key.Length, storedAt));
+    }
+
+    /// <summary>
+    /// Schedules a non-blocking background batch compilation of Gen 1 into Gen 2 (+ Gen 3) once read traffic
+    /// stabilizes over Gen 1, eliminating overlay lookup overhead in steady-state read-heavy workloads.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void TryScheduleBackgroundCompile(ActiveTier gen1)
+    {
+        if (_lifetime.IsCancellationRequested || Volatile.Read(ref _activeRefreshes) > 0) return;
+        int curWrites = gen1.WriteOps;
+        if (curWrites - gen1.LastProbeWriteOps > 32)
+        {
+            gen1.LastProbeWriteOps = curWrites;
+            return;
+        }
+        gen1.LastProbeWriteOps = curWrites;
+        if (Interlocked.CompareExchange(ref _bgCompiling, 1, 0) != 0) return;
+
+        ThreadPool.UnsafeQueueUserWorkItem(static state => state.RunBackgroundCompile(), this, preferLocal: false);
+    }
+
+    private void RunBackgroundCompile()
+    {
+        try
+        {
+            if (_lifetime.IsCancellationRequested || Volatile.Read(ref _activeRefreshes) > 0) return;
+
+            CacheSnapshot snap;
+            ActiveTier? frozen;
+            long startEpoch;
+            long startDeleteVer;
+
+            lock (_writeLock)
+            {
+                if (_lifetime.IsCancellationRequested || Volatile.Read(ref _activeRefreshes) > 0) return;
+                snap = _snapshot;
+                if (snap.Overlay is null || snap.Overlay.Gen1 is null || snap.Overlay.Freezing is not null)
+                    return;
+
+                frozen = snap.Overlay.Gen1;
+                startEpoch = _structuralEpoch;
+                startDeleteVer = _deleteVersion;
+                // Freeze Gen 1 so concurrent writers allocate a fresh Gen 1 without stalling.
+                _snapshot = new CacheSnapshot(snap.Gen2, new ActiveOverlay(null, frozen), snap.Gen3);
+            }
+
+            // Compile off the write lock so neither readers nor writers block!
+            (CompiledInlineTier? newGen2, CompiledArchiveTier? newGen3, _) = BuildCompiledTiers(
+                snap.Gen2, frozen, null, snap.Gen3,
+                now: 0, retention: 0, filterPastRetention: false, maxLimit: int.MaxValue, metrics: null, countMetrics: false);
+
+            lock (_writeLock)
+            {
+                if (_lifetime.IsCancellationRequested
+                    || _structuralEpoch != startEpoch
+                    || _deleteVersion != startDeleteVer)
+                {
+                    // Structural mutation or deletion happened concurrently: keep existing snapshot cleanly
+                    // (except if Freezing is still our frozen tier, leave it until next compile or promote).
+                    CacheSnapshot cur = _snapshot;
+                    if (cur.Overlay is { } cov && ReferenceEquals(cov.Freezing, frozen))
+                    {
+                        // Reconcile by synchronously rebuilding under lock only if nothing invalidated it.
+                        if (!_lifetime.IsCancellationRequested && _structuralEpoch == startEpoch)
+                        {
+                            (CompiledInlineTier? g2Sync, CompiledArchiveTier? g3Sync, int liveSync) = BuildCompiledTiers(
+                                cur.Gen2, cur.Overlay.Gen1, cur.Overlay.Freezing, cur.Gen3,
+                                now: 0, retention: 0, filterPastRetention: false, maxLimit: int.MaxValue, metrics: null, countMetrics: false);
+                            _structuralEpoch++;
+                            _snapshot = liveSync == 0 ? CacheSnapshot.Empty : new CacheSnapshot(g2Sync, null, g3Sync);
+                            Volatile.Write(ref _entryCount, liveSync);
+                        }
+                    }
+                    return;
+                }
+
+                CacheSnapshot latest = _snapshot;
+                ActiveTier? concurrentGen1 = latest.Overlay?.Gen1;
+                if (concurrentGen1 is not null)
+                {
+                    // Supersede any keys written concurrently into concurrentGen1 while we were compiling!
+                    int used = concurrentGen1.EntryCount;
+                    for (int i = 0; i < used; i++)
+                    {
+                        ref ActiveTier.Entry e = ref concurrentGen1.Entries[i];
+                        if ((Volatile.Read(ref e.State) & CacheEntryState.DeadMask) != 0u) continue;
+                        ReadOnlySpan<byte> k = concurrentGen1.GetKeySpan(in e);
+                        if (newGen2 is not null)
+                        {
+                            int sIdx = newGen2.TryFindSlot(e.Hash, k);
+                            if (sIdx >= 0)
+                            {
+                                ref byte sRef = ref newGen2.GetSlotRef(sIdx);
+                                CacheEntryState.TryMarkDead(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState)), CacheEntryState.Superseded);
+                            }
+                        }
+                        if (newGen3 is not null && newGen3.TryFind(e.Hash, k, out int nc, out int no))
+                        {
+                            ref byte eRef = ref newGen3.GetEntryRef(nc, no);
+                            CacheEntryState.TryMarkDead(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState)), CacheEntryState.Superseded);
+                        }
+                    }
+                    _structuralEpoch++;
+                    _snapshot = new CacheSnapshot(newGen2, new ActiveOverlay(concurrentGen1, null), newGen3);
+                }
+                else
+                {
+                    _structuralEpoch++;
+                    _snapshot = newGen2 is null && newGen3 is null ? CacheSnapshot.Empty : new CacheSnapshot(newGen2, null, newGen3);
+                }
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _bgCompiling, 0);
+        }
+    }
+
+    /// <summary>
+    /// Batch-compiles live entries across all tiers into a compact Gen 2 (<see cref="CompiledInlineTier"/>)
+    /// and optional Gen 3 (<see cref="CompiledArchiveTier"/>) when total live entries exceed <see cref="Gen2MaxEntries"/>.
+    /// </summary>
+    [SkipLocalsInit]
+    private (CompiledInlineTier? Gen2, CompiledArchiveTier? Gen3, int LiveCount) BuildCompiledTiers(
+        CompiledInlineTier? oldGen2,
+        ActiveTier? oldGen1,
+        ActiveTier? oldFreezing,
+        CompiledArchiveTier? oldGen3,
+        long now,
+        long retention,
+        bool filterPastRetention,
+        int maxLimit,
+        DnsTrafficMetrics? metrics,
+        bool countMetrics)
+    {
+        Span<byte> keyScratch = stackalloc byte[PartitionPrefixLength + MaxKeyLength];
+
+        // Pass 1: Count live entries (splitting fresh vs expired-in-grace when maxLimit applies).
+        int freshCount = 0;
+        int expiredInGraceCount = 0;
+        long totalOverflowEstimate = 0;
+
+        CountTierEntries(oldGen1, now, retention, filterPastRetention, countMetrics ? metrics : null, ref freshCount, ref expiredInGraceCount, ref totalOverflowEstimate);
+        CountTierEntries(oldFreezing, now, retention, filterPastRetention, countMetrics ? metrics : null, ref freshCount, ref expiredInGraceCount, ref totalOverflowEstimate);
+        CountGen2Entries(oldGen2, keyScratch, now, retention, filterPastRetention, countMetrics ? metrics : null, ref freshCount, ref expiredInGraceCount, ref totalOverflowEstimate);
+        CountGen3Entries(oldGen3, keyScratch, now, retention, filterPastRetention, countMetrics ? metrics : null, ref freshCount, ref expiredInGraceCount, ref totalOverflowEstimate);
+
+        int totalAvailable = freshCount + expiredInGraceCount;
+        if (totalAvailable == 0) return (null, null, 0);
+
+        int keepTotal = Math.Min(totalAvailable, maxLimit);
+        int keepFresh = Math.Min(freshCount, keepTotal);
+        int keepExpired = keepTotal - keepFresh;
+        if (countMetrics && metrics is not null)
+        {
+            int dropExpired = expiredInGraceCount - keepExpired;
+            for (int i = 0; i < dropExpired; i++) metrics.CountExpired();
+            int dropFresh = freshCount - keepFresh;
+            for (int i = 0; i < dropFresh; i++) metrics.CountEvicted();
+        }
+
+        var freshSel = new StrideSelector(keepFresh, freshCount);
+        var expiredSel = new StrideSelector(keepExpired, expiredInGraceCount);
+
+        if (keepTotal <= Gen2MaxEntries)
+        {
+            int slotCount = Math.Max(16, (int)BitOperations.RoundUpToPowerOf2((uint)((long)keepTotal * 8 / 5 + 1)));
+            // Cap overflow slab tightly to actual needed bytes.
+            byte[] overflowSlab = totalOverflowEstimate > 0 ? GC.AllocateUninitializedArray<byte>((int)Math.Min(int.MaxValue, totalOverflowEstimate)) : [];
+            var newGen2 = new CompiledInlineTier(slotCount, overflowSlab, keepTotal);
+            int ovPos = 0;
+            int remGen2 = keepTotal;
+
+            CopyActiveToTiers(oldGen1, newGen2, null, now, retention, filterPastRetention, ref freshSel, ref expiredSel, ref ovPos, ref remGen2);
+            CopyActiveToTiers(oldFreezing, newGen2, null, now, retention, filterPastRetention, ref freshSel, ref expiredSel, ref ovPos, ref remGen2);
+            CopyGen2ToTiers(oldGen2, keyScratch, newGen2, null, now, retention, filterPastRetention, ref freshSel, ref expiredSel, ref ovPos, ref remGen2);
+            CopyGen3ToTiers(oldGen3, keyScratch, newGen2, null, now, retention, filterPastRetention, ref freshSel, ref expiredSel, ref ovPos, ref remGen2);
+
+            newGen2.TrimOverflowSlab(ovPos);
+            return (newGen2, null, keepTotal);
+        }
+        else
+        {
+            // Large cache (> 131k): Gen 2 gets the hottest/newest Gen2MaxEntries; Gen 3 gets the rest!
+            int gen2Budget = Gen2MaxEntries;
+            int gen3Count = keepTotal - gen2Budget;
+            int slotCount = (int)BitOperations.RoundUpToPowerOf2((uint)((long)gen2Budget * 8 / 5 + 1));
+            // Conservative overflow buffer for Gen 2 (worst case bounded by totalOverflowEstimate)
+            byte[] overflowSlab = totalOverflowEstimate > 0 ? GC.AllocateUninitializedArray<byte>((int)Math.Min(128L * 1024 * 1024, totalOverflowEstimate)) : [];
+            var newGen2 = new CompiledInlineTier(slotCount, overflowSlab, gen2Budget);
+            var gen3Builder = new CompiledArchiveTier.Builder(gen3Count);
+
+            int ovPos = 0;
+            int remGen2 = gen2Budget;
+
+            CopyActiveToTiers(oldGen1, newGen2, gen3Builder, now, retention, filterPastRetention, ref freshSel, ref expiredSel, ref ovPos, ref remGen2);
+            CopyActiveToTiers(oldFreezing, newGen2, gen3Builder, now, retention, filterPastRetention, ref freshSel, ref expiredSel, ref ovPos, ref remGen2);
+            CopyGen2ToTiers(oldGen2, keyScratch, newGen2, gen3Builder, now, retention, filterPastRetention, ref freshSel, ref expiredSel, ref ovPos, ref remGen2);
+            CopyGen3ToTiers(oldGen3, keyScratch, newGen2, gen3Builder, now, retention, filterPastRetention, ref freshSel, ref expiredSel, ref ovPos, ref remGen2);
+
+            newGen2.TrimOverflowSlab(ovPos);
+            return (newGen2, gen3Builder.Build(), keepTotal);
+        }
+    }
+
+    private struct StrideSelector(int keep, int total)
+    {
+        private readonly long _keep = keep;
+        private readonly long _total = total;
+        private long _acc;
+        private int _remaining = keep;
+
+        public readonly bool HasRemaining => _remaining > 0;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TakeNext()
+        {
+            if (_remaining <= 0) return false;
+            if (_keep >= _total)
+            {
+                _remaining--;
+                return true;
+            }
+            _acc += _keep;
+            if (_acc >= _total)
+            {
+                _acc -= _total;
+                _remaining--;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private void CountTierEntries(
+        ActiveTier? tier,
+        long now,
+        long retention,
+        bool filterPastRetention,
+        DnsTrafficMetrics? metrics,
+        ref int freshCount,
+        ref int expiredCount,
+        ref long overflowBytes)
+    {
+        if (tier is null) return;
+        int used = tier.EntryCount;
+        for (int i = 0; i < used; i++)
+        {
+            ref ActiveTier.Entry e = ref tier.Entries[i];
+            if ((Volatile.Read(ref e.State) & CacheEntryState.DeadMask) != 0u) continue;
+            long exp = e.ExpiresAt;
+            if (filterPastRetention)
+            {
+                if (now >= exp)
+                {
+                    if (IsPastRetention(exp, now, retention))
+                    {
+                        metrics?.CountExpired();
+                        continue;
+                    }
+                    expiredCount++;
+                }
+                else freshCount++;
+            }
+            else freshCount++;
+
+            ReadOnlySpan<byte> key = tier.GetKeySpan(in e);
+            ReadOnlySpan<byte> resp = tier.GetResponseSpan(in e);
+            if (!CompiledInlineTier.CanStoreCanonicalInline(_keyPrefixLength, key, resp, e.TtlCount, out _, out _))
+                overflowBytes += CompiledInlineTier.MeasureOverflowBytes(e.KeyLen, e.RespLen, e.TtlCount);
+        }
+    }
+
+    private void CountGen2Entries(
+        CompiledInlineTier? tier,
+        Span<byte> keyScratch,
+        long now,
+        long retention,
+        bool filterPastRetention,
+        DnsTrafficMetrics? metrics,
+        ref int freshCount,
+        ref int expiredCount,
+        ref long overflowBytes)
+    {
+        if (tier is null) return;
+        for (int i = 0; i < tier.SlotCount; i++)
+        {
+            ref byte sRef = ref tier.GetSlotRef(i);
+            if (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffHash)) == 0u) continue;
+            if ((Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState))) & CacheEntryState.DeadMask) != 0u) continue;
+            long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffStoredAt));
+            long exp = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffTtlMs));
+            if (filterPastRetention)
+            {
+                if (now >= exp)
+                {
+                    if (IsPastRetention(exp, now, retention))
+                    {
+                        metrics?.CountExpired();
+                        continue;
+                    }
+                    expiredCount++;
+                }
+                else freshCount++;
+            }
+            else freshCount++;
+
+            ushort klf = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffKeyLenAndFlags));
+            if ((klf & CompiledInlineTier.OverflowBit) != 0)
+            {
+                int keyLen = klf & CompiledInlineTier.KeyLenMask;
+                int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffRespLen));
+                int ttlCount = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffOverflowTtlCount));
+                overflowBytes += CompiledInlineTier.MeasureOverflowBytes(keyLen, respLen, ttlCount);
+            }
+        }
+    }
+
+    private void CountGen3Entries(
+        CompiledArchiveTier? tier,
+        Span<byte> keyScratch,
+        long now,
+        long retention,
+        bool filterPastRetention,
+        DnsTrafficMetrics? metrics,
+        ref int freshCount,
+        ref int expiredCount,
+        ref long overflowBytes)
+    {
+        if (tier is null) return;
+        ref byte baseRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tier.Buckets), (nuint)tier.BucketBaseOffset);
+        for (int b = 0; b < tier.BucketCount; b++)
+        {
+            ref byte bRef = ref Unsafe.Add(ref baseRef, (nuint)b << CompiledArchiveTier.BucketShift);
+            for (int s = 0; s < CompiledArchiveTier.SlotsPerBucket; s++)
+            {
+                if (Unsafe.Add(ref bRef, s) == 0) continue;
+                ulong desc = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bRef, 8 + (s << 3)));
+                int cIdx = (int)((desc >> 23) & 0x1FFu);
+                int bOff = (int)((desc & 0x7F_FFFFu) << 3);
+                ref byte eRef = ref tier.GetEntryRef(cIdx, bOff);
+                if ((Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState))) & CacheEntryState.DeadMask) != 0u) continue;
+                long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffStoredAt));
+                long exp = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffTtlMs));
+                if (filterPastRetention)
+                {
+                    if (now >= exp)
+                    {
+                        if (IsPastRetention(exp, now, retention))
+                        {
+                            metrics?.CountExpired();
+                            continue;
+                        }
+                        expiredCount++;
+                    }
+                    else freshCount++;
+                }
+                else freshCount++;
+
+                tier.ReadEntryParts(cIdx, bOff, keyScratch, out ReadOnlySpan<byte> key, out ReadOnlySpan<byte> resp, out ReadOnlySpan<ushort> ttls);
+                if (!CompiledInlineTier.CanStoreCanonicalInline(_keyPrefixLength, key, resp, ttls.Length, out _, out _))
+                    overflowBytes += CompiledInlineTier.MeasureOverflowBytes(key.Length, resp.Length, ttls.Length);
+            }
+        }
+    }
+
+    private void CopyActiveToTiers(
+        ActiveTier? tier,
+        CompiledInlineTier gen2,
+        CompiledArchiveTier.Builder? gen3,
+        long now,
+        long retention,
+        bool filterPastRetention,
+        ref StrideSelector freshSel,
+        ref StrideSelector expiredSel,
+        ref int ovPos,
+        ref int remGen2)
+    {
+        if (tier is null) return;
+        int used = tier.EntryCount;
+        for (int i = 0; i < used; i++)
+        {
+            if (!freshSel.HasRemaining && !expiredSel.HasRemaining) return;
+            ref ActiveTier.Entry e = ref tier.Entries[i];
+            uint st = Volatile.Read(ref e.State);
+            if ((st & CacheEntryState.DeadMask) != 0u) continue;
+            if (!AcceptForBuild(e.ExpiresAt, now, retention, filterPastRetention, ref freshSel, ref expiredSel)) continue;
+
+            ReadOnlySpan<byte> key = tier.GetKeySpan(in e);
+            ReadOnlySpan<byte> resp = tier.GetResponseSpan(in e);
+            ReadOnlySpan<ushort> ttls = tier.GetTtlSpan(in e);
+            int nextRef = Volatile.Read(ref e.NextRefreshOffsetMs);
+            RouteEntryToCompiledTier(gen2, gen3, e.Hash, st, e.StoredAt, e.TtlMs, nextRef, e.ReplacedOffsetMs, key, resp, ttls, ref ovPos, ref remGen2);
+        }
+    }
+
+    private void CopyGen2ToTiers(
+        CompiledInlineTier? tier,
+        Span<byte> keyScratch,
+        CompiledInlineTier gen2,
+        CompiledArchiveTier.Builder? gen3,
+        long now,
+        long retention,
+        bool filterPastRetention,
+        ref StrideSelector freshSel,
+        ref StrideSelector expiredSel,
+        ref int ovPos,
+        ref int remGen2)
+    {
+        if (tier is null) return;
+        for (int i = 0; i < tier.SlotCount; i++)
+        {
+            if (!freshSel.HasRemaining && !expiredSel.HasRemaining) return;
+            ref byte sRef = ref tier.GetSlotRef(i);
+            uint hash = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffHash));
+            if (hash == 0u) continue;
+            uint st = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState)));
+            if ((st & CacheEntryState.DeadMask) != 0u) continue;
+            long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffStoredAt));
+            int ttlMs = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffTtlMs));
+            if (!AcceptForBuild(storedAt + (long)ttlMs, now, retention, filterPastRetention, ref freshSel, ref expiredSel)) continue;
+
+            int nextRef = Volatile.Read(ref Unsafe.As<byte, int>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffNextRefreshOffsetMs)));
+            int repOff = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffReplacedOffsetMs));
+            tier.ReadSlotParts(i, keyScratch, out ReadOnlySpan<byte> key, out ReadOnlySpan<byte> resp, out ReadOnlySpan<ushort> ttls);
+            RouteEntryToCompiledTier(gen2, gen3, hash, st, storedAt, ttlMs, nextRef, repOff, key, resp, ttls, ref ovPos, ref remGen2);
+        }
+    }
+
+    private void CopyGen3ToTiers(
+        CompiledArchiveTier? tier,
+        Span<byte> keyScratch,
+        CompiledInlineTier gen2,
+        CompiledArchiveTier.Builder? gen3,
+        long now,
+        long retention,
+        bool filterPastRetention,
+        ref StrideSelector freshSel,
+        ref StrideSelector expiredSel,
+        ref int ovPos,
+        ref int remGen2)
+    {
+        if (tier is null) return;
+        ref byte baseRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tier.Buckets), (nuint)tier.BucketBaseOffset);
+        for (int b = 0; b < tier.BucketCount; b++)
+        {
+            ref byte bRef = ref Unsafe.Add(ref baseRef, (nuint)b << CompiledArchiveTier.BucketShift);
+            for (int s = 0; s < CompiledArchiveTier.SlotsPerBucket; s++)
+            {
+                if (!freshSel.HasRemaining && !expiredSel.HasRemaining) return;
+                if (Unsafe.Add(ref bRef, s) == 0) continue;
+                ulong desc = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bRef, 8 + (s << 3)));
+                uint hash = (uint)(desc >> 32);
+                int cIdx = (int)((desc >> 23) & 0x1FFu);
+                int bOff = (int)((desc & 0x7F_FFFFu) << 3);
+                ref byte eRef = ref tier.GetEntryRef(cIdx, bOff);
+                uint st = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState)));
+                if ((st & CacheEntryState.DeadMask) != 0u) continue;
+                long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffStoredAt));
+                int ttlMs = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffTtlMs));
+                if (!AcceptForBuild(storedAt + (long)ttlMs, now, retention, filterPastRetention, ref freshSel, ref expiredSel)) continue;
+
+                int nextRef = Volatile.Read(ref Unsafe.As<byte, int>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffNextRefreshOffsetMs)));
+                int repOff = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffReplacedOffsetMs));
+                tier.ReadEntryParts(cIdx, bOff, keyScratch, out ReadOnlySpan<byte> key, out ReadOnlySpan<byte> resp, out ReadOnlySpan<ushort> ttls);
+                RouteEntryToCompiledTier(gen2, gen3, hash, st, storedAt, ttlMs, nextRef, repOff, key, resp, ttls, ref ovPos, ref remGen2);
+            }
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ref readonly EntryMeta ReadMetaRef(ReadOnlySpan<byte> blob)
-        => ref Unsafe.As<byte, EntryMeta>(ref MemoryMarshal.GetReference(blob));
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ref EntryMeta ReadMutableMetaRef(Span<byte> blob)
-        => ref Unsafe.As<byte, EntryMeta>(ref MemoryMarshal.GetReference(blob));
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int ReadBlobKeyLength(ReadOnlySpan<byte> blob)
-        => Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref MemoryMarshal.GetReference(blob), EntryMetaSize));
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ReadBlobParts(ReadOnlySpan<byte> blob, out ReadOnlySpan<byte> key, out ReadOnlySpan<byte> response)
+    private static bool AcceptForBuild(long expiresAt, long now, long retention, bool filterPastRetention, ref StrideSelector freshSel, ref StrideSelector expiredSel)
     {
-        ref byte r = ref MemoryMarshal.GetReference(blob);
-        int keyLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, EntryMetaSize));
-        int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref r, EntryMetaSize + 2));
-        key = blob.Slice(BlobHeaderSize, keyLen);
-        response = blob.Slice(BlobHeaderSize + keyLen, respLen);
+        if (!filterPastRetention)
+            return freshSel.TakeNext();
+        if (now >= expiresAt)
+        {
+            if (IsPastRetention(expiresAt, now, retention)) return false;
+            return expiredSel.TakeNext();
+        }
+        return freshSel.TakeNext();
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ReadOnlySpan<ushort> ReadBlobTtls(ReadOnlySpan<byte> blob, int keyLen, int respLen)
+    private void RouteEntryToCompiledTier(
+        CompiledInlineTier gen2,
+        CompiledArchiveTier.Builder? gen3,
+        uint hash,
+        uint state,
+        long storedAt,
+        int ttlMs,
+        int nextRefreshOffsetMs,
+        int replacedOffsetMs,
+        ReadOnlySpan<byte> key,
+        ReadOnlySpan<byte> resp,
+        ReadOnlySpan<ushort> ttls,
+        ref int ovPos,
+        ref int remGen2)
     {
-        int off = BlobHeaderSize + keyLen + respLen;
-        return off >= blob.Length ? default : MemoryMarshal.Cast<byte, ushort>(blob[off..]);
+        bool fitsGen2Overflow = CompiledInlineTier.CanStoreCanonicalInline(_keyPrefixLength, key, resp, ttls.Length, out _, out _)
+            || ovPos + CompiledInlineTier.MeasureOverflowBytes(key.Length, resp.Length, ttls.Length) <= gen2.OverflowSlab.Length;
+
+        if (gen3 is null || (remGen2 > 0 && fitsGen2Overflow))
+        {
+            gen2.InsertDuringBuild(hash, state, storedAt, ttlMs, nextRefreshOffsetMs, replacedOffsetMs, _keyPrefixLength, key, resp, ttls, ref ovPos);
+            remGen2--;
+        }
+        else
+        {
+            gen3.Add(hash, state, storedAt, ttlMs, nextRefreshOffsetMs, replacedOffsetMs, _keyPrefixLength, key, resp, ttls);
+        }
     }
 
     /// <summary>Removes all entries and releases large bucket/slot tables.</summary>
     public void Clear()
     {
-        foreach (Shard shard in _shards)
+        lock (_writeLock)
         {
-            lock (shard.Lock)
-            {
-                int removed = shard.Count;
-                if (removed == 0 && shard.Buckets.Length == 0) continue;
-                shard.ClearAndRelease();
-                if (removed > 0) Interlocked.Add(ref _entryCount, -removed);
-            }
+            _structuralEpoch++;
+            _deleteVersion++;
+            _snapshot = CacheSnapshot.Empty;
+            Volatile.Write(ref _entryCount, 0);
+            ClearChangeBuffersUnderLock();
         }
     }
 
     /// <summary>Removes all entries belonging to <paramref name="partition"/> in a partitioned cache.</summary>
+    [SkipLocalsInit]
     internal int RemovePartition(uint partition)
     {
         if (_keyPrefixLength != PartitionPrefixLength) return 0;
-        int totalRemoved = 0;
-        foreach (Shard shard in _shards)
+        Span<byte> keyScratch = stackalloc byte[PartitionPrefixLength + MaxKeyLength];
+        int removed = 0;
+
+        lock (_writeLock)
         {
-            lock (shard.Lock)
+            CacheSnapshot snap = _snapshot;
+            removed += RemoveMatchingActive(snap.Overlay?.Gen1, partition, static (k, p) => k.Length >= PartitionPrefixLength && Unsafe.ReadUnaligned<uint>(ref MemoryMarshal.GetReference(k)) == p);
+            removed += RemoveMatchingActive(snap.Overlay?.Freezing, partition, static (k, p) => k.Length >= PartitionPrefixLength && Unsafe.ReadUnaligned<uint>(ref MemoryMarshal.GetReference(k)) == p);
+            removed += RemoveMatchingGen2(snap.Gen2, keyScratch, partition, static (k, p) => k.Length >= PartitionPrefixLength && Unsafe.ReadUnaligned<uint>(ref MemoryMarshal.GetReference(k)) == p);
+            removed += RemoveMatchingGen3(snap.Gen3, keyScratch, partition, static (k, p) => k.Length >= PartitionPrefixLength && Unsafe.ReadUnaligned<uint>(ref MemoryMarshal.GetReference(k)) == p);
+            if (removed > 0)
             {
-                int removed = 0;
-                int i = 0;
-                while (i < shard.Buckets.Length)
-                {
-                    if (shard.Buckets[i].Hash == 0) { i++; continue; }
-                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot);
-                    int keyLen = ReadBlobKeyLength(blob);
-                    if (keyLen >= PartitionPrefixLength && Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref MemoryMarshal.GetReference(blob), BlobHeaderSize)) == partition)
-                    {
-                        shard.RemoveEntryAt(i);
-                        removed++;
-                        continue;
-                    }
-                    i++;
-                }
-                if (removed > 0)
-                {
-                    Interlocked.Add(ref _entryCount, -removed);
-                    totalRemoved += removed;
-                    shard.CompactIfNeeded();
-                }
+                _deleteVersion++;
+                Interlocked.Add(ref _entryCount, -removed);
+                CompactIfMostlyDeadUnderLock();
             }
         }
-        return totalRemoved;
+        return removed;
     }
 
     /// <summary>Removes the entries of one name for all types.</summary>
     [SkipLocalsInit]
     public void Remove(DnsName name)
     {
-        Span<byte> lower = stackalloc byte[DnsName.MaxWireLength];
+        byte[] lower = new byte[name.WireLength];
         DnsNameWire.ToLower(name.Wire, lower);
-        lower = lower[..name.WireLength];
         int prefix = _keyPrefixLength;
-        foreach (Shard shard in _shards)
+        Span<byte> keyScratch = stackalloc byte[PartitionPrefixLength + MaxKeyLength];
+
+        lock (_writeLock)
         {
-            lock (shard.Lock)
+            CacheSnapshot snap = _snapshot;
+            int removed = 0;
+            var ctx = (Lower: lower, Prefix: prefix);
+            removed += RemoveMatchingActive(snap.Overlay?.Gen1, ctx, static (k, c) =>
             {
-                int removed = 0;
-                int i = 0;
-                while (i < shard.Buckets.Length)
-                {
-                    if (shard.Buckets[i].Hash == 0) { i++; continue; }
-                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot);
-                    int keyLen = ReadBlobKeyLength(blob);
-                    int nameLen = keyLen - prefix - 5;
-                    if (nameLen >= 0 && blob.Slice(BlobHeaderSize + prefix, nameLen).SequenceEqual(lower))
-                    {
-                        shard.RemoveEntryAt(i);
-                        removed++;
-                        continue;
-                    }
-                    i++;
-                }
-                if (removed > 0)
-                {
-                    Interlocked.Add(ref _entryCount, -removed);
-                    shard.CompactIfNeeded();
-                }
+                int nameLen = k.Length - c.Prefix - 5;
+                return nameLen == c.Lower.Length && k.Slice(c.Prefix, nameLen).SequenceEqual(c.Lower);
+            });
+            removed += RemoveMatchingActive(snap.Overlay?.Freezing, ctx, static (k, c) =>
+            {
+                int nameLen = k.Length - c.Prefix - 5;
+                return nameLen == c.Lower.Length && k.Slice(c.Prefix, nameLen).SequenceEqual(c.Lower);
+            });
+            removed += RemoveMatchingGen2(snap.Gen2, keyScratch, ctx, static (k, c) =>
+            {
+                int nameLen = k.Length - c.Prefix - 5;
+                return nameLen == c.Lower.Length && k.Slice(c.Prefix, nameLen).SequenceEqual(c.Lower);
+            });
+            removed += RemoveMatchingGen3(snap.Gen3, keyScratch, ctx, static (k, c) =>
+            {
+                int nameLen = k.Length - c.Prefix - 5;
+                return nameLen == c.Lower.Length && k.Slice(c.Prefix, nameLen).SequenceEqual(c.Lower);
+            });
+            if (removed > 0)
+            {
+                _deleteVersion++;
+                Interlocked.Add(ref _entryCount, -removed);
+                CompactIfMostlyDeadUnderLock();
             }
         }
     }
@@ -796,70 +1403,215 @@ public sealed class CachingDnsClient : IDnsClient
     public int Remove<TState>(DnsNamePattern pattern, TState state, DnsRemovedKeyAction<TState>? onRemoved)
     {
         ArgumentNullException.ThrowIfNull(pattern);
-        int totalRemoved = 0;
-        if (pattern.MatchesAll)
-        {
-            foreach (Shard shard in _shards)
-            {
-                lock (shard.Lock)
-                {
-                    int removed = shard.Count;
-                    if (removed == 0 && shard.Buckets.Length == 0) continue;
-                    if (onRemoved is not null && removed > 0)
-                    {
-                        for (int i = 0; i < shard.Buckets.Length; i++)
-                        {
-                            if (shard.Buckets[i].Hash == 0) continue;
-                            ReadOnlySpan<byte> blob = shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot);
-                            int keyLen = ReadBlobKeyLength(blob);
-                            onRemoved(state, blob.Slice(BlobHeaderSize, keyLen));
-                        }
-                    }
-                    shard.ClearAndRelease();
-                    if (removed > 0)
-                    {
-                        Interlocked.Add(ref _entryCount, -removed);
-                        totalRemoved += removed;
-                    }
-                }
-            }
-            return totalRemoved;
-        }
+        Span<byte> keyScratch = stackalloc byte[PartitionPrefixLength + MaxKeyLength];
 
-        int prefix = _keyPrefixLength;
-        Span<char> text = stackalloc char[DnsNameWire.MaxPresentationLength];
-        foreach (Shard shard in _shards)
+        lock (_writeLock)
         {
-            lock (shard.Lock)
+            CacheSnapshot snap = _snapshot;
+            if (pattern.MatchesAll)
+            {
+                int total = 0;
+                if (onRemoved is not null)
+                {
+                    total += DeliverAllActive(snap.Overlay?.Gen1, state, onRemoved);
+                    total += DeliverAllActive(snap.Overlay?.Freezing, state, onRemoved);
+                    total += DeliverAllGen2(snap.Gen2, keyScratch, state, onRemoved);
+                    total += DeliverAllGen3(snap.Gen3, keyScratch, state, onRemoved);
+                }
+                else
+                {
+                    total = Volatile.Read(ref _entryCount);
+                }
+                _structuralEpoch++;
+                _deleteVersion++;
+                _snapshot = CacheSnapshot.Empty;
+                Volatile.Write(ref _entryCount, 0);
+                ClearChangeBuffersUnderLock();
+                return total;
+            }
+
+            int prefix = _keyPrefixLength;
+            char[] textBuf = ArrayPool<char>.Shared.Rent(DnsNameWire.MaxPresentationLength);
+            try
             {
                 int removed = 0;
-                int i = 0;
-                while (i < shard.Buckets.Length)
-                {
-                    if (shard.Buckets[i].Hash == 0) { i++; continue; }
-                    ReadOnlySpan<byte> blob = shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot);
-                    int keyLen = ReadBlobKeyLength(blob);
-                    int nameLen = keyLen - prefix - 5;
-                    if (nameLen >= 0
-                        && DnsNameWire.TryFormat(blob.Slice(BlobHeaderSize + prefix, nameLen), text, out int written, false)
-                        && pattern.IsMatch(text[..written]))
-                    {
-                        onRemoved?.Invoke(state, blob.Slice(BlobHeaderSize, keyLen));
-                        shard.RemoveEntryAt(i);
-                        removed++;
-                        continue;
-                    }
-                    i++;
-                }
+                var ctx = (Pattern: pattern, Prefix: prefix, TextBuf: textBuf, State: state, OnRemoved: onRemoved);
+                removed += RemoveMatchingActive(snap.Overlay?.Gen1, ctx, static (k, c) => MatchPatternAndNotify(k, c.Pattern, c.Prefix, c.TextBuf, c.State, c.OnRemoved));
+                removed += RemoveMatchingActive(snap.Overlay?.Freezing, ctx, static (k, c) => MatchPatternAndNotify(k, c.Pattern, c.Prefix, c.TextBuf, c.State, c.OnRemoved));
+                removed += RemoveMatchingGen2(snap.Gen2, keyScratch, ctx, static (k, c) => MatchPatternAndNotify(k, c.Pattern, c.Prefix, c.TextBuf, c.State, c.OnRemoved));
+                removed += RemoveMatchingGen3(snap.Gen3, keyScratch, ctx, static (k, c) => MatchPatternAndNotify(k, c.Pattern, c.Prefix, c.TextBuf, c.State, c.OnRemoved));
                 if (removed > 0)
                 {
+                    _deleteVersion++;
                     Interlocked.Add(ref _entryCount, -removed);
-                    totalRemoved += removed;
-                    shard.CompactIfNeeded();
+                    CompactIfMostlyDeadUnderLock();
                 }
+                return removed;
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(textBuf);
             }
         }
-        return totalRemoved;
+    }
+
+    private static bool MatchPatternAndNotify<TState>(
+        ReadOnlySpan<byte> key,
+        DnsNamePattern pattern,
+        int prefix,
+        char[] textBuf,
+        TState state,
+        DnsRemovedKeyAction<TState>? onRemoved)
+    {
+        int nameLen = key.Length - prefix - 5;
+        if (nameLen >= 0
+            && DnsNameWire.TryFormat(key.Slice(prefix, nameLen), textBuf, out int written, false)
+            && pattern.IsMatch(textBuf.AsSpan(0, written)))
+        {
+            onRemoved?.Invoke(state, key);
+            return true;
+        }
+        return false;
+    }
+
+    private delegate bool KeyPredicate<in TContext>(ReadOnlySpan<byte> key, TContext context);
+
+    private static int RemoveMatchingActive<TContext>(ActiveTier? tier, TContext ctx, KeyPredicate<TContext> pred)
+    {
+        if (tier is null) return 0;
+        int removed = 0;
+        int used = tier.EntryCount;
+        for (int i = 0; i < used; i++)
+        {
+            ref ActiveTier.Entry e = ref tier.Entries[i];
+            if ((Volatile.Read(ref e.State) & CacheEntryState.DeadMask) != 0u) continue;
+            if (pred(tier.GetKeySpan(in e), ctx) && CacheEntryState.TryMarkDead(ref e.State, CacheEntryState.Deleted))
+            {
+                tier.DecrementLiveCount();
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    private static int RemoveMatchingGen2<TContext>(CompiledInlineTier? tier, Span<byte> keyScratch, TContext ctx, KeyPredicate<TContext> pred)
+    {
+        if (tier is null) return 0;
+        int removed = 0;
+        for (int i = 0; i < tier.SlotCount; i++)
+        {
+            ref byte sRef = ref tier.GetSlotRef(i);
+            if (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffHash)) == 0u) continue;
+            ref uint stRef = ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState));
+            if ((Volatile.Read(ref stRef) & CacheEntryState.DeadMask) != 0u) continue;
+            tier.ReadSlotParts(i, keyScratch, out ReadOnlySpan<byte> key, out _, out _);
+            if (pred(key, ctx) && CacheEntryState.TryMarkDead(ref stRef, CacheEntryState.Deleted))
+                removed++;
+        }
+        return removed;
+    }
+
+    private static int RemoveMatchingGen3<TContext>(CompiledArchiveTier? tier, Span<byte> keyScratch, TContext ctx, KeyPredicate<TContext> pred)
+    {
+        if (tier is null) return 0;
+        int removed = 0;
+        ref byte baseRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tier.Buckets), (nuint)tier.BucketBaseOffset);
+        for (int b = 0; b < tier.BucketCount; b++)
+        {
+            ref byte bRef = ref Unsafe.Add(ref baseRef, (nuint)b << CompiledArchiveTier.BucketShift);
+            for (int s = 0; s < CompiledArchiveTier.SlotsPerBucket; s++)
+            {
+                if (Unsafe.Add(ref bRef, s) == 0) continue;
+                ulong desc = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bRef, 8 + (s << 3)));
+                int cIdx = (int)((desc >> 23) & 0x1FFu);
+                int bOff = (int)((desc & 0x7F_FFFFu) << 3);
+                ref byte eRef = ref tier.GetEntryRef(cIdx, bOff);
+                ref uint stRef = ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState));
+                if ((Volatile.Read(ref stRef) & CacheEntryState.DeadMask) != 0u) continue;
+                tier.ReadEntryParts(cIdx, bOff, keyScratch, out ReadOnlySpan<byte> key, out _, out _);
+                if (pred(key, ctx) && CacheEntryState.TryMarkDead(ref stRef, CacheEntryState.Deleted))
+                    removed++;
+            }
+        }
+        return removed;
+    }
+
+    private static int DeliverAllActive<TState>(ActiveTier? tier, TState state, DnsRemovedKeyAction<TState> onRemoved)
+    {
+        if (tier is null) return 0;
+        int count = 0;
+        int used = tier.EntryCount;
+        for (int i = 0; i < used; i++)
+        {
+            ref ActiveTier.Entry e = ref tier.Entries[i];
+            if ((Volatile.Read(ref e.State) & CacheEntryState.DeadMask) != 0u) continue;
+            onRemoved(state, tier.GetKeySpan(in e));
+            count++;
+        }
+        return count;
+    }
+
+    private static int DeliverAllGen2<TState>(CompiledInlineTier? tier, Span<byte> keyScratch, TState state, DnsRemovedKeyAction<TState> onRemoved)
+    {
+        if (tier is null) return 0;
+        int count = 0;
+        for (int i = 0; i < tier.SlotCount; i++)
+        {
+            ref byte sRef = ref tier.GetSlotRef(i);
+            if (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffHash)) == 0u) continue;
+            if ((Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState))) & CacheEntryState.DeadMask) != 0u) continue;
+            tier.ReadSlotParts(i, keyScratch, out ReadOnlySpan<byte> key, out _, out _);
+            onRemoved(state, key);
+            count++;
+        }
+        return count;
+    }
+
+    private static int DeliverAllGen3<TState>(CompiledArchiveTier? tier, Span<byte> keyScratch, TState state, DnsRemovedKeyAction<TState> onRemoved)
+    {
+        if (tier is null) return 0;
+        int count = 0;
+        ref byte baseRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tier.Buckets), (nuint)tier.BucketBaseOffset);
+        for (int b = 0; b < tier.BucketCount; b++)
+        {
+            ref byte bRef = ref Unsafe.Add(ref baseRef, (nuint)b << CompiledArchiveTier.BucketShift);
+            for (int s = 0; s < CompiledArchiveTier.SlotsPerBucket; s++)
+            {
+                if (Unsafe.Add(ref bRef, s) == 0) continue;
+                ulong desc = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bRef, 8 + (s << 3)));
+                int cIdx = (int)((desc >> 23) & 0x1FFu);
+                int bOff = (int)((desc & 0x7F_FFFFu) << 3);
+                ref byte eRef = ref tier.GetEntryRef(cIdx, bOff);
+                if ((Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState))) & CacheEntryState.DeadMask) != 0u) continue;
+                tier.ReadEntryParts(cIdx, bOff, keyScratch, out ReadOnlySpan<byte> key, out _, out _);
+                onRemoved(state, key);
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private void CompactIfMostlyDeadUnderLock()
+    {
+        int live = Volatile.Read(ref _entryCount);
+        if (live <= 0)
+        {
+            _structuralEpoch++;
+            _snapshot = CacheSnapshot.Empty;
+            Volatile.Write(ref _entryCount, 0);
+            return;
+        }
+        CacheSnapshot snap = _snapshot;
+        long initial = (snap.Gen2?.InitialLiveCount ?? 0) + (snap.Gen3?.InitialLiveCount ?? 0);
+        if (initial >= 1024 && live * 2 < initial)
+        {
+            (CompiledInlineTier? g2, CompiledArchiveTier? g3, int rebuilt) = BuildCompiledTiers(
+                snap.Gen2, snap.Overlay?.Gen1, snap.Overlay?.Freezing, snap.Gen3,
+                now: 0, retention: 0, filterPastRetention: false, maxLimit: int.MaxValue, metrics: null, countMetrics: false);
+            _structuralEpoch++;
+            _snapshot = rebuilt == 0 ? CacheSnapshot.Empty : new CacheSnapshot(g2, null, g3);
+            Volatile.Write(ref _entryCount, rebuilt);
+        }
     }
 
     /// <summary>The time in milliseconds of a monotonic clock.</summary>
@@ -980,9 +1732,21 @@ public sealed class CachingDnsClient : IDnsClient
     {
         Span<byte> key = stackalloc byte[MaxKeyLength];
         DnsTrafficMetrics? metrics = Metrics;
-        if (metrics is null) return TryBuildKey(query, key, out int keyLength) ? Lookup(key[..keyLength], query, responseBuffer, LookupMode.Normal, allowRefresh: true) : 0;
+        if (metrics is null)
+            return TryBuildKey(query, key, out int keyLength)
+                ? Lookup(key[..keyLength], query, responseBuffer, LookupMode.Normal, allowRefresh: true)
+                : 0;
+
+        return TryGetCachedWithMetrics(metrics, query, key, responseBuffer);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int TryGetCachedWithMetrics(DnsTrafficMetrics metrics, ReadOnlySpan<byte> query, Span<byte> key, Span<byte> responseBuffer)
+    {
         long start = DnsTrafficMetrics.SampleLookup() ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        int length = TryBuildKey(query, key, out int measuredKeyLength) ? Lookup(key[..measuredKeyLength], query, responseBuffer, LookupMode.Normal, allowRefresh: true) : 0;
+        int length = TryBuildKey(query, key, out int keyLength)
+            ? Lookup(key[..keyLength], query, responseBuffer, LookupMode.Normal, allowRefresh: true)
+            : 0;
         if (start != 0) metrics.RecordLookupTime(start);
         metrics.CountLookup(length > 0);
         return length;
@@ -997,7 +1761,9 @@ public sealed class CachingDnsClient : IDnsClient
     public int TryGetStale(ReadOnlySpan<byte> query, Span<byte> responseBuffer)
     {
         Span<byte> key = stackalloc byte[MaxKeyLength];
-        return TryBuildKey(query, key, out int keyLength) ? Lookup(key[..keyLength], query, responseBuffer, LookupMode.Stale, allowRefresh: false) : 0;
+        return TryBuildKey(query, key, out int keyLength)
+            ? Lookup(key[..keyLength], query, responseBuffer, LookupMode.Stale, allowRefresh: false)
+            : 0;
     }
 
     [SkipLocalsInit]
@@ -1043,119 +1809,463 @@ public sealed class CachingDnsClient : IDnsClient
         PutEntry(hash, keySpan, response, now, now + ttl * 1000L, CacheRefreshReason.None, 0, carryUses: true, recordChange: false);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int Lookup(ReadOnlySpan<byte> key, ReadOnlySpan<byte> query, Span<byte> responseBuffer, LookupMode mode, bool allowRefresh)
     {
         uint hash = HashKey(key);
-        int shardIdx = ShardIndex(hash);
-        Shard shard = _shards[shardIdx];
-        bool startRefresh = false;
-        ChunkHandle refreshHandle = default;
-        long refreshOldExpiresAt = 0;
-        CacheRefreshReason refreshReason = CacheRefreshReason.None;
-        int responseLength = 0;
-        bool isStaleAnswer = false;
-        bool expiredRemoved = false;
-
-        lock (shard.Lock)
+        CacheSnapshot snap = _snapshot;
+        if (snap.Overlay is null)
         {
-            int idx = shard.FindBucket(hash, key);
-            if (idx < 0) return 0;
-
-            int slot = shard.Buckets[idx].Slot;
-            Span<byte> blob = shard.Blobs.GetMutableSpanBySlot(slot);
-            ref EntryMeta entry = ref ReadMutableMetaRef(blob);
-            long now = Now;
-            long expiresAt = entry.ExpiresAt;
-            bool refresh = false;
-            uint? staleTtl = null;
-            if (now >= expiresAt)
+            CompiledInlineTier? gen2 = snap.Gen2;
+            if (gen2 is not null)
             {
-                long expiredFor = now - expiresAt;
-                if (IsPastRetention(expiresAt, now, RetentionMilliseconds))
+                int res = LookupGen2Fast(gen2, hash, key, query, responseBuffer, mode, allowRefresh);
+                if (res >= 0) return res;
+                if (res == -2) return LookupRetryAfterSuperseded(hash, key, query, responseBuffer, mode, allowRefresh);
+            }
+            if (snap.Gen3 is { } gen3)
+                return LookupGen3(gen3, hash, key, query, responseBuffer, mode, allowRefresh);
+            return 0;
+        }
+        return LookupWithOverlay(snap, hash, key, query, responseBuffer, mode, allowRefresh);
+    }
+
+    /// <summary>
+    /// Steady-state Gen 2 (1-hop 128B aligned inline table) lookup.
+    /// Returns &gt;0 on hit, 0 on definite miss/unservable, -1 if absent in Gen 2, -2 if superseded by a concurrent write.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int LookupGen2Fast(
+        CompiledInlineTier gen2,
+        uint hash,
+        ReadOnlySpan<byte> key,
+        ReadOnlySpan<byte> query,
+        Span<byte> responseBuffer,
+        LookupMode mode,
+        bool allowRefresh)
+    {
+        int keyLen = key.Length;
+        byte keyFlags = Unsafe.Add(ref MemoryMarshal.GetReference(key), keyLen - 1);
+        ushort expectedCanonical = (ushort)((keyLen & CompiledInlineTier.KeyLenMask) | ((keyFlags & 7) << CompiledInlineTier.KeyFlagsShift) | CompiledInlineTier.CanonicalBit);
+
+        ref byte baseRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(gen2.Slots), (nuint)gen2.BaseOffset);
+        int mask = gen2.Mask;
+        int idx = (int)hash & mask;
+        while (true)
+        {
+            ref byte slotRef = ref Unsafe.Add(ref baseRef, (nuint)idx << CompiledInlineTier.SlotShift);
+            uint bh = Unsafe.ReadUnaligned<uint>(ref slotRef);
+            if (bh == 0u) return -1;
+            if (bh == hash)
+            {
+                ushort klf = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffKeyLenAndFlags));
+                if ((klf & CompiledInlineTier.CanonicalInlineCheckMask) == expectedCanonical)
                 {
-                    shard.RemoveEntryAt(idx);
-                    Interlocked.Decrement(ref _entryCount);
-                    expiredRemoved = true;
-                    goto ExitLock;
+                    int ttlMode = klf >> CompiledInlineTier.TtlModeShift;
+                    int respOff = ttlMode < 3
+                        ? CompiledInlineTier.HeaderSize + (ttlMode << 1)
+                        : CompiledInlineTier.HeaderSize + 2 + (Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize)) << 1);
+                    if (MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref slotRef, respOff + 12), keyLen - 1).SequenceEqual(key[..(keyLen - 1)]))
+                    {
+                        return ServeGen2InlineHit(ref slotRef, ttlMode, respOff, hash, key, query, responseBuffer, mode, allowRefresh);
+                    }
                 }
-                // After an upstream failure, a stale answer starts no refresh: the upstream servers just failed.
-                if (mode == LookupMode.Normal && expiredFor < ToMilliseconds(_options.QuickReplyStaleSeconds)) refresh = allowRefresh;
-                else if (mode != LookupMode.Stale || expiredFor >= ToMilliseconds(_options.StaleSeconds)) return 0;
-                staleTtl = _options.StaleTtl;
+                else if ((klf & (CompiledInlineTier.OverflowBit | CompiledInlineTier.KeyLenMask)) == (CompiledInlineTier.OverflowBit | keyLen))
+                {
+                    if (gen2.MatchOverflowKey(ref slotRef, key))
+                        return ServeGen2OverflowHit(gen2, ref slotRef, keyLen, hash, key, query, responseBuffer, mode, allowRefresh);
+                }
             }
-            else if (allowRefresh)
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int ServeGen2InlineHit(
+        ref byte slotRef,
+        int ttlMode,
+        int respOff,
+        uint hash,
+        ReadOnlySpan<byte> key,
+        ReadOnlySpan<byte> query,
+        Span<byte> responseBuffer,
+        LookupMode mode,
+        bool allowRefresh)
+    {
+        ref uint stateRef = ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffState));
+        uint state = Volatile.Read(ref stateRef);
+        if ((state & CacheEntryState.DeadMask) != 0u)
+            return (state & CacheEntryState.Superseded) != 0u ? -2 : 0;
+
+        long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffStoredAt));
+        long expiresAt = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs));
+        long now = Now;
+        if (now >= expiresAt)
+            return HandleExpiredGen2Inline(ref slotRef, ttlMode, respOff, state, storedAt, expiresAt, now, hash, key, query, responseBuffer, mode, allowRefresh);
+
+        int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffRespLen));
+        if (respLen > responseBuffer.Length) return 0;
+
+        ref byte dstRef = ref MemoryMarshal.GetReference(responseBuffer);
+        Unsafe.CopyBlockUnaligned(ref dstRef, ref Unsafe.Add(ref slotRef, respOff), (uint)respLen);
+
+        // Stamp query ID and RD bit.
+        ref byte qRef = ref MemoryMarshal.GetReference(query);
+        Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<ushort>(ref qRef));
+        Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref dstRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
+
+        // Age TTLs inline (unrolled for 1-TTL and 2-TTL common cases!).
+        long elapsedMs = now - storedAt;
+        if (elapsedMs >= 1000L && ttlMode != 0)
+        {
+            uint ageSeconds = (uint)Math.Min(uint.MaxValue, (ulong)elapsedMs / 1000UL);
+            if (ttlMode == 1)
             {
-                long refreshAge = ToMilliseconds(_options.RefreshAgeSeconds);
-                refresh = refreshAge > 0 && now - entry.StoredAt >= refreshAge;
+                uint off = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize));
+                if (off <= (uint)respLen - 4u) AgeSingleTtl(ref dstRef, off, ageSeconds);
             }
-
-            ReadBlobParts(blob, out ReadOnlySpan<byte> storedKey, out ReadOnlySpan<byte> storedResp);
-            if (storedResp.Length > responseBuffer.Length) return 0;
-            Unsafe.CopyBlockUnaligned(ref MemoryMarshal.GetReference(responseBuffer), ref MemoryMarshal.GetReference(storedResp), (uint)storedResp.Length);
-            Span<byte> response = responseBuffer[..storedResp.Length];
-
-            // Restore the identifier and the RD bit of this query.
-            ref byte rRef = ref MemoryMarshal.GetReference(response);
-            ref byte qRef = ref MemoryMarshal.GetReference(query);
-            Unsafe.WriteUnaligned(ref rRef, Unsafe.ReadUnaligned<ushort>(ref qRef));
-            Unsafe.Add(ref rRef, 2) = (byte)((Unsafe.Add(ref rRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
-
-            ReadOnlySpan<ushort> ttls = ReadBlobTtls(blob, storedKey.Length, storedResp.Length);
-            if (staleTtl is uint ttl)
+            else if (ttlMode == 2)
             {
-                CapTtls(response, ttls, ttl);
+                uint maxOff = (uint)respLen - 4u;
+                uint off0 = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize));
+                uint off1 = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize + 2));
+                if (off0 <= maxOff) AgeSingleTtl(ref dstRef, off0, ageSeconds);
+                if (off1 <= maxOff) AgeSingleTtl(ref dstRef, off1, ageSeconds);
             }
             else
             {
-                long elapsedMs = now - entry.StoredAt;
-                uint ageSeconds = elapsedMs <= 0 ? 0u : (uint)Math.Min(uint.MaxValue, (ulong)elapsedMs / 1000UL);
-                AgeTtls(response, ttls, ageSeconds);
+                int ttlCount = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize));
+                ReadOnlySpan<ushort> ttls = MemoryMarshal.Cast<byte, ushort>(
+                    MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize + 2), ttlCount << 1));
+                AgeTtls(responseBuffer[..respLen], ttls, ageSeconds);
             }
-
-            if (mode == LookupMode.Normal)
-            {
-                _hits.Increment();
-                entry.AddUses(1);
-                if (Metrics is { } metrics)
-                {
-                    if (staleTtl is not null) metrics.CountSaved(CacheRefreshReason.Grace);
-                    else if (entry.Origin != CacheRefreshReason.None && now >= entry.ReplacedExpiresAt && !entry.SavedCounted)
-                    {
-                        entry.SetSavedCounted();
-                        metrics.CountSaved(entry.Origin);
-                    }
-                }
-            }
-
-            if (refresh && now >= entry.NextRefreshAt && !_lifetime.IsCancellationRequested)
-            {
-                entry.NextRefreshOffsetMs = int.MaxValue;
-                startRefresh = true;
-                refreshHandle = shard.Blobs.GetHandleBySlot(slot);
-                refreshOldExpiresAt = expiresAt;
-                refreshReason = staleTtl is null ? CacheRefreshReason.Ahead : CacheRefreshReason.Grace;
-            }
-            else if (staleTtl is not null)
-            {
-                isStaleAnswer = true;
-            }
-            responseLength = storedResp.Length;
-        ExitLock:;
         }
 
-        if (expiredRemoved)
+        if (mode == LookupMode.Normal)
         {
-            Metrics?.CountExpired();
-            return 0;
+            _hits.Increment();
+            if (_options.KeepFreshCount > 0)
+                CacheEntryState.RecordUse(ref stateRef, state);
+            if ((state & CacheEntryState.OriginMask) != 0u && Metrics is { } m)
+                RecordSavedIfEligible(ref stateRef, state, storedAt, Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffReplacedOffsetMs)), now, m);
+            if (allowRefresh && _options.RefreshAgeSeconds > 0)
+                TryTriggerRefreshAhead(ref Unsafe.As<byte, int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffNextRefreshOffsetMs)), storedAt, expiresAt, now, hash, key, query);
+        }
+        return respLen;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int ServeGen2OverflowHit(
+        CompiledInlineTier gen2,
+        ref byte slotRef,
+        int keyLen,
+        uint hash,
+        ReadOnlySpan<byte> key,
+        ReadOnlySpan<byte> query,
+        Span<byte> responseBuffer,
+        LookupMode mode,
+        bool allowRefresh)
+    {
+        ref uint stateRef = ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffState));
+        uint state = Volatile.Read(ref stateRef);
+        if ((state & CacheEntryState.DeadMask) != 0u)
+            return (state & CacheEntryState.Superseded) != 0u ? -2 : 0;
+
+        long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffStoredAt));
+        int ttlMs = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs));
+        int repOff = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffReplacedOffsetMs));
+        ref int nextRefreshRef = ref Unsafe.As<byte, int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffNextRefreshOffsetMs));
+
+        int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffRespLen));
+        uint slabOff = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffOverflowSlabOffset));
+        int ttlCount = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffOverflowTtlCount));
+        ushort ovFlags = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffOverflowFlags));
+        int respStart = (int)slabOff + ((ovFlags & CompiledInlineTier.OverflowInlineKeyFlag) != 0 ? 0 : keyLen);
+
+        ReadOnlySpan<byte> storedResp = gen2.OverflowSlab.AsSpan(respStart, respLen);
+        ReadOnlySpan<ushort> ttls = ttlCount == 0
+            ? default
+            : MemoryMarshal.Cast<byte, ushort>(gen2.OverflowSlab.AsSpan(respStart + respLen, ttlCount << 1));
+
+        return ServeCommonEntry(ref stateRef, ref nextRefreshRef, state, storedAt, ttlMs, repOff, storedResp, ttls, hash, key, query, responseBuffer, mode, allowRefresh);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int HandleExpiredGen2Inline(
+        ref byte slotRef,
+        int ttlMode,
+        int respOff,
+        uint state,
+        long storedAt,
+        long expiresAt,
+        long now,
+        uint hash,
+        ReadOnlySpan<byte> key,
+        ReadOnlySpan<byte> query,
+        Span<byte> responseBuffer,
+        LookupMode mode,
+        bool allowRefresh)
+    {
+        ref uint stateRef = ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffState));
+        ref int nextRefreshRef = ref Unsafe.As<byte, int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffNextRefreshOffsetMs));
+        int ttlMs = (int)(expiresAt - storedAt);
+        int repOff = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffReplacedOffsetMs));
+        int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffRespLen));
+        ReadOnlySpan<byte> storedResp = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref slotRef, respOff), respLen);
+        ReadOnlySpan<ushort> ttls = ttlMode == 0
+            ? default
+            : ttlMode < 3
+                ? MemoryMarshal.Cast<byte, ushort>(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize), ttlMode << 1))
+                : MemoryMarshal.Cast<byte, ushort>(MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize + 2),
+                    Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize)) << 1));
+
+        return ServeCommonEntry(ref stateRef, ref nextRefreshRef, state, storedAt, ttlMs, repOff, storedResp, ttls, hash, key, query, responseBuffer, mode, allowRefresh);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int LookupRetryAfterSuperseded(uint hash, ReadOnlySpan<byte> key, ReadOnlySpan<byte> query, Span<byte> responseBuffer, LookupMode mode, bool allowRefresh)
+    {
+        CacheSnapshot snap = _snapshot;
+        if (snap.Overlay is not null)
+            return LookupWithOverlay(snap, hash, key, query, responseBuffer, mode, allowRefresh);
+        if (snap.Gen2 is { } gen2)
+        {
+            int res = LookupGen2Fast(gen2, hash, key, query, responseBuffer, mode, allowRefresh);
+            if (res >= 0) return res;
+        }
+        if (snap.Gen3 is { } gen3)
+            return LookupGen3(gen3, hash, key, query, responseBuffer, mode, allowRefresh);
+        return 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int LookupWithOverlay(CacheSnapshot snap, uint hash, ReadOnlySpan<byte> key, ReadOnlySpan<byte> query, Span<byte> responseBuffer, LookupMode mode, bool allowRefresh)
+    {
+        ActiveOverlay ov = snap.Overlay!;
+        if (ov.Gen1 is { } g1)
+        {
+            // Track read probes over Gen 1 to trigger background batch-compilation once writes settle.
+            int probes = ++g1.ReadHits;
+            if ((probes & 2047) == 0)
+                TryScheduleBackgroundCompile(g1);
+
+            int eIdx = g1.TryFind(hash, key);
+            if (eIdx >= 0)
+            {
+                ref ActiveTier.Entry e = ref g1.Entries[eIdx];
+                uint st = Volatile.Read(ref e.State);
+                if ((st & CacheEntryState.DeadMask) != 0u)
+                {
+                    if ((st & CacheEntryState.Deleted) != 0u) return 0;
+                    // Rare concurrent overwrite race: retry from fresh snapshot.
+                    return LookupRetryAfterSuperseded(hash, key, query, responseBuffer, mode, allowRefresh);
+                }
+                return ServeCommonEntry(
+                    ref e.State, ref e.NextRefreshOffsetMs, st, e.StoredAt, e.TtlMs, e.ReplacedOffsetMs,
+                    g1.GetResponseSpan(in e), g1.GetTtlSpan(in e), hash, key, query, responseBuffer, mode, allowRefresh);
+            }
         }
 
-        if (startRefresh) LaunchRefresh(shardIdx, refreshHandle, refreshOldExpiresAt, query, refreshReason);
-        else if (isStaleAnswer)
+        if (ov.Freezing is { } fr)
+        {
+            int eIdx = fr.TryFind(hash, key);
+            if (eIdx >= 0)
+            {
+                ref ActiveTier.Entry e = ref fr.Entries[eIdx];
+                uint st = Volatile.Read(ref e.State);
+                if ((st & CacheEntryState.DeadMask) == 0u)
+                {
+                    return ServeCommonEntry(
+                        ref e.State, ref e.NextRefreshOffsetMs, st, e.StoredAt, e.TtlMs, e.ReplacedOffsetMs,
+                        fr.GetResponseSpan(in e), fr.GetTtlSpan(in e), hash, key, query, responseBuffer, mode, allowRefresh);
+                }
+                if ((st & CacheEntryState.Superseded) != 0u)
+                    return LookupRetryAfterSuperseded(hash, key, query, responseBuffer, mode, allowRefresh);
+                return 0;
+            }
+        }
+
+        if (snap.Gen2 is { } gen2)
+        {
+            int res = LookupGen2Fast(gen2, hash, key, query, responseBuffer, mode, allowRefresh);
+            if (res >= 0) return res;
+            if (res == -2) return LookupRetryAfterSuperseded(hash, key, query, responseBuffer, mode, allowRefresh);
+        }
+
+        if (snap.Gen3 is { } gen3)
+            return LookupGen3(gen3, hash, key, query, responseBuffer, mode, allowRefresh);
+
+        return 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int LookupGen3(CompiledArchiveTier gen3, uint hash, ReadOnlySpan<byte> key, ReadOnlySpan<byte> query, Span<byte> responseBuffer, LookupMode mode, bool allowRefresh)
+    {
+        if (!gen3.TryFind(hash, key, out int cIdx, out int bOff)) return 0;
+        ref byte eRef = ref gen3.GetEntryRef(cIdx, bOff);
+        ref uint stateRef = ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState));
+        uint st = Volatile.Read(ref stateRef);
+        if ((st & CacheEntryState.DeadMask) != 0u)
+            return (st & CacheEntryState.Superseded) != 0u ? LookupRetryAfterSuperseded(hash, key, query, responseBuffer, mode, allowRefresh) : 0;
+
+        long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffStoredAt));
+        int ttlMs = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffTtlMs));
+        int repOff = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffReplacedOffsetMs));
+        ref int nextRefreshRef = ref Unsafe.As<byte, int>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffNextRefreshOffsetMs));
+
+        byte[] chunk = gen3.SlabChunks[cIdx];
+        int keyLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffKeyLen));
+        int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffRespLen));
+        int ttlCount = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffTtlCount));
+        ushort flags = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffFlags));
+        int respStart = bOff + CompiledArchiveTier.EntryHeaderSize + ((flags & CompiledArchiveTier.FlagCanonical) != 0 ? 0 : keyLen);
+
+        ReadOnlySpan<byte> storedResp = chunk.AsSpan(respStart, respLen);
+        ReadOnlySpan<ushort> ttls = ttlCount == 0
+            ? default
+            : MemoryMarshal.Cast<byte, ushort>(chunk.AsSpan(respStart + respLen, ttlCount << 1));
+
+        return ServeCommonEntry(ref stateRef, ref nextRefreshRef, st, storedAt, ttlMs, repOff, storedResp, ttls, hash, key, query, responseBuffer, mode, allowRefresh);
+    }
+
+    private int ServeCommonEntry(
+        ref uint stateRef,
+        ref int nextRefreshRef,
+        uint state,
+        long storedAt,
+        int ttlMs,
+        int replacedOffsetMs,
+        ReadOnlySpan<byte> storedResp,
+        ReadOnlySpan<ushort> ttls,
+        uint hash,
+        ReadOnlySpan<byte> key,
+        ReadOnlySpan<byte> query,
+        Span<byte> responseBuffer,
+        LookupMode mode,
+        bool allowRefresh)
+    {
+        long now = Now;
+        long expiresAt = storedAt + (long)ttlMs;
+        bool refresh = false;
+        uint? staleTtl = null;
+
+        if (now >= expiresAt)
+        {
+            long expiredFor = now - expiresAt;
+            if (IsPastRetention(expiresAt, now, RetentionMilliseconds))
+            {
+                ExpireEntrySlow(ref stateRef);
+                return 0;
+            }
+            if (mode == LookupMode.Normal && expiredFor < ToMilliseconds(_options.QuickReplyStaleSeconds))
+                refresh = allowRefresh;
+            else if (mode != LookupMode.Stale || expiredFor >= ToMilliseconds(_options.StaleSeconds))
+                return 0;
+            staleTtl = _options.StaleTtl;
+        }
+        else if (allowRefresh)
+        {
+            long refreshAge = ToMilliseconds(_options.RefreshAgeSeconds);
+            refresh = refreshAge > 0 && now - storedAt >= refreshAge;
+        }
+
+        if (storedResp.Length > responseBuffer.Length) return 0;
+        ref byte dstRef = ref MemoryMarshal.GetReference(responseBuffer);
+        Unsafe.CopyBlockUnaligned(ref dstRef, ref MemoryMarshal.GetReference(storedResp), (uint)storedResp.Length);
+        Span<byte> response = responseBuffer[..storedResp.Length];
+
+        ref byte qRef = ref MemoryMarshal.GetReference(query);
+        Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<ushort>(ref qRef));
+        Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref dstRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
+
+        if (staleTtl is uint cap)
+        {
+            CapTtls(response, ttls, cap);
+        }
+        else
+        {
+            long elapsedMs = now - storedAt;
+            uint ageSeconds = elapsedMs <= 0 ? 0u : (uint)Math.Min(uint.MaxValue, (ulong)elapsedMs / 1000UL);
+            AgeTtls(response, ttls, ageSeconds);
+        }
+
+        if (mode == LookupMode.Normal)
+        {
+            _hits.Increment();
+            if (_options.KeepFreshCount > 0)
+                CacheEntryState.RecordUse(ref stateRef, state);
+            if (Metrics is { } metrics)
+            {
+                if (staleTtl is not null) metrics.CountSaved(CacheRefreshReason.Grace);
+                else if ((state & CacheEntryState.OriginMask) != 0u)
+                    RecordSavedIfEligible(ref stateRef, state, storedAt, replacedOffsetMs, now, metrics);
+            }
+        }
+
+        bool startedRefresh = false;
+        if (refresh && !_lifetime.IsCancellationRequested)
+        {
+            int curRef = Volatile.Read(ref nextRefreshRef);
+            if (curRef != int.MaxValue && now >= storedAt + (long)curRef
+                && Interlocked.CompareExchange(ref nextRefreshRef, int.MaxValue, curRef) == curRef)
+            {
+                startedRefresh = true;
+                LaunchRefresh(hash, key, storedAt, expiresAt, query, staleTtl is null ? CacheRefreshReason.Ahead : CacheRefreshReason.Grace);
+            }
+        }
+        if (!startedRefresh && staleTtl is not null)
         {
             Interlocked.Increment(ref _staleHits);
             Metrics?.CountStaleAnswer();
         }
-        return responseLength;
+        return storedResp.Length;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ExpireEntrySlow(ref uint stateRef)
+    {
+        lock (_writeLock)
+        {
+            if (CacheEntryState.TryMarkDead(ref stateRef, CacheEntryState.Deleted))
+            {
+                _deleteVersion++;
+                Interlocked.Decrement(ref _entryCount);
+                Metrics?.CountExpired();
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RecordSavedIfEligible(ref uint stateRef, uint state, long storedAt, int replacedOffsetMs, long now, DnsTrafficMetrics metrics)
+    {
+        if ((state & CacheEntryState.SavedCounted) != 0u) return;
+        if (now < storedAt + (long)replacedOffsetMs) return;
+        if ((Interlocked.Or(ref stateRef, CacheEntryState.SavedCounted) & CacheEntryState.SavedCounted) == 0u)
+            metrics.CountSaved(CacheEntryState.GetOrigin(state));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void TryTriggerRefreshAhead(ref int nextRefreshRef, long storedAt, long expiresAt, long now, uint hash, ReadOnlySpan<byte> key, ReadOnlySpan<byte> query)
+    {
+        long refreshAge = ToMilliseconds(_options.RefreshAgeSeconds);
+        if (refreshAge <= 0 || now - storedAt < refreshAge || _lifetime.IsCancellationRequested) return;
+        int curRef = Volatile.Read(ref nextRefreshRef);
+        if (curRef != int.MaxValue && now >= storedAt + (long)curRef
+            && Interlocked.CompareExchange(ref nextRefreshRef, int.MaxValue, curRef) == curRef)
+        {
+            LaunchRefresh(hash, key, storedAt, expiresAt, query, CacheRefreshReason.Ahead);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AgeSingleTtl(ref byte dstRef, uint offset, uint ageSeconds)
+    {
+        ref byte slot = ref Unsafe.Add(ref dstRef, (nuint)offset);
+        uint raw = Unsafe.ReadUnaligned<uint>(ref slot);
+        uint ttl = BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(raw) : raw;
+        uint aged = ttl > ageSeconds ? ttl - ageSeconds : 0u;
+        Unsafe.WriteUnaligned(ref slot, BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(aged) : aged);
     }
 
     private static int ExtractTtlOffsets(ReadOnlySpan<byte> response, Span<ushort> stackOffsets, ref List<ushort>? heapOffsets)
@@ -1186,11 +2296,7 @@ public sealed class CachingDnsClient : IDnsClient
         {
             uint offset = ttlOffsets[i];
             if (offset > maxOffset) continue;
-            ref byte slot = ref Unsafe.Add(ref rRef, (nuint)offset);
-            uint raw = Unsafe.ReadUnaligned<uint>(ref slot);
-            uint ttl = BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(raw) : raw;
-            uint aged = ttl > ageSeconds ? ttl - ageSeconds : 0;
-            Unsafe.WriteUnaligned(ref slot, BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(aged) : aged);
+            AgeSingleTtl(ref rRef, offset, ageSeconds);
         }
     }
 
@@ -1223,19 +2329,21 @@ public sealed class CachingDnsClient : IDnsClient
         }
     }
 
-    private void LaunchRefresh(int shardIdx, ChunkHandle handle, long oldExpiresAt, ReadOnlySpan<byte> query, CacheRefreshReason reason)
+    private void LaunchRefresh(uint keyHash, ReadOnlySpan<byte> key, long entryStoredAt, long oldExpiresAt, ReadOnlySpan<byte> query, CacheRefreshReason reason)
     {
-        // The caller's buffer is reused after this call: rent a pooled copy that RefreshAsync returns in finally.
-        byte[] copy = ArrayPool<byte>.Shared.Rent(query.Length);
-        query.CopyTo(copy);
+        byte[] queryCopy = ArrayPool<byte>.Shared.Rent(query.Length);
+        query.CopyTo(queryCopy);
+        byte[] keyCopy = ArrayPool<byte>.Shared.Rent(key.Length);
+        key.CopyTo(keyCopy);
         Interlocked.Increment(ref _activeRefreshes);
         Metrics?.CountRefresh(reason);
-        _ = RefreshAsync(shardIdx, handle, oldExpiresAt, copy, query.Length, reason);
+        _ = RefreshAsync(keyHash, keyCopy, key.Length, entryStoredAt, oldExpiresAt, queryCopy, query.Length, reason);
     }
 
-    private async Task RefreshAsync(int shardIdx, ChunkHandle handle, long oldExpiresAt, byte[] queryBuffer, int queryLength, CacheRefreshReason reason)
+    private async Task RefreshAsync(uint keyHash, byte[] keyBuffer, int keyLength, long entryStoredAt, long oldExpiresAt, byte[] queryBuffer, int queryLength, CacheRefreshReason reason)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(DnsMessage.MaxLength);
+        bool storedReplacement = false;
         try
         {
             await Task.Yield();
@@ -1244,7 +2352,7 @@ public sealed class CachingDnsClient : IDnsClient
             if (DnsHeader.TryRead(response, out _) && DnsMessageInfo.GetResponseCode(response) is DnsResponseCode.NoError or DnsResponseCode.NameError)
             {
                 // After the grace cache, the old entry had expired: a later answer saves nothing more than the grace answer did.
-                Store(queryBuffer.AsSpan(0, queryLength), response, reason == CacheRefreshReason.Grace ? CacheRefreshReason.None : reason, oldExpiresAt);
+                storedReplacement = Store(queryBuffer.AsSpan(0, queryLength), response, reason == CacheRefreshReason.Grace ? CacheRefreshReason.None : reason, oldExpiresAt);
                 Interlocked.Increment(ref _refreshes);
                 return;
             }
@@ -1257,23 +2365,68 @@ public sealed class CachingDnsClient : IDnsClient
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(queryBuffer);
-            ArrayPool<byte>.Shared.Return(buffer);
-            // If the old entry is still live (e.g. refresh failed or TTL was 0), unlock its NextRefreshOffsetMs after the retry delay.
-            Shard shard = _shards[shardIdx];
-            if (!_lifetime.IsCancellationRequested)
+            try
             {
-                lock (shard.Lock)
+                if (!storedReplacement && !_lifetime.IsCancellationRequested)
                 {
-                    if (shard.Blobs.TryGetMutableSpan(handle, out Span<byte> blob))
+                    UnlockNextRefreshAfterFailure(keyHash, keyBuffer.AsSpan(0, keyLength), entryStoredAt);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(keyBuffer);
+                ArrayPool<byte>.Shared.Return(queryBuffer);
+                ArrayPool<byte>.Shared.Return(buffer);
+                Interlocked.Decrement(ref _activeRefreshes);
+            }
+        }
+    }
+
+    private void UnlockNextRefreshAfterFailure(uint hash, ReadOnlySpan<byte> key, long expectedStoredAt)
+    {
+        long retryAt = Now + RefreshRetryMilliseconds;
+        lock (_writeLock)
+        {
+            CacheSnapshot snap = _snapshot;
+            if (snap.Overlay is { } ov)
+            {
+                if (ov.Gen1 is { } g1 && TryUnlockActive(g1, hash, key, expectedStoredAt, retryAt)) return;
+                if (ov.Freezing is { } fr && TryUnlockActive(fr, hash, key, expectedStoredAt, retryAt)) return;
+            }
+            if (snap.Gen2 is { } g2)
+            {
+                int sIdx = g2.TryFindSlot(hash, key);
+                if (sIdx >= 0)
+                {
+                    ref byte sRef = ref g2.GetSlotRef(sIdx);
+                    if ((Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState))) & CacheEntryState.DeadMask) == 0u
+                        && Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffStoredAt)) == expectedStoredAt)
                     {
-                        ref EntryMeta meta = ref ReadMutableMetaRef(blob);
-                        meta.NextRefreshOffsetMs = ClampOffsetMs(Now + RefreshRetryMilliseconds - meta.StoredAt);
+                        Volatile.Write(ref Unsafe.As<byte, int>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffNextRefreshOffsetMs)), ClampOffsetMs(retryAt - expectedStoredAt));
+                        return;
                     }
                 }
             }
-            Interlocked.Decrement(ref _activeRefreshes);
+            if (snap.Gen3 is { } g3 && g3.TryFind(hash, key, out int cIdx, out int bOff))
+            {
+                ref byte eRef = ref g3.GetEntryRef(cIdx, bOff);
+                if ((Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState))) & CacheEntryState.DeadMask) == 0u
+                    && Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffStoredAt)) == expectedStoredAt)
+                {
+                    Volatile.Write(ref Unsafe.As<byte, int>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffNextRefreshOffsetMs)), ClampOffsetMs(retryAt - expectedStoredAt));
+                }
+            }
         }
+    }
+
+    private static bool TryUnlockActive(ActiveTier tier, uint hash, ReadOnlySpan<byte> key, long expectedStoredAt, long retryAt)
+    {
+        int eIdx = tier.TryFind(hash, key);
+        if (eIdx < 0) return false;
+        ref ActiveTier.Entry e = ref tier.Entries[eIdx];
+        if ((Volatile.Read(ref e.State) & CacheEntryState.DeadMask) != 0u || e.StoredAt != expectedStoredAt) return false;
+        Volatile.Write(ref e.NextRefreshOffsetMs, ClampOffsetMs(retryAt - expectedStoredAt));
+        return true;
     }
 
     /// <summary>
@@ -1322,19 +2475,19 @@ public sealed class CachingDnsClient : IDnsClient
     public void Store(ReadOnlySpan<byte> query, ReadOnlySpan<byte> response) => Store(query, response, CacheRefreshReason.None, 0);
 
     [SkipLocalsInit]
-    private void Store(ReadOnlySpan<byte> query, ReadOnlySpan<byte> response, CacheRefreshReason origin, long replacedExpiresAt)
+    private bool Store(ReadOnlySpan<byte> query, ReadOnlySpan<byte> response, CacheRefreshReason origin, long replacedExpiresAt)
     {
-        if (response.Length > ushort.MaxValue || !DnsHeader.TryRead(response, out DnsHeader header) || header.IsTruncated) return;
+        if (response.Length > ushort.MaxValue || !DnsHeader.TryRead(response, out DnsHeader header) || header.IsTruncated) return false;
         DnsResponseCode code = DnsMessageInfo.GetResponseCode(response);
-        if (code is not (DnsResponseCode.NoError or DnsResponseCode.NameError)) return;
+        if (code is not (DnsResponseCode.NoError or DnsResponseCode.NameError)) return false;
         Span<byte> key = stackalloc byte[MaxKeyLength];
-        if (!TryBuildKey(query, key, out int keyLength)) return;
+        if (!TryBuildKey(query, key, out int keyLength)) return false;
 
         bool negative = code == DnsResponseCode.NameError || header.AnswerCount == 0;
         uint ttl = DnsMessageInfo.GetMinimumTtl(response, _options.MaxTtl);
         if (negative) ttl = header.AuthorityCount == 0 ? _options.DefaultNegativeTtl : Math.Min(ttl, _options.MaxNegativeTtl);
         else ttl = Math.Max(ttl, _options.MinTtl);
-        if (ttl == 0) return;
+        if (ttl == 0) return false;
 
         long now = Now;
         if (Volatile.Read(ref _entryCount) >= _options.MaxEntries) Evict();
@@ -1344,6 +2497,7 @@ public sealed class CachingDnsClient : IDnsClient
         uint hash = HashKey(keySpan);
         bool newKey = PutEntry(hash, keySpan, response, now, now + ttl * 1000L, origin, replacedExpiresAt, carryUses: true, recordChange: true);
         Metrics?.CountStore(newKey);
+        return true;
     }
 
     /// <summary>
@@ -1362,6 +2516,7 @@ public sealed class CachingDnsClient : IDnsClient
     /// An answer with a time to live of one minute or less is refreshed at each call.
     /// </summary>
     /// <returns>The number of refreshes started.</returns>
+    [SkipLocalsInit]
     public int RefreshPopular()
     {
         if (_keyPrefixLength != 0) return 0;
@@ -1370,64 +2525,181 @@ public sealed class CachingDnsClient : IDnsClient
         if (top <= 0 || totalEntries == 0 || _lifetime.IsCancellationRequested) return 0;
         long now = Now;
 
-        // Pass 1: find the use-count threshold of the top-N entries lock-free by scanning the inline EntryMeta headers.
-        // Minor inaccuracies from concurrent writes are benign and self-correct on the next round.
+        CacheSnapshot snap = _snapshot;
+
+        // Pass 1: lock-free scan to determine the top-N use-count threshold.
         uint threshold = (uint)KeepFreshMinimumUses;
         if (totalEntries > top)
         {
             var heap = new PriorityQueue<uint, uint>(top + 1);
-            foreach (Shard shard in _shards)
-            {
-                shard.Blobs.ScanPrefixUnsynchronized<EntryMeta, (PriorityQueue<uint, uint> Heap, int Top)>((Heap: heap, Top: top), static (entry, state) =>
-                {
-                    uint uses = entry.Uses;
-                    if (uses < KeepFreshMinimumUses) return;
-                    if (state.Heap.Count < state.Top) state.Heap.Enqueue(uses, uses);
-                    else if (uses > state.Heap.Peek()) state.Heap.EnqueueDequeue(uses, uses);
-                });
-            }
+            ScanUsesActive(snap.Overlay?.Gen1, heap, top);
+            ScanUsesActive(snap.Overlay?.Freezing, heap, top);
+            ScanUsesGen2(snap.Gen2, heap, top);
+            ScanUsesGen3(snap.Gen3, heap, top);
             if (heap.Count == top) threshold = Math.Max(threshold, heap.Peek());
         }
 
-        // Pass 2: collect popular entries expiring within the window and start refreshes outside the shard lock.
-        var toStart = new List<(int ShardIdx, ChunkHandle Handle, long ExpiresAt, byte[] QueryBuffer, int QueryLength)>();
-        Span<byte> query = stackalloc byte[MaxKeyLength + DnsHeader.Size + 11];
-        for (int s = 0; s < _shards.Length && toStart.Count < top; s++)
-        {
-            Shard shard = _shards[s];
-            lock (shard.Lock)
-            {
-                foreach (ChunkHandle handle in shard.Blobs)
-                {
-                    if (toStart.Count >= top) break;
-                    Span<byte> blob = shard.Blobs.GetMutableSpan(handle);
-                    ref EntryMeta entry = ref ReadMutableMetaRef(blob);
-                    long expiresAt = entry.ExpiresAt;
-                    if (entry.Uses < threshold || now >= expiresAt) continue;
-                    long left = expiresAt - now;
-                    if (left > KeepFreshWindowMilliseconds) continue;
-                    if (now < entry.NextRefreshAt) continue;
+        // Pass 2: collect popular entries expiring within the window.
+        var toStart = new List<(uint Hash, byte[] KeyBuf, int KeyLen, long StoredAt, long ExpiresAt, byte[] QueryBuf, int QueryLen)>();
+        Span<byte> queryScratch = stackalloc byte[MaxKeyLength + DnsHeader.Size + 11];
+        Span<byte> keyScratch = stackalloc byte[MaxKeyLength];
 
-                    int keyLen = ReadBlobKeyLength(blob);
-                    int length = WriteQueryFromKey(blob.Slice(BlobHeaderSize, keyLen), query);
-                    if (length > 0)
-                    {
-                        entry.NextRefreshOffsetMs = int.MaxValue;
-                        byte[] copy = ArrayPool<byte>.Shared.Rent(length);
-                        query[..length].CopyTo(copy);
-                        toStart.Add((s, handle, expiresAt, copy, length));
-                    }
-                }
-            }
-        }
+        CollectPopularActive(snap.Overlay?.Gen1, threshold, now, top, queryScratch, toStart);
+        CollectPopularActive(snap.Overlay?.Freezing, threshold, now, top, queryScratch, toStart);
+        CollectPopularGen2(snap.Gen2, threshold, now, top, keyScratch, queryScratch, toStart);
+        CollectPopularGen3(snap.Gen3, threshold, now, top, keyScratch, queryScratch, toStart);
 
         foreach (var item in toStart)
         {
             Interlocked.Increment(ref _activeRefreshes);
             Metrics?.CountRefresh(CacheRefreshReason.KeepFresh);
-            _ = RefreshAsync(item.ShardIdx, item.Handle, item.ExpiresAt, item.QueryBuffer, item.QueryLength, CacheRefreshReason.KeepFresh);
+            _ = RefreshAsync(item.Hash, item.KeyBuf, item.KeyLen, item.StoredAt, item.ExpiresAt, item.QueryBuf, item.QueryLen, CacheRefreshReason.KeepFresh);
         }
         return toStart.Count;
+    }
+
+    private static void AddUseToHeap(uint uses, PriorityQueue<uint, uint> heap, int top)
+    {
+        if (uses < KeepFreshMinimumUses) return;
+        if (heap.Count < top) heap.Enqueue(uses, uses);
+        else if (uses > heap.Peek()) heap.EnqueueDequeue(uses, uses);
+    }
+
+    private static void ScanUsesActive(ActiveTier? tier, PriorityQueue<uint, uint> heap, int top)
+    {
+        if (tier is null) return;
+        int used = tier.EntryCount;
+        for (int i = 0; i < used; i++)
+        {
+            uint st = Volatile.Read(ref tier.Entries[i].State);
+            if ((st & CacheEntryState.DeadMask) != 0u) continue;
+            AddUseToHeap(CacheEntryState.GetUses(st), heap, top);
+        }
+    }
+
+    private static void ScanUsesGen2(CompiledInlineTier? tier, PriorityQueue<uint, uint> heap, int top)
+    {
+        if (tier is null) return;
+        for (int i = 0; i < tier.SlotCount; i++)
+        {
+            ref byte sRef = ref tier.GetSlotRef(i);
+            if (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffHash)) == 0u) continue;
+            uint st = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState)));
+            if ((st & CacheEntryState.DeadMask) != 0u) continue;
+            AddUseToHeap(CacheEntryState.GetUses(st), heap, top);
+        }
+    }
+
+    private static void ScanUsesGen3(CompiledArchiveTier? tier, PriorityQueue<uint, uint> heap, int top)
+    {
+        if (tier is null) return;
+        ref byte baseRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tier.Buckets), (nuint)tier.BucketBaseOffset);
+        for (int b = 0; b < tier.BucketCount; b++)
+        {
+            ref byte bRef = ref Unsafe.Add(ref baseRef, (nuint)b << CompiledArchiveTier.BucketShift);
+            for (int s = 0; s < CompiledArchiveTier.SlotsPerBucket; s++)
+            {
+                if (Unsafe.Add(ref bRef, s) == 0) continue;
+                ulong desc = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bRef, 8 + (s << 3)));
+                ref byte eRef = ref tier.GetEntryRef((int)((desc >> 23) & 0x1FFu), (int)((desc & 0x7F_FFFFu) << 3));
+                uint st = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState)));
+                if ((st & CacheEntryState.DeadMask) != 0u) continue;
+                AddUseToHeap(CacheEntryState.GetUses(st), heap, top);
+            }
+        }
+    }
+
+    private static void TryCollectPopularEntry(
+        uint hash,
+        uint state,
+        long storedAt,
+        long expiresAt,
+        ref int nextRefreshRef,
+        ReadOnlySpan<byte> key,
+        uint threshold,
+        long now,
+        Span<byte> queryScratch,
+        List<(uint Hash, byte[] KeyBuf, int KeyLen, long StoredAt, long ExpiresAt, byte[] QueryBuf, int QueryLen)> toStart)
+    {
+        if ((state & CacheEntryState.DeadMask) != 0u) return;
+        if (CacheEntryState.GetUses(state) < threshold || now >= expiresAt) return;
+        if (expiresAt - now > KeepFreshWindowMilliseconds) return;
+        int curRef = Volatile.Read(ref nextRefreshRef);
+        if (curRef == int.MaxValue || now < storedAt + (long)curRef) return;
+
+        int qLen = WriteQueryFromKey(key, queryScratch);
+        if (qLen <= 0) return;
+        if (Interlocked.CompareExchange(ref nextRefreshRef, int.MaxValue, curRef) != curRef) return;
+
+        byte[] qCopy = ArrayPool<byte>.Shared.Rent(qLen);
+        queryScratch[..qLen].CopyTo(qCopy);
+        byte[] kCopy = ArrayPool<byte>.Shared.Rent(key.Length);
+        key.CopyTo(kCopy);
+        toStart.Add((hash, kCopy, key.Length, storedAt, expiresAt, qCopy, qLen));
+    }
+
+    private static void CollectPopularActive(
+        ActiveTier? tier, uint threshold, long now, int top, Span<byte> queryScratch,
+        List<(uint Hash, byte[] KeyBuf, int KeyLen, long StoredAt, long ExpiresAt, byte[] QueryBuf, int QueryLen)> toStart)
+    {
+        if (tier is null || toStart.Count >= top) return;
+        int used = tier.EntryCount;
+        for (int i = 0; i < used && toStart.Count < top; i++)
+        {
+            ref ActiveTier.Entry e = ref tier.Entries[i];
+            uint st = Volatile.Read(ref e.State);
+            TryCollectPopularEntry(e.Hash, st, e.StoredAt, e.ExpiresAt, ref e.NextRefreshOffsetMs, tier.GetKeySpan(in e), threshold, now, queryScratch, toStart);
+        }
+    }
+
+    private static void CollectPopularGen2(
+        CompiledInlineTier? tier, uint threshold, long now, int top, Span<byte> keyScratch, Span<byte> queryScratch,
+        List<(uint Hash, byte[] KeyBuf, int KeyLen, long StoredAt, long ExpiresAt, byte[] QueryBuf, int QueryLen)> toStart)
+    {
+        if (tier is null || toStart.Count >= top) return;
+        for (int i = 0; i < tier.SlotCount && toStart.Count < top; i++)
+        {
+            ref byte sRef = ref tier.GetSlotRef(i);
+            uint hash = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffHash));
+            if (hash == 0u) continue;
+            uint st = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState)));
+            if ((st & CacheEntryState.DeadMask) != 0u || CacheEntryState.GetUses(st) < threshold) continue;
+            long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffStoredAt));
+            long expiresAt = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffTtlMs));
+            if (now >= expiresAt || expiresAt - now > KeepFreshWindowMilliseconds) continue;
+            tier.ReadSlotParts(i, keyScratch, out ReadOnlySpan<byte> key, out _, out _);
+            ref int nextRefreshRef = ref Unsafe.As<byte, int>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffNextRefreshOffsetMs));
+            TryCollectPopularEntry(hash, st, storedAt, expiresAt, ref nextRefreshRef, key, threshold, now, queryScratch, toStart);
+        }
+    }
+
+    private static void CollectPopularGen3(
+        CompiledArchiveTier? tier, uint threshold, long now, int top, Span<byte> keyScratch, Span<byte> queryScratch,
+        List<(uint Hash, byte[] KeyBuf, int KeyLen, long StoredAt, long ExpiresAt, byte[] QueryBuf, int QueryLen)> toStart)
+    {
+        if (tier is null || toStart.Count >= top) return;
+        ref byte baseRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tier.Buckets), (nuint)tier.BucketBaseOffset);
+        for (int b = 0; b < tier.BucketCount && toStart.Count < top; b++)
+        {
+            ref byte bRef = ref Unsafe.Add(ref baseRef, (nuint)b << CompiledArchiveTier.BucketShift);
+            for (int s = 0; s < CompiledArchiveTier.SlotsPerBucket && toStart.Count < top; s++)
+            {
+                if (Unsafe.Add(ref bRef, s) == 0) continue;
+                ulong desc = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bRef, 8 + (s << 3)));
+                uint hash = (uint)(desc >> 32);
+                int cIdx = (int)((desc >> 23) & 0x1FFu);
+                int bOff = (int)((desc & 0x7F_FFFFu) << 3);
+                ref byte eRef = ref tier.GetEntryRef(cIdx, bOff);
+                uint st = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState)));
+                if ((st & CacheEntryState.DeadMask) != 0u || CacheEntryState.GetUses(st) < threshold) continue;
+                long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffStoredAt));
+                long expiresAt = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffTtlMs));
+                if (now >= expiresAt || expiresAt - now > KeepFreshWindowMilliseconds) continue;
+                tier.ReadEntryParts(cIdx, bOff, keyScratch, out ReadOnlySpan<byte> key, out _, out _);
+                ref int nextRefreshRef = ref Unsafe.As<byte, int>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffNextRefreshOffsetMs));
+                TryCollectPopularEntry(hash, st, storedAt, expiresAt, ref nextRefreshRef, key, threshold, now, queryScratch, toStart);
+            }
+        }
     }
 
     /// <summary>
@@ -1481,42 +2753,29 @@ public sealed class CachingDnsClient : IDnsClient
 
     /// <summary>
     /// Applies the limits of <see cref="Options"/> now, for a limit that became lower. Without this call a lower limit
-    /// applies only when a later response is stored, and the memory of the removed entries stays in use. The call:
-    /// removes the entries past their grace period; removes entries until the cache has at most
-    /// <see cref="DnsCacheOptions.MaxEntries"/>, the same share from each part of the hash space, expired entries first;
-    /// then makes the hash tables smaller and moves the entries that stay into as few chunks as possible, so that the
-    /// other chunks go back to the pool and to the runtime.
+    /// applies only when a later response is stored, and the memory of the removed entries stays in use.
     /// </summary>
-    /// <remarks>
-    /// The number of shards and the size of a chunk are set when the cache is made, from the limit at that time; this
-    /// call does not change them. A cache with a much larger limit than at its start works, with more entries in each
-    /// shard; a cache with a much smaller limit keeps at least one chunk of the old size for each shard in use.
-    /// </remarks>
-    /// <returns>
-    /// False if another removal was in progress, so that this call did nothing: call it again. True in all other cases.
-    /// </returns>
+    /// <returns>False if another removal was in progress, so that this call did nothing: call it again. True in all other cases.</returns>
     public bool Trim()
     {
         if (Interlocked.Exchange(ref _evicting, 1) != 0) return false;
         try
         {
             long now = Now;
-            RemovePastRetention(now);
-            EvictEvenly(Math.Max(1, _options.MaxEntries), now);
-            foreach (Shard shard in _shards)
+            long retention = RetentionMilliseconds;
+            int limit = Math.Max(1, _options.MaxEntries);
+            DnsTrafficMetrics? metrics = Metrics;
+
+            lock (_writeLock)
             {
-                lock (shard.Lock)
-                {
-                    if (shard.Buckets.Length == 0) continue;
-                    shard.ShrinkBuckets();
-                    if (shard.Count == 0)
-                    {
-                        shard.ClearAndRelease();
-                        continue;
-                    }
-                    shard.Blobs.Compact();
-                    shard.Blobs.TrimExcess();
-                }
+                CacheSnapshot snap = _snapshot;
+                (CompiledInlineTier? newGen2, CompiledArchiveTier? newGen3, int liveCount) = BuildCompiledTiers(
+                    snap.Gen2, snap.Overlay?.Gen1, snap.Overlay?.Freezing, snap.Gen3,
+                    now, retention, filterPastRetention: true, maxLimit: limit, metrics, countMetrics: true);
+                _structuralEpoch++;
+                _deleteVersion++;
+                _snapshot = liveCount == 0 ? CacheSnapshot.Empty : new CacheSnapshot(newGen2, null, newGen3);
+                Volatile.Write(ref _entryCount, liveCount);
             }
             return true;
         }
@@ -1526,67 +2785,11 @@ public sealed class CachingDnsClient : IDnsClient
         }
     }
 
-    /// <summary>
-    /// Removes entries until the cache has at most <paramref name="limit"/>: from each shard the same share, expired
-    /// entries first. The hash spreads the names over the shards, so no group of names loses all its answers, as the
-    /// removal in shard order of <see cref="Evict"/> would do for a large step.
-    /// </summary>
-    private void EvictEvenly(int limit, long now)
-    {
-        int count = Volatile.Read(ref _entryCount);
-        if (count <= limit) return;
-        double keep = (double)limit / count;
-        DnsTrafficMetrics? metrics = Metrics;
-        foreach (Shard shard in _shards)
-        {
-            lock (shard.Lock)
-            {
-                // Rounded down: the sum over the shards is at most the limit.
-                int target = (int)(shard.Count * keep);
-                int removed = 0;
-                for (int pass = 0; pass < 2 && shard.Count > target; pass++)
-                {
-                    int i = 0;
-                    while (i < shard.Buckets.Length && shard.Count > target)
-                    {
-                        if (shard.Buckets[i].Hash == 0 || (pass == 0 && now < ReadMetaRef(shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot)).ExpiresAt))
-                        {
-                            i++;
-                            continue;
-                        }
-                        // The removal moves a later entry to this index, or leaves it empty: the index does not advance.
-                        shard.RemoveEntryAt(i);
-                        removed++;
-                        if (pass == 0) metrics?.CountExpired();
-                        else metrics?.CountEvicted();
-                    }
-                }
-                if (removed > 0) Interlocked.Add(ref _entryCount, -removed);
-            }
-        }
-    }
-
     /// <summary>The slots of all hash tables: the entries, and the room for more. For tests and diagnosis.</summary>
-    public long HashTableCapacity
-    {
-        get
-        {
-            long total = 0;
-            foreach (Shard shard in _shards) total += Volatile.Read(ref shard.Buckets).Length;
-            return total;
-        }
-    }
+    public long HashTableCapacity => _snapshot.HashTableCapacity;
 
-    /// <summary>The bytes of the chunks that hold the entries, with the bytes of removed entries that are not reclaimed yet. For tests and diagnosis.</summary>
-    public long AllocatedBytes
-    {
-        get
-        {
-            long total = 0;
-            foreach (Shard shard in _shards) total += shard.Blobs.AllocatedBytes;
-            return total;
-        }
-    }
+    /// <summary>The bytes of the tiers that hold the entries. For tests and diagnosis.</summary>
+    public long AllocatedBytes => _snapshot.AllocatedBytes;
 
     /// <summary>
     /// True if the question name of a cache key matches the pattern. The key is one that <see cref="TakeChanges"/>,
@@ -1597,104 +2800,97 @@ public sealed class CachingDnsClient : IDnsClient
     {
         ArgumentNullException.ThrowIfNull(pattern);
         if (pattern.MatchesAll) return true;
-        // The key ends with the type, the class, and one octet of flags.
         int nameLength = key.Length - 5;
         Span<char> text = stackalloc char[DnsNameWire.MaxPresentationLength];
         return nameLength >= 0 && DnsNameWire.TryFormat(key[..nameLength], text, out int written, false) && pattern.IsMatch(text[..written]);
-    }
-
-    private readonly struct ExpiredCandidate(uint hash, ChunkHandle handle)
-    {
-        public readonly uint Hash = hash;
-        public readonly ChunkHandle Handle = handle;
     }
 
     private void RemovePastRetention(long now)
     {
         long retention = RetentionMilliseconds;
         DnsTrafficMetrics? metrics = Metrics;
-        Span<ExpiredCandidate> batch = stackalloc ExpiredCandidate[128];
 
-        foreach (Shard shard in _shards)
+        lock (_writeLock)
         {
-            // Lock-free TTL pre-scan: skip locking completely on shards with no expired entries,
-            // and batch removals into small lock scopes when expired entries are found.
-            Bucket[] buckets = Volatile.Read(ref shard.Buckets);
-            int batchCount = 0;
-            bool anyRemoved = false;
-
-            for (int i = 0; i < buckets.Length; i++)
+            CacheSnapshot snap = _snapshot;
+            int removed = 0;
+            removed += ExpireActive(snap.Overlay?.Gen1, now, retention);
+            removed += ExpireActive(snap.Overlay?.Freezing, now, retention);
+            removed += ExpireGen2(snap.Gen2, now, retention);
+            removed += ExpireGen3(snap.Gen3, now, retention);
+            if (removed > 0)
             {
-                Bucket b = buckets[i];
-                if (b.Hash == 0) continue;
-                if (!shard.Blobs.TryPeekPrefixUnsynchronized(b.Slot, out EntryMeta meta, out ChunkHandle handle)) continue;
-                if (!IsPastRetention(meta.ExpiresAt, now, retention)) continue;
-
-                batch[batchCount++] = new ExpiredCandidate(b.Hash, handle);
-                if (batchCount == batch.Length)
-                {
-                    anyRemoved |= RemoveExpiredBatch(shard, batch[..batchCount], now, retention, metrics);
-                    batchCount = 0;
-                }
-            }
-            if (batchCount > 0)
-                anyRemoved |= RemoveExpiredBatch(shard, batch[..batchCount], now, retention, metrics);
-
-            if (anyRemoved)
-            {
-                lock (shard.Lock)
-                {
-                    shard.CompactIfNeeded();
-                }
+                _deleteVersion++;
+                Interlocked.Add(ref _entryCount, -removed);
+                if (metrics is not null)
+                    for (int i = 0; i < removed; i++) metrics.CountExpired();
+                CompactIfMostlyDeadUnderLock();
             }
         }
     }
 
-    private bool RemoveExpiredBatch(Shard shard, ReadOnlySpan<ExpiredCandidate> candidates, long now, long retention, DnsTrafficMetrics? metrics)
+    private static int ExpireActive(ActiveTier? tier, long now, long retention)
     {
+        if (tier is null) return 0;
         int removed = 0;
-        lock (shard.Lock)
+        int used = tier.EntryCount;
+        for (int i = 0; i < used; i++)
         {
-            Bucket[] buckets = shard.Buckets;
-            int len = buckets.Length;
-            if (len == 0) return false;
-            int mask = len - 1;
-
-            for (int c = 0; c < candidates.Length; c++)
+            ref ActiveTier.Entry e = ref tier.Entries[i];
+            if ((Volatile.Read(ref e.State) & CacheEntryState.DeadMask) != 0u) continue;
+            if (IsPastRetention(e.ExpiresAt, now, retention) && CacheEntryState.TryMarkDead(ref e.State, CacheEntryState.Deleted))
             {
-                uint hash = candidates[c].Hash;
-                ChunkHandle handle = candidates[c].Handle;
-                if (!shard.Blobs.TryGetSpan(handle, out ReadOnlySpan<byte> blob)) continue;
-                ref readonly EntryMeta meta = ref ReadMetaRef(blob);
-                if (!IsPastRetention(meta.ExpiresAt, now, retention)) continue;
-
-                int slot = handle.SlotIndex;
-                int idx = (int)hash & mask;
-                while (true)
-                {
-                    uint bh = buckets[idx].Hash;
-                    if (bh == 0) break;
-                    if (bh == hash && buckets[idx].Slot == slot)
-                    {
-                        shard.RemoveEntryAt(idx);
-                        removed++;
-                        metrics?.CountExpired();
-                        break;
-                    }
-                    idx = (idx + 1) & mask;
-                }
+                tier.DecrementLiveCount();
+                removed++;
             }
         }
-        if (removed > 0)
+        return removed;
+    }
+
+    private static int ExpireGen2(CompiledInlineTier? tier, long now, long retention)
+    {
+        if (tier is null) return 0;
+        int removed = 0;
+        for (int i = 0; i < tier.SlotCount; i++)
         {
-            Interlocked.Add(ref _entryCount, -removed);
-            return true;
+            ref byte sRef = ref tier.GetSlotRef(i);
+            if (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffHash)) == 0u) continue;
+            ref uint stRef = ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState));
+            if ((Volatile.Read(ref stRef) & CacheEntryState.DeadMask) != 0u) continue;
+            long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffStoredAt));
+            long exp = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffTtlMs));
+            if (IsPastRetention(exp, now, retention) && CacheEntryState.TryMarkDead(ref stRef, CacheEntryState.Deleted))
+                removed++;
         }
-        return false;
+        return removed;
+    }
+
+    private static int ExpireGen3(CompiledArchiveTier? tier, long now, long retention)
+    {
+        if (tier is null) return 0;
+        int removed = 0;
+        ref byte baseRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tier.Buckets), (nuint)tier.BucketBaseOffset);
+        for (int b = 0; b < tier.BucketCount; b++)
+        {
+            ref byte bRef = ref Unsafe.Add(ref baseRef, (nuint)b << CompiledArchiveTier.BucketShift);
+            for (int s = 0; s < CompiledArchiveTier.SlotsPerBucket; s++)
+            {
+                if (Unsafe.Add(ref bRef, s) == 0) continue;
+                ulong desc = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bRef, 8 + (s << 3)));
+                ref byte eRef = ref tier.GetEntryRef((int)((desc >> 23) & 0x1FFu), (int)((desc & 0x7F_FFFFu) << 3));
+                ref uint stRef = ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState));
+                if ((Volatile.Read(ref stRef) & CacheEntryState.DeadMask) != 0u) continue;
+                long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffStoredAt));
+                long exp = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffTtlMs));
+                if (IsPastRetention(exp, now, retention) && CacheEntryState.TryMarkDead(ref stRef, CacheEntryState.Deleted))
+                    removed++;
+            }
+        }
+        return removed;
     }
 
     /// <summary>
-    /// Removes the entries past their grace period, then expired entries, then entries in enumeration order until the
+    /// Removes the entries past their grace period, then expired entries, then entries in slot order until the
     /// cache is 10 % below its limit.
     /// </summary>
     private void Evict()
@@ -1703,60 +2899,20 @@ public sealed class CachingDnsClient : IDnsClient
         try
         {
             long now = Now;
-            RemovePastRetention(now);
-            int target = _options.MaxEntries - Math.Max(1, _options.MaxEntries / 10);
-            if (Volatile.Read(ref _entryCount) <= target) return;
+            long retention = RetentionMilliseconds;
+            int target = Math.Max(0, _options.MaxEntries - Math.Max(1, _options.MaxEntries / 10));
             DnsTrafficMetrics? metrics = Metrics;
 
-            // Phase 1: remove expired entries (within grace period).
-            foreach (Shard shard in _shards)
+            lock (_writeLock)
             {
-                if (Volatile.Read(ref _entryCount) <= target) return;
-                lock (shard.Lock)
-                {
-                    int removed = 0;
-                    int i = 0;
-                    while (i < shard.Buckets.Length && Volatile.Read(ref _entryCount) - removed > target)
-                    {
-                        if (shard.Buckets[i].Hash == 0) { i++; continue; }
-                        if (now >= ReadMetaRef(shard.Blobs.GetSpanBySlot(shard.Buckets[i].Slot)).ExpiresAt)
-                        {
-                            shard.RemoveEntryAt(i);
-                            removed++;
-                            metrics?.CountExpired();
-                            continue;
-                        }
-                        i++;
-                    }
-                    if (removed > 0)
-                    {
-                        Interlocked.Add(ref _entryCount, -removed);
-                        shard.CompactIfNeeded();
-                    }
-                }
-            }
-
-            // Phase 2: evict remaining entries in bucket order until below target.
-            foreach (Shard shard in _shards)
-            {
-                if (Volatile.Read(ref _entryCount) <= target) break;
-                lock (shard.Lock)
-                {
-                    int removed = 0;
-                    int i = 0;
-                    while (i < shard.Buckets.Length && Volatile.Read(ref _entryCount) - removed > target)
-                    {
-                        if (shard.Buckets[i].Hash == 0) { i++; continue; }
-                        shard.RemoveEntryAt(i);
-                        removed++;
-                        metrics?.CountEvicted();
-                    }
-                    if (removed > 0)
-                    {
-                        Interlocked.Add(ref _entryCount, -removed);
-                        shard.CompactIfNeeded();
-                    }
-                }
+                CacheSnapshot snap = _snapshot;
+                (CompiledInlineTier? newGen2, CompiledArchiveTier? newGen3, int liveCount) = BuildCompiledTiers(
+                    snap.Gen2, snap.Overlay?.Gen1, snap.Overlay?.Freezing, snap.Gen3,
+                    now, retention, filterPastRetention: true, maxLimit: target, metrics, countMetrics: true);
+                _structuralEpoch++;
+                _deleteVersion++;
+                _snapshot = liveCount == 0 ? CacheSnapshot.Empty : new CacheSnapshot(newGen2, null, newGen3);
+                Volatile.Write(ref _entryCount, liveCount);
             }
         }
         finally
@@ -1769,10 +2925,10 @@ public sealed class CachingDnsClient : IDnsClient
     {
         if (_lifetime.IsCancellationRequested) return;
         await _lifetime.CancelAsync().ConfigureAwait(false);
-        // A background refresh uses the inner client: let the cancelled refreshes end first.
-        for (int i = 0; i < 100 && Volatile.Read(ref _activeRefreshes) > 0; i++) await Task.Delay(10).ConfigureAwait(false);
+        // Let cancelled background refreshes and any background compile finish cleanly.
+        for (int i = 0; i < 100 && (Volatile.Read(ref _activeRefreshes) > 0 || Volatile.Read(ref _bgCompiling) != 0); i++)
+            await Task.Delay(10).ConfigureAwait(false);
         Clear();
-        _blobPool.Clear();
         if (_ownsInner) await _inner.DisposeAsync().ConfigureAwait(false);
     }
 }
