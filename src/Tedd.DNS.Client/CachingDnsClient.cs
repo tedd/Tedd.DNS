@@ -1783,6 +1783,7 @@ public sealed class CachingDnsClient : IDnsClient
     /// </summary>
     /// <returns>The response length, or 0 for a miss.</returns>
     [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public unsafe int TryGetCached(ReadOnlySpan<byte> query, Span<byte> responseBuffer)
     {
         CompiledInlineTier? gen2 = _fastGen2;
@@ -1997,7 +1998,7 @@ public sealed class CachingDnsClient : IDnsClient
     }
 
     /// <summary>Probes the full Gen 2 table directly after an L0 hot-tier miss using the already-computed hash.</summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private int ProbeFallbackGen2WithHash(CompiledInlineTier gen2, uint hash, uint expectedFast, ReadOnlySpan<byte> query, Span<byte> responseBuffer)
     {
         int qLen = query.Length;
@@ -2091,7 +2092,7 @@ public sealed class CachingDnsClient : IDnsClient
     }
 
     [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private int TryGetCachedSlowDispatch(ReadOnlySpan<byte> query, Span<byte> responseBuffer)
     {
         if (_metrics is { } metrics)
@@ -2100,7 +2101,7 @@ public sealed class CachingDnsClient : IDnsClient
     }
 
     [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private unsafe int TryGetCachedWithMetrics(DnsTrafficMetrics metrics, ReadOnlySpan<byte> query, Span<byte> responseBuffer)
     {
         long start = DnsTrafficMetrics.SampleLookup() ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
