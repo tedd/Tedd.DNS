@@ -321,6 +321,7 @@ public sealed class CachingDnsClient : IDnsClient
     private readonly DnsCacheOptions _options;
     private readonly TimeProvider _time;
     private readonly long _timestampFrequency;
+    private readonly bool _useSystemClock;
     private readonly int _keyPrefixLength;
     private readonly ByteChunkPool _blobPool;
     private readonly Shard[] _shards;
@@ -358,6 +359,7 @@ public sealed class CachingDnsClient : IDnsClient
         _ownsInner = ownsInner;
         _time = timeProvider ?? TimeProvider.System;
         _timestampFrequency = _time.TimestampFrequency;
+        _useSystemClock = timeProvider is null || ReferenceEquals(timeProvider, TimeProvider.System);
         _keyPrefixLength = keyPrefixLength;
 
         int maxEntries = Math.Max(1, _options.MaxEntries);
@@ -864,13 +866,16 @@ public sealed class CachingDnsClient : IDnsClient
     private long Now
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get
-        {
-            long timestamp = _time.GetTimestamp();
-            long frequency = _timestampFrequency;
-            if (frequency == 10_000_000L) return timestamp / 10_000L;
-            return timestamp / frequency * 1000 + timestamp % frequency * 1000 / frequency;
-        }
+        get => _useSystemClock ? Environment.TickCount64 : GetCustomNowMs();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long GetCustomNowMs()
+    {
+        long timestamp = _time.GetTimestamp();
+        long frequency = _timestampFrequency;
+        if (frequency == 10_000_000L) return timestamp / 10_000L;
+        return timestamp / frequency * 1000 + timestamp % frequency * 1000 / frequency;
     }
 
     /// <summary>Seconds to milliseconds, with negative values as 0 and no overflow.</summary>

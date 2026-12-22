@@ -215,8 +215,9 @@ public sealed class DnsTrafficMetrics
 
     private LatencyRecorder _upstream = new(), _lookup = new();
     private long _upstreamFailures, _staleAnswers, _inserted, _replaced, _expired, _evicted;
-    // Each cache lookup counts: one counter for each processor, so that lookups on many cores do not share a cache line.
+    // Each cache lookup counts: one exclusive padded slot per thread (monotonic cumulative read -> delta on TakeInterval).
     private readonly StripedCounter _lookups = new(), _hits = new();
+    private long _lastLookups, _lastHits;
     private readonly long[] _refreshes = new long[4], _saved = new long[4];
     private readonly ConcurrentDictionary<string, ServerState> _servers = new(StringComparer.Ordinal);
 
@@ -263,8 +264,12 @@ public sealed class DnsTrafficMetrics
         LatencyRecorder upstream = Interlocked.Exchange(ref _upstream, new LatencyRecorder());
         LatencyRecorder lookup = Interlocked.Exchange(ref _lookup, new LatencyRecorder());
         UpstreamServerSnapshot[] servers = TakeServerSnapshots();
+        long totalLookups = _lookups.Read();
+        long prevLookups = Interlocked.Exchange(ref _lastLookups, totalLookups);
+        long totalHits = _hits.Read();
+        long prevHits = Interlocked.Exchange(ref _lastHits, totalHits);
         return new DnsTrafficInterval(upstream.ToSnapshot(), lookup.ToSnapshot(),
-            Interlocked.Exchange(ref _upstreamFailures, 0), _lookups.Exchange(), _hits.Exchange(),
+            Interlocked.Exchange(ref _upstreamFailures, 0), Math.Max(0, totalLookups - prevLookups), Math.Max(0, totalHits - prevHits),
             Interlocked.Exchange(ref _staleAnswers, 0), Interlocked.Exchange(ref _inserted, 0), Interlocked.Exchange(ref _replaced, 0),
             Interlocked.Exchange(ref _expired, 0), Interlocked.Exchange(ref _evicted, 0),
             new CacheFeatureCounts(Interlocked.Exchange(ref _refreshes[1], 0), Interlocked.Exchange(ref _refreshes[2], 0), Interlocked.Exchange(ref _refreshes[3], 0)),
