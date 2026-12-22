@@ -99,12 +99,46 @@ public sealed class UserScope
 /// <summary>
 /// The recent query log in memory. The service reads the log blocks that the DNS servers store through the storage
 /// module, decodes them, and keeps the newest records (configuration "Ui:QueryLogRecords", default 200 000) for the
-/// dashboard and the query log page.
+/// query log page and top-domain lists, plus a 24-hour per-minute rollup so the dashboard timeline and totals always
+/// cover the full 24 hours even when more than <see cref="Capacity"/> queries arrive in a day.
 /// </summary>
 public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfiguration configuration, ILogger<QueryLogIndex> logger, StorageStatus? storage = null) : BackgroundService
 {
     // A batch that another server wrote with a clock that is behind ours can appear with an older time, so each read goes back this far.
     private const long OverlapMilliseconds = 60_000;
+    // 25 hours of 1-minute buckets so a 24-hour dashboard window never wraps onto itself.
+    private const int RollupMinutes = 25 * 60;
+    // Caps per-minute client maps so a spoofed-IP flood cannot exhaust memory.
+    private const int MaxRollupClientsPerMinute = 2_048;
+
+    [InlineArray(16)]
+    private struct StatusCounts64
+    {
+        private long _e0;
+    }
+
+    [InlineArray(16)]
+    private struct StatusCounts32
+    {
+        private uint _e0;
+    }
+
+    private struct ClientMinute
+    {
+        public long Total;
+        public long ElapsedUnits;
+        public StatusCounts32 Status;
+    }
+
+    private struct MinuteSlot
+    {
+        public long Minute;
+        public long Total;
+        public long ElapsedUnits;
+        public StatusCounts64 Status;
+        public Dictionary<DnsRecordType, long>? Types;
+        public Dictionary<NetAddress, ClientMinute>? Clients;
+    }
 
     /// <summary>
     /// Unmanaged ring-buffer entry (zero GC references). The domain text is interned in <see cref="DomainTable"/>
@@ -296,6 +330,8 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
     private readonly Queue<(string Key, long WrittenAt)> _recentOrder = new();
     private readonly List<RingEntry> _pending = [];
     private RingEntry[] _ring = [];
+    private MinuteSlot[] _rollup = [];
+    private long _newestRollupMinute = -1;
     private int _start, _count;
     private long _sequence;
     private long _lastWrittenAt;
@@ -364,6 +400,7 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
 
             // The first read takes the last 24 hours; later reads continue after the newest block.
             long after = _loaded ? _lastWrittenAt - OverlapMilliseconds : DateTimeOffset.UtcNow.AddHours(-24).ToUnixTimeMilliseconds();
+            int added = 0;
             await foreach (QueryLogBatch batch in io.ReadQueryLogAsync(after, cancellationToken))
             {
                 lock (_lock)
@@ -378,10 +415,11 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
                         _recentKeys.Remove(oldest.Key);
                         _recentOrder.Dequeue();
                     }
+                    // Flush periodically during large initial loads so pending records and interned domains stay bounded.
+                    if (_pending.Count >= 65_536) added += Commit();
                 }
             }
-            int added;
-            lock (_lock) added = Commit();
+            lock (_lock) added += Commit();
             _loaded = true;
             if (added > 0) Updated?.Invoke();
         }
@@ -406,8 +444,63 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
             if (Ascii.FromUtf16(text, utf8Buffer, out utf8Len) != OperationStatus.Done)
                 utf8Len = Encoding.UTF8.GetBytes(text, utf8Buffer);
             Utf8StringHandle domain = domains.Acquire(utf8Buffer[..utf8Len]);
+            RecordToRollup(record.UnixSeconds, record.Source, record.QuestionType, record.Status, record.ElapsedUnits);
             _pending.Add(new RingEntry(++_sequence, record.UnixSeconds, record.Source, record.QuestionType, record.Status, record.Protocol, record.ElapsedUnits,
                 record.ResponseCode, domain, record.Milliseconds));
+        }
+    }
+
+    /// <summary>Adds one decoded record to the 25-hour per-minute rollup. The caller holds <see cref="_lock"/>.</summary>
+    private void RecordToRollup(uint unixSeconds, NetAddress client, DnsRecordType type, DnsQueryStatus status, ushort elapsedUnits)
+    {
+        long minute = unixSeconds / 60L;
+        if (_rollup.Length == 0)
+        {
+            _rollup = new MinuteSlot[RollupMinutes];
+            for (int i = 0; i < _rollup.Length; i++) _rollup[i].Minute = -1;
+            _newestRollupMinute = minute;
+        }
+        else if (minute > _newestRollupMinute)
+        {
+            _newestRollupMinute = minute;
+        }
+        else if (minute <= _newestRollupMinute - RollupMinutes)
+        {
+            return;
+        }
+
+        ref MinuteSlot slot = ref _rollup[(int)(minute % RollupMinutes)];
+        if (slot.Minute != minute)
+        {
+            slot.Minute = minute;
+            slot.Total = 0;
+            slot.ElapsedUnits = 0;
+            slot.Status = default;
+            slot.Types?.Clear();
+            slot.Clients?.Clear();
+        }
+
+        int statusIndex = (int)status & 15;
+        slot.Total++;
+        slot.ElapsedUnits += elapsedUnits;
+        slot.Status[statusIndex]++;
+
+        slot.Types ??= new Dictionary<DnsRecordType, long>(8);
+        CollectionsMarshal.GetValueRefOrAddDefault(slot.Types, type, out _)++;
+
+        slot.Clients ??= new Dictionary<NetAddress, ClientMinute>(16);
+        ref ClientMinute cm = ref CollectionsMarshal.GetValueRefOrNullRef(slot.Clients, client);
+        if (!Unsafe.IsNullRef(ref cm))
+        {
+            cm.Total++;
+            cm.ElapsedUnits += elapsedUnits;
+            cm.Status[statusIndex]++;
+        }
+        else if (slot.Clients.Count < MaxRollupClientsPerMinute)
+        {
+            ClientMinute created = new() { Total = 1, ElapsedUnits = elapsedUnits };
+            created.Status[statusIndex] = 1;
+            slot.Clients.Add(client, created);
         }
     }
 
@@ -611,9 +704,9 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
         long bucketSeconds = bucketMinutes * 60L;
         long first = (now - hours * 3600L) / bucketSeconds * bucketSeconds + bucketSeconds;
         int bucketCount = (int)((now - first) / bucketSeconds) + 1;
-        var permitted = new int[bucketCount];
-        var blocked = new int[bucketCount];
-        var cached = new int[bucketCount];
+        var permitted = new long[bucketCount];
+        var blocked = new long[bucketCount];
+        var cached = new long[bucketCount];
         int domainHint = Math.Clamp(_domains?.Count ?? 64, 64, _capacity);
         var domains = new Dictionary<Utf8StringHandle, (long Permitted, long Blocked)>(domainHint);
         var clients = new Dictionary<NetAddress, long>(64);
@@ -625,24 +718,96 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
 
         lock (_lock)
         {
-            for (int i = _count - 1; i >= 0; i--)
+            long firstMinute = first / 60L;
+            long nowMinute = now / 60L;
+            bool useRollup = hours <= 24 && bucketMinutes >= 1 && _rollup.Length > 0 && firstMinute > _newestRollupMinute - RollupMinutes;
+
+            if (useRollup)
             {
-                ref readonly RingEntry entry = ref _ring[(_start + i) % _capacity];
-                // The ring is in arrival order, which is close to time order: older blocks from another server can still follow.
-                if (entry.UnixSeconds < first || !scope.CanSee(entry.Client)) continue;
-                int bucket = (int)Math.Min((entry.UnixSeconds - first) / bucketSeconds, bucketCount - 1);
-                total++;
-                elapsed += entry.ElapsedUnits;
-                status[(int)entry.Status & 15]++;
-                bool isBlocked = entry.IsBlocked;
-                if (isBlocked) blocked[bucket]++;
-                else if (entry.Status == DnsQueryStatus.Cached) cached[bucket]++;
-                else permitted[bucket]++;
-                ref (long Permitted, long Blocked) counts = ref CollectionsMarshal.GetValueRefOrAddDefault(domains, entry.Domain, out _);
-                if (isBlocked) counts.Blocked++;
-                else counts.Permitted++;
-                CollectionsMarshal.GetValueRefOrAddDefault(clients, entry.Client, out _)++;
-                CollectionsMarshal.GetValueRefOrAddDefault(types, entry.Type, out _)++;
+                long lastMinute = Math.Min(Math.Max(nowMinute, _newestRollupMinute), firstMinute + RollupMinutes - 1);
+                for (long m = firstMinute; m <= lastMinute; m++)
+                {
+                    ref MinuteSlot slot = ref _rollup[(int)(m % RollupMinutes)];
+                    if (slot.Minute != m || slot.Total == 0) continue;
+                    int bucket = (int)Math.Min((m - firstMinute) / bucketMinutes, bucketCount - 1);
+
+                    if (!scope.IsRestricted)
+                    {
+                        total += slot.Total;
+                        elapsed += slot.ElapsedUnits;
+                        for (int s = 0; s < 16; s++) status[s] += slot.Status[s];
+                        long slotBlocked = slot.Status[(int)DnsQueryStatus.BlockedList]
+                            + slot.Status[(int)DnsQueryStatus.BlockedExact]
+                            + slot.Status[(int)DnsQueryStatus.BlockedRegex];
+                        long slotCached = slot.Status[(int)DnsQueryStatus.Cached];
+                        blocked[bucket] += slotBlocked;
+                        cached[bucket] += slotCached;
+                        permitted[bucket] += slot.Total - slotBlocked - slotCached;
+                        if (slot.Types is not null)
+                        {
+                            foreach (KeyValuePair<DnsRecordType, long> kv in slot.Types)
+                                CollectionsMarshal.GetValueRefOrAddDefault(types, kv.Key, out _) += kv.Value;
+                        }
+                        if (slot.Clients is not null)
+                        {
+                            foreach (KeyValuePair<NetAddress, ClientMinute> kv in slot.Clients)
+                                CollectionsMarshal.GetValueRefOrAddDefault(clients, kv.Key, out _) += kv.Value.Total;
+                        }
+                    }
+                    else if (slot.Clients is not null)
+                    {
+                        foreach (KeyValuePair<NetAddress, ClientMinute> kv in slot.Clients)
+                        {
+                            if (!scope.CanSee(kv.Key)) continue;
+                            ClientMinute cm = kv.Value;
+                            total += cm.Total;
+                            elapsed += cm.ElapsedUnits;
+                            for (int s = 0; s < 16; s++) status[s] += cm.Status[s];
+                            long cmBlocked = (long)cm.Status[(int)DnsQueryStatus.BlockedList]
+                                + cm.Status[(int)DnsQueryStatus.BlockedExact]
+                                + cm.Status[(int)DnsQueryStatus.BlockedRegex];
+                            long cmCached = cm.Status[(int)DnsQueryStatus.Cached];
+                            blocked[bucket] += cmBlocked;
+                            cached[bucket] += cmCached;
+                            permitted[bucket] += cm.Total - cmBlocked - cmCached;
+                            CollectionsMarshal.GetValueRefOrAddDefault(clients, kv.Key, out _) += cm.Total;
+                        }
+                    }
+                }
+
+                // Top domains (and query types for restricted scopes) come from the in-memory query ring.
+                for (int i = _count - 1; i >= 0; i--)
+                {
+                    ref readonly RingEntry entry = ref _ring[(_start + i) % _capacity];
+                    if (entry.UnixSeconds < first || !scope.CanSee(entry.Client)) continue;
+                    ref (long Permitted, long Blocked) counts = ref CollectionsMarshal.GetValueRefOrAddDefault(domains, entry.Domain, out _);
+                    if (entry.IsBlocked) counts.Blocked++;
+                    else counts.Permitted++;
+                    if (scope.IsRestricted)
+                        CollectionsMarshal.GetValueRefOrAddDefault(types, entry.Type, out _)++;
+                }
+            }
+            else
+            {
+                for (int i = _count - 1; i >= 0; i--)
+                {
+                    ref readonly RingEntry entry = ref _ring[(_start + i) % _capacity];
+                    // The ring is in arrival order, which is close to time order: older blocks from another server can still follow.
+                    if (entry.UnixSeconds < first || !scope.CanSee(entry.Client)) continue;
+                    int bucket = (int)Math.Min((entry.UnixSeconds - first) / bucketSeconds, bucketCount - 1);
+                    total++;
+                    elapsed += entry.ElapsedUnits;
+                    status[(int)entry.Status & 15]++;
+                    bool isBlocked = entry.IsBlocked;
+                    if (isBlocked) blocked[bucket]++;
+                    else if (entry.Status == DnsQueryStatus.Cached) cached[bucket]++;
+                    else permitted[bucket]++;
+                    ref (long Permitted, long Blocked) counts = ref CollectionsMarshal.GetValueRefOrAddDefault(domains, entry.Domain, out _);
+                    if (isBlocked) counts.Blocked++;
+                    else counts.Permitted++;
+                    CollectionsMarshal.GetValueRefOrAddDefault(clients, entry.Client, out _)++;
+                    CollectionsMarshal.GetValueRefOrAddDefault(types, entry.Type, out _)++;
+                }
             }
 
             // Materialize only the top-N domain strings while holding _lock using bounded min-heaps (O(U log top) instead of sorting all U domains).
@@ -652,7 +817,14 @@ public sealed class QueryLogIndex(IDnsIoModule io, DnsServerHost host, IConfigur
         }
 
         var timeline = new TimeBucket[bucketCount];
-        for (int i = 0; i < bucketCount; i++) timeline[i] = new TimeBucket(DateTimeOffset.FromUnixTimeSeconds(first + i * bucketSeconds), permitted[i], blocked[i], cached[i]);
+        for (int i = 0; i < bucketCount; i++)
+        {
+            timeline[i] = new TimeBucket(
+                DateTimeOffset.FromUnixTimeSeconds(first + i * bucketSeconds),
+                (int)Math.Min(permitted[i], int.MaxValue),
+                (int)Math.Min(blocked[i], int.MaxValue),
+                (int)Math.Min(cached[i], int.MaxValue));
+        }
         long blockedTotal = status[(int)DnsQueryStatus.BlockedList] + status[(int)DnsQueryStatus.BlockedExact] + status[(int)DnsQueryStatus.BlockedRegex];
         return new DashboardData(total, blockedTotal, status[(int)DnsQueryStatus.Cached], status[(int)DnsQueryStatus.Forwarded] + status[(int)DnsQueryStatus.Allowed],
             status[(int)DnsQueryStatus.Local], domains.Count, clients.Count, timeline,

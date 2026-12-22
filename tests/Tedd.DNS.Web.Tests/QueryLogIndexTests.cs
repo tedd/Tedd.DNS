@@ -252,4 +252,66 @@ public sealed class QueryLogIndexTests
             CollectionAssert.AreEqual(new long[] { 15, 14, 13, 12, 11 }, dash.TopBlocked.Select(x => x.Count).ToArray());
         }
     }
+
+    [TestMethod]
+    public async Task Dashboard24HourTimelineAndTotalsSurviveRingEviction()
+    {
+        (MemoryIoModule io, QueryLogIndex index) = CreateIndex(capacity: 1_000);
+        using (index)
+        {
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            // Spread 2,400 queries across 24 hours (100 per hour, from ~23.5h ago to ~0.5h ago),
+            // exceeding the 1,000-entry ring buffer capacity by 2.4x.
+            const int hoursCount = 24;
+            const int perHour = 100;
+            for (int h = hoursCount - 1; h >= 0; h--)
+            {
+                long hourStartMs = nowMs - (h * 3600L + 1800L) * 1000L;
+                var rows = new List<(long, string, DnsQueryStatus)>(perHour);
+                for (int i = 0; i < perHour; i++)
+                {
+                    DnsQueryStatus status = (i % 3) switch
+                    {
+                        0 => DnsQueryStatus.Forwarded,
+                        1 => DnsQueryStatus.Cached,
+                        _ => DnsQueryStatus.BlockedList,
+                    };
+                    rows.Add((hourStartMs + i * 1000L, $"h{h}-{i}.example", status));
+                }
+                await AppendBatchAsync(io, hourStartMs + perHour * 1000L, rows);
+            }
+
+            await index.RefreshAsync();
+
+            // Ring buffer stays bounded to capacity, reclaiming evicted domains.
+            Assert.AreEqual(1_000, index.Count);
+            Assert.AreEqual(1_000, index.UniqueDomainCount);
+
+            // Dashboard must still report all 2,400 queries across the entire 24-hour timeline.
+            DashboardData dash = index.GetDashboard(AdminScope, hours: 24, bucketMinutes: 10, top: 10);
+            Assert.AreEqual(2_400, dash.Total);
+            Assert.AreEqual(792, dash.Cached);    // 33 cached per hour * 24 hours
+            Assert.AreEqual(792, dash.Blocked);   // 33 blocked per hour * 24 hours
+            Assert.AreEqual(816, dash.Forwarded); // 34 forwarded per hour * 24 hours
+
+            long timelineTotal = dash.Timeline.Sum(b => (long)b.Permitted + b.Cached + b.Blocked);
+            Assert.AreEqual(2_400, timelineTotal);
+
+            // Early buckets (first half of the 24-hour window, long evicted from the 1,000-entry ring) must be populated.
+            long firstHalfTotal = dash.Timeline.Take(dash.Timeline.Count / 2).Sum(b => (long)b.Permitted + b.Cached + b.Blocked);
+            Assert.IsGreaterThan(1_000, firstHalfTotal);
+
+            // Restricted user owning 192.0.2.55 also sees all 2,400 queries across 24 hours; another client sees 0.
+            UserScope ownScope = UserScope.For(new ApplicationUser { Role = AppRoles.User, RestrictToOwnData = true, OwnAddresses = ["192.0.2.55"] }, null);
+            UserScope otherScope = UserScope.For(new ApplicationUser { Role = AppRoles.User, RestrictToOwnData = true, OwnAddresses = ["192.0.2.99"] }, null);
+
+            DashboardData ownDash = index.GetDashboard(ownScope, hours: 24, bucketMinutes: 10, top: 10);
+            Assert.AreEqual(2_400, ownDash.Total);
+            Assert.AreEqual(2_400, ownDash.Timeline.Sum(b => (long)b.Permitted + b.Cached + b.Blocked));
+
+            DashboardData otherDash = index.GetDashboard(otherScope, hours: 24, bucketMinutes: 10, top: 10);
+            Assert.AreEqual(0, otherDash.Total);
+            Assert.AreEqual(0, otherDash.Timeline.Sum(b => (long)b.Permitted + b.Cached + b.Blocked));
+        }
+    }
 }

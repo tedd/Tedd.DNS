@@ -77,9 +77,9 @@
 
     <SettingsCard Title="The log in this web interface" Icon="database" Sub="Start-up settings. A change needs a new start of the program.">
         <div class="settings-note">
-            <p>The web interface reads the stored log and keeps the newest records in memory. The dashboard and the query log page show these records only: at the start the records of the last 24 hours, up to the limit below.</p>
+            <p>The web interface reads the stored log and keeps the newest records in memory for the query log page and top-domain lists. The dashboard counts and timeline always cover the last 24 hours.</p>
         </div>
-        <SettingsRow Name="Records in memory" Key="Ui:QueryLogRecords (environment variable Ui__QueryLogRecords)" Help="The largest number of records that the dashboard and the query log page can show (1000 to 5000000). More records need more memory.">
+        <SettingsRow Name="Records in memory" Key="Ui:QueryLogRecords (environment variable Ui__QueryLogRecords)" Help="The largest number of individual records kept in memory for the query log page and top-domain lists (1000 to 5000000). More records need more memory.">
             <div><strong>@Log.Count.ToString("N0", CultureInfo.InvariantCulture)</strong> of @Log.Capacity.ToString("N0", CultureInfo.InvariantCulture)</div>
             <div class="settings-meter" role="img" aria-label="Used part of the limit"><span style="width:@((Log.Count * 100.0 / Log.Capacity).ToString("0.#", CultureInfo.InvariantCulture))%"></span></div>
         </SettingsRow>
