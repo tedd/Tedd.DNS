@@ -8,13 +8,49 @@ using System.Runtime.Intrinsics.X86;
 namespace Tedd.DNS.Client;
 
 /// <summary>
+/// Cctor-free static holder for the cached monotonic millisecond tick, enabling RyuJIT to emit
+/// a single direct memory load (~0.6 ns, zero calls, zero register spills) on cache hits.
+/// </summary>
+internal static class CachedTickHolder
+{
+    internal static long TickMs;
+}
+
+/// <summary>
+/// Maintains a 15 ms cached copy of <see cref="Environment.TickCount64"/> (matching Windows' native 15.6 ms
+/// interrupt tick resolution) so cache lookups never execute a Kernel32 P/Invoke or clobber registers.
+/// </summary>
+internal static class CachedSystemClock
+{
+    private static readonly Timer s_timer;
+
+    static CachedSystemClock()
+    {
+        Volatile.Write(ref CachedTickHolder.TickMs, Environment.TickCount64);
+        s_timer = new Timer(static _ => Volatile.Write(ref CachedTickHolder.TickMs, Environment.TickCount64), null, 15, 15);
+    }
+
+    public static void EnsureStarted() => _ = s_timer;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long Refresh()
+    {
+        long now = Environment.TickCount64;
+        Volatile.Write(ref CachedTickHolder.TickMs, now);
+        return now;
+    }
+}
+
+/// <summary>
 /// SIMD ASCII case-folding, fused dual-lane CRC32 hashing, inline case-folded key equality,
 /// and inline overlapped response copying for zero-copy DNS cache lookups.
 /// </summary>
 internal static class DnsCacheSimd
 {
+    internal const ulong AsciiCaseBitMask = 0x2020_2020_2020_2020UL;
+    internal static readonly uint HashSeed0 = (uint)Random.Shared.NextInt64() | 1u;
+    internal static readonly uint HashSeed1 = (uint)Random.Shared.NextInt64() | 1u;
     private static readonly ulong s_hashSeed = (ulong)Random.Shared.NextInt64();
-    private static readonly ulong s_hashSeed2 = (ulong)Random.Shared.NextInt64() | 1UL;
 
     /// <summary>
     /// Folds ASCII uppercase 'A'..'Z' (65..90) to lowercase 'a'..'z' (97..122) in 4 SIMD instructions.
@@ -29,103 +65,87 @@ internal static class DnsCacheSimd
         return v | (isUpper & Vector128.Create((byte)0x20));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool HasZeroByte(ulong x)
+        => ((x - 0x0101_0101_0101_0101UL) & ~x & 0x8080_8080_8080_8080UL) != 0UL;
+
     /// <summary>
-    /// Computes the exact cache hash of a non-partitioned DNS question ([QNAME][QTYPE][QCLASS][flags])
-    /// while ASCII-folding QNAME on the fly (never folding QTYPE/QCLASS or flags).
-    /// Also outputs pre-folded <paramref name="qLo"/> and <paramref name="qHi"/> vectors for 8..32 byte QNAMEs
-    /// so the subsequent Gen 2 key comparison avoids re-reading or re-folding the query buffer.
+    /// Fast branchless SWAR check on a zero-copy miss for 8..32 byte QNAMEs whether any byte in
+    /// [0..nameLen-2] is 0x00 (indicating trailing bytes / extra OPT requiring TryBuildKey fallback).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static uint HashQNameAndMeta(
-        ref byte qnameRef,
-        int nameLen,
-        uint qtypeClass,
-        byte flags,
-        out Vector128<byte> qLo,
-        out Vector128<byte> qHi)
+    public static bool HasEmbeddedZero8To32(ref byte qnameRef, int nameLen)
     {
-        ulong meta = (ulong)qtypeClass | ((ulong)flags << 32) | ((ulong)(uint)nameLen << 40);
-        if (Sse42.X64.IsSupported)
+        if (nameLen == 8)
+            return HasZeroByte(Unsafe.ReadUnaligned<ulong>(ref qnameRef) | 0xFF00_0000_0000_0000UL);
+        if (nameLen <= 16)
         {
-            if ((uint)(nameLen - 16) <= 16u)
-            {
-                // 16..32 byte QNAMEs (covers ~90% of real DNS queries with 100% byte coverage in 2 SIMD loads).
-                ulong c0 = s_hashSeed ^ meta;
-                ulong c1 = s_hashSeed2 ^ (meta * 0x9E3779B97F4A7C15UL);
-                Vector128<byte> lo = FoldAscii128(Vector128.LoadUnsafe(ref qnameRef));
-                Vector128<byte> hi = FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref qnameRef, (nuint)(nameLen - 16))));
-                qLo = lo;
-                qHi = hi;
-                c0 = Sse42.X64.Crc32(c0, lo.AsUInt64().ToScalar());
-                c1 = Sse42.X64.Crc32(c1, Sse41.X64.IsSupported ? Sse41.X64.Extract(lo.AsUInt64(), 1) : lo.AsUInt64().GetElement(1));
-                c0 = Sse42.X64.Crc32(c0, hi.AsUInt64().ToScalar());
-                c1 = Sse42.X64.Crc32(c1, Sse41.X64.IsSupported ? Sse41.X64.Extract(hi.AsUInt64(), 1) : hi.AsUInt64().GetElement(1));
-                return FinalizeHash(c0, c1);
-            }
-            if ((uint)(nameLen - 8) < 8u)
-            {
-                // 8..15 byte QNAMEs: overlapped 8B head + 8B tail in a single Vector128.
-                ulong c0 = s_hashSeed ^ meta;
-                ulong c1 = s_hashSeed2 ^ (meta * 0x9E3779B97F4A7C15UL);
-                Vector128<byte> raw = Vector128.Create(
-                    Unsafe.ReadUnaligned<ulong>(ref qnameRef),
-                    Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref qnameRef, (nuint)(nameLen - 8)))).AsByte();
-                Vector128<byte> lo = FoldAscii128(raw);
-                qLo = lo;
-                qHi = default;
-                c0 = Sse42.X64.Crc32(c0, lo.AsUInt64().ToScalar());
-                c1 = Sse42.X64.Crc32(c1, Sse41.X64.IsSupported ? Sse41.X64.Extract(lo.AsUInt64(), 1) : lo.AsUInt64().GetElement(1));
-                return FinalizeHash(c0, c1);
-            }
-            qLo = default;
-            qHi = default;
-            return HashShortOrLongSse42(ref qnameRef, nameLen, meta);
+            return HasZeroByte(Unsafe.ReadUnaligned<ulong>(ref qnameRef))
+                | HasZeroByte(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref qnameRef, (nuint)(nameLen - 8))) | 0xFF00_0000_0000_0000UL);
         }
-
-        qLo = default;
-        qHi = default;
-        return HashFallbackScalar(ref qnameRef, nameLen, meta);
+        return HasZeroByte(Unsafe.ReadUnaligned<ulong>(ref qnameRef))
+            | HasZeroByte(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref qnameRef, 8)))
+            | HasZeroByte(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref qnameRef, (nuint)(nameLen - 16))))
+            | HasZeroByte(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref qnameRef, (nuint)(nameLen - 8))) | 0xFF00_0000_0000_0000UL);
     }
 
+    /// <summary>
+    /// Computes the exact case-insensitive cache hash of a non-partitioned DNS question ([QNAME][QTYPE][QCLASS] + flags)
+    /// using pure GPR OR-0x20 case folding + 2 hardware CRC32C lanes (100% byte coverage for 16..32B questions).
+    /// Note: applying <c>| 0x20</c> during hashing only affects bucket assignment; exact equality checks never fold QTYPE/QCLASS.
+    /// Guarantees non-zero result via bit 31 (<c>| 0x8000_0000u</c>) without disturbing table bucket index bits.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint FinalizeHash(ulong c0, ulong c1)
+    public static uint HashQuestionAndFlags(ref byte questionRef, int questionLen, uint keyFlags)
     {
-        ulong x = (uint)c0 | (c1 << 32);
-        x ^= x >> 33;
-        x *= 0xFF51AFD7ED558CCDUL;
-        x ^= x >> 33;
-        uint r = (uint)x;
-        return r == 0u ? 1u : r;
+        if (Sse42.X64.IsSupported)
+        {
+            if ((uint)(questionLen - 16) <= 16u)
+            {
+                nuint qTail = (nuint)(questionLen - 16);
+                ulong w0 = Unsafe.ReadUnaligned<ulong>(ref questionRef) | AsciiCaseBitMask;
+                ulong w2 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref questionRef, qTail)) | AsciiCaseBitMask;
+                uint c0 = (uint)Sse42.X64.Crc32(HashSeed0 ^ (uint)questionLen, w0 + (w2 << 1));
+                ulong w1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref questionRef, 8)) | AsciiCaseBitMask;
+                ulong w3 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref questionRef, qTail + 8)) | AsciiCaseBitMask;
+                uint c1 = (uint)Sse42.X64.Crc32(HashSeed1 ^ keyFlags, w1 + (w3 << 2));
+                return (c0 ^ c1) | 0x8000_0000u;
+            }
+            return HashQuestionShortOrLongSse42(ref questionRef, questionLen, keyFlags);
+        }
+        return HashFallbackScalar(ref questionRef, questionLen, keyFlags);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static uint HashShortOrLongSse42(ref byte p, int nameLen, ulong meta)
+    private static uint HashQuestionShortOrLongSse42(ref byte p, int questionLen, uint keyFlags)
     {
-        ulong c0 = s_hashSeed ^ meta;
-        ulong c1 = s_hashSeed2 ^ (meta * 0x9E3779B97F4A7C15UL);
-        if (nameLen > 32)
+        ulong c0 = HashSeed0 ^ (uint)questionLen;
+        ulong c1 = HashSeed1 ^ keyFlags;
+        if (questionLen > 32)
         {
             nuint off = 0;
-            nuint limit = (nuint)(nameLen - 16);
+            nuint limit = (nuint)(questionLen - 16);
             while (off < limit)
             {
-                Vector128<byte> v = FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref p, off)));
-                c0 = Sse42.X64.Crc32(c0, v.AsUInt64().ToScalar());
-                c1 = Sse42.X64.Crc32(c1, Sse41.X64.IsSupported ? Sse41.X64.Extract(v.AsUInt64(), 1) : v.AsUInt64().GetElement(1));
+                c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, off)) | AsciiCaseBitMask);
+                c1 = Sse42.X64.Crc32(c1, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, off + 8)) | AsciiCaseBitMask);
                 off += 16;
             }
-            Vector128<byte> tail = FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref p, limit)));
-            c0 = Sse42.X64.Crc32(c0, tail.AsUInt64().ToScalar());
-            c1 = Sse42.X64.Crc32(c1, Sse41.X64.IsSupported ? Sse41.X64.Extract(tail.AsUInt64(), 1) : tail.AsUInt64().GetElement(1));
-            return FinalizeHash(c0, c1);
+            c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, limit)) | AsciiCaseBitMask);
+            c1 = Sse42.X64.Crc32(c1, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, limit + 8)) | AsciiCaseBitMask);
+            return ((uint)c0 ^ BitOperations.RotateLeft((uint)c1, 13)) | 0x8000_0000u;
         }
-        for (int i = 0; i < nameLen; i++)
+        if (questionLen >= 8)
         {
-            byte b = Unsafe.Add(ref p, i);
-            if ((uint)(b - 'A') <= 25u) b |= 0x20;
-            c0 = Sse42.Crc32((uint)c0, b);
+            ulong w0 = Unsafe.ReadUnaligned<ulong>(ref p) | AsciiCaseBitMask;
+            ulong w1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, (nuint)(questionLen - 8))) | AsciiCaseBitMask;
+            c0 = Sse42.X64.Crc32(c0, w0);
+            c1 = Sse42.X64.Crc32(c1, w1);
+            return ((uint)c0 ^ BitOperations.RotateLeft((uint)c1, 13)) | 0x8000_0000u;
         }
-        return FinalizeHash(c0, c1);
+        for (int i = 0; i < questionLen; i++)
+            c0 = Sse42.Crc32((uint)c0, (byte)(Unsafe.Add(ref p, i) | 0x20));
+        return ((uint)c0 ^ BitOperations.RotateLeft((uint)c1, 13)) | 0x8000_0000u;
     }
 
     /// <summary>
@@ -134,51 +154,47 @@ internal static class DnsCacheSimd
     /// Zero cost on cache hits.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool HasEmbeddedZero(ref byte qnameRef, int nameLen, Vector128<byte> qLo, Vector128<byte> qHi)
+    public static bool HasEmbeddedZero(ref byte qnameRef, int nameLen)
     {
-        if (Sse2.IsSupported)
-        {
-            if ((uint)(nameLen - 16) <= 16u)
-            {
-                int mLo = Sse2.MoveMask(Sse2.CompareEqual(qLo, Vector128<byte>.Zero));
-                int mHi = Sse2.MoveMask(Sse2.CompareEqual(qHi, Vector128<byte>.Zero));
-                // Bit 15 of qHi is the expected root 0x00 terminator; for nameLen == 16, bit 15 of qLo is also that same byte.
-                if (mHi != 0x8000) return true;
-                return nameLen == 16 ? mLo != 0x8000 : mLo != 0;
-            }
-            if ((uint)(nameLen - 8) < 8u)
-            {
-                int m = Sse2.MoveMask(Sse2.CompareEqual(qLo, Vector128<byte>.Zero));
-                // Bit 15 is byte (nameLen-1) = 0x00; no other bit should be set.
-                return m != 0x8000;
-            }
-        }
+        if ((uint)(nameLen - 8) <= 24u)
+            return HasEmbeddedZero8To32(ref qnameRef, nameLen);
         return HasEmbeddedZeroSlow(ref qnameRef, nameLen);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static bool HasEmbeddedZeroSlow(ref byte p, int nameLen)
     {
-        for (int i = 0; i < nameLen - 1; i++)
+        int checkLen = nameLen - 1;
+        if (Sse2.IsSupported && checkLen >= 16)
+        {
+            nuint off = 0;
+            nuint limit = (nuint)(checkLen - 16);
+            while (off < limit)
+            {
+                if (Sse2.MoveMask(Sse2.CompareEqual(Vector128.LoadUnsafe(ref Unsafe.Add(ref p, off)), Vector128<byte>.Zero)) != 0)
+                    return true;
+                off += 16;
+            }
+            return Sse2.MoveMask(Sse2.CompareEqual(Vector128.LoadUnsafe(ref Unsafe.Add(ref p, limit)), Vector128<byte>.Zero)) != 0;
+        }
+        for (int i = 0; i < checkLen; i++)
             if (Unsafe.Add(ref p, i) == 0) return true;
         return false;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static uint HashFallbackScalar(ref byte p, int nameLen, ulong meta)
+    private static uint HashFallbackScalar(ref byte p, int questionLen, uint keyFlags)
     {
-        ulong h = s_hashSeed ^ meta;
-        for (int i = 0; i < nameLen; i++)
+        ulong h = s_hashSeed ^ (uint)questionLen ^ ((ulong)keyFlags << 32);
+        for (int i = 0; i < questionLen; i++)
         {
-            byte b = Unsafe.Add(ref p, i);
-            if ((uint)(b - 'A') <= 25u) b |= 0x20;
+            byte b = (byte)(Unsafe.Add(ref p, i) | 0x20);
             h = (h ^ b) * 0x100000001B3UL;
         }
         h ^= h >> 33;
         h *= 0xFF51AFD7ED558CCDUL;
         h ^= h >> 33;
-        uint r = (uint)h;
-        return r == 0u ? 1u : r;
+        return (uint)h | 0x8000_0000u;
     }
 
     /// <summary>Hashes a pre-built wire key (non-partitioned or 4-byte partitioned) using the exact same algorithm.</summary>
@@ -187,11 +203,10 @@ internal static class DnsCacheSimd
     {
         if (keyPrefixLength == 0 && key.Length >= 6)
         {
-            int nameLen = key.Length - 5;
+            int questionLen = key.Length - 1;
             ref byte r = ref MemoryMarshal.GetReference(key);
-            uint qtypeClass = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref r, (nuint)nameLen));
-            byte flags = Unsafe.Add(ref r, (nuint)(nameLen + 4));
-            return HashQNameAndMeta(ref r, nameLen, qtypeClass, flags, out _, out _);
+            uint keyFlags = Unsafe.Add(ref r, (nuint)questionLen);
+            return HashQuestionAndFlags(ref r, questionLen, keyFlags);
         }
         return HashExactBytes(key);
     }
@@ -238,37 +253,30 @@ internal static class DnsCacheSimd
 
     /// <summary>
     /// Compares a stored lowercase wire question ([QNAME][QTYPE][QCLASS]) against an incoming raw wire query,
-    /// reusing the pre-folded <paramref name="qLo"/> and <paramref name="qHi"/> registers from hashing.
+    /// using fast exact-first comparison for lowercase queries and ASCII case-folding fallback for mixed-case queries.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool EqualsQuestionFolded(
         ref byte storedQuestionRef,
         ref byte queryQNameRef,
         int nameLen,
-        uint qtypeClass,
-        Vector128<byte> qLo,
-        Vector128<byte> qHi)
+        uint qtypeClass)
     {
         // Exact compare of QTYPE + QCLASS first (never case-folded!).
         if (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref storedQuestionRef, (nuint)nameLen)) != qtypeClass)
             return false;
 
-        if (Sse2.IsSupported)
+        if ((uint)(nameLen - 8) <= 24u)
         {
-            if ((uint)(nameLen - 16) <= 16u)
-            {
-                nuint tail = (nuint)(nameLen - 16);
-                Vector128<byte> d0 = qLo ^ Vector128.LoadUnsafe(ref storedQuestionRef);
-                Vector128<byte> d1 = qHi ^ Vector128.LoadUnsafe(ref Unsafe.Add(ref storedQuestionRef, tail));
-                return (d0 | d1) == Vector128<byte>.Zero;
-            }
-            if ((uint)(nameLen - 8) < 8u)
-            {
-                Vector128<byte> s = Vector128.Create(
-                    Unsafe.ReadUnaligned<ulong>(ref storedQuestionRef),
-                    Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref storedQuestionRef, (nuint)(nameLen - 8)))).AsByte();
-                return (qLo ^ s) == Vector128<byte>.Zero;
-            }
+            nuint off1 = (nuint)(nameLen >= 16 ? 8 : 0);
+            nuint off2 = (nuint)(nameLen >= 16 ? nameLen - 16 : nameLen - 8);
+            nuint off3 = (nuint)(nameLen - 8);
+            ulong diff = (Unsafe.ReadUnaligned<ulong>(ref queryQNameRef) ^ Unsafe.ReadUnaligned<ulong>(ref storedQuestionRef))
+                       | (Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref queryQNameRef, off1)) ^ Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref storedQuestionRef, off1)))
+                       | (Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref queryQNameRef, off2)) ^ Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref storedQuestionRef, off2)))
+                       | (Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref queryQNameRef, off3)) ^ Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref storedQuestionRef, off3)));
+            if (diff == 0UL) return true;
+            if ((diff & ~AsciiCaseBitMask) != 0UL) return false;
         }
         return EqualsQNameFoldedSlow(ref storedQuestionRef, ref queryQNameRef, nameLen);
     }
@@ -276,7 +284,7 @@ internal static class DnsCacheSimd
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static bool EqualsQNameFoldedSlow(ref byte storedLowerRef, ref byte queryRef, int nameLen)
     {
-        if (Sse2.IsSupported && nameLen > 32)
+        if (Sse2.IsSupported && nameLen >= 16)
         {
             nuint off = 0;
             nuint limit = (nuint)(nameLen - 16);
@@ -300,92 +308,48 @@ internal static class DnsCacheSimd
         return true;
     }
 
-    /// <summary>Writes the folded lowercase wire key ([QNAME][QTYPE][QCLASS][flags]) into <paramref name="dstKeyRef"/>.</summary>
+    /// <summary>
+    /// Inline overlapped Vector256/Vector128 copy for Gen 2 inline responses (16..64 bytes) —
+    /// branchless 2-load/2-store Vector256 for the common 32..64 byte range.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void BuildFoldedKeyFromQuery(
-        ref byte queryQNameRef,
-        int nameLen,
-        uint qtypeClass,
-        byte flags,
-        Vector128<byte> qLo,
-        Vector128<byte> qHi,
-        ref byte dstKeyRef)
+    public static void CopyInlineResponse(ref byte src, ref byte dst, int len)
     {
-        if (Sse2.IsSupported && (uint)(nameLen - 16) <= 16u)
+        if (Avx.IsSupported && (uint)(len - 32) <= 32u)
         {
-            qLo.StoreUnsafe(ref dstKeyRef);
-            qHi.StoreUnsafe(ref Unsafe.Add(ref dstKeyRef, (nuint)(nameLen - 16)));
+            nuint tail = (nuint)(len - 32);
+            Vector256<byte> v0 = Vector256.LoadUnsafe(ref src);
+            Vector256<byte> v1 = Vector256.LoadUnsafe(ref Unsafe.Add(ref src, tail));
+            v0.StoreUnsafe(ref dst);
+            v1.StoreUnsafe(ref Unsafe.Add(ref dst, tail));
+            return;
         }
-        else if (Sse2.IsSupported && (uint)(nameLen - 8) < 8u)
+        if (Sse2.IsSupported && (uint)(len - 16) <= 16u)
         {
-            Unsafe.WriteUnaligned(ref dstKeyRef, qLo.AsUInt64().GetElement(0));
-            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstKeyRef, (nuint)(nameLen - 8)), qLo.AsUInt64().GetElement(1));
+            nuint tail = (nuint)(len - 16);
+            Vector128<byte> b0 = Vector128.LoadUnsafe(ref src);
+            Vector128<byte> b1 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, tail));
+            b0.StoreUnsafe(ref dst);
+            b1.StoreUnsafe(ref Unsafe.Add(ref dst, tail));
+            return;
         }
-        else
-        {
-            CopyFoldedSlow(ref queryQNameRef, ref dstKeyRef, nameLen);
-        }
-        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstKeyRef, (nuint)nameLen), qtypeClass);
-        Unsafe.Add(ref dstKeyRef, (nuint)(nameLen + 4)) = flags;
+        CopyInlineResponseEdge(ref src, ref dst, len);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void CopyFoldedSlow(ref byte src, ref byte dst, int len)
+    private static void CopyInlineResponseEdge(ref byte src, ref byte dst, int len)
     {
-        if (Sse2.IsSupported && len > 32)
+        if (Sse2.IsSupported && len > 64)
         {
             nuint off = 0;
             nuint limit = (nuint)(len - 16);
             while (off < limit)
             {
-                FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off))).StoreUnsafe(ref Unsafe.Add(ref dst, off));
+                Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off)).StoreUnsafe(ref Unsafe.Add(ref dst, off));
                 off += 16;
             }
-            FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref src, limit))).StoreUnsafe(ref Unsafe.Add(ref dst, limit));
+            Vector128.LoadUnsafe(ref Unsafe.Add(ref src, limit)).StoreUnsafe(ref Unsafe.Add(ref dst, limit));
             return;
-        }
-        for (int i = 0; i < len; i++)
-        {
-            byte b = Unsafe.Add(ref src, i);
-            if ((uint)(b - 'A') <= 25u) b |= 0x20;
-            Unsafe.Add(ref dst, i) = b;
-        }
-    }
-
-    /// <summary>Inline overlapped SIMD copy for Gen 2 inline responses (12..96 bytes) avoiding CORINFO_HELP_MEMCPY.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void CopyInlineResponse(ref byte src, ref byte dst, int len)
-    {
-        if (Avx.IsSupported && len >= 32)
-        {
-            nuint tail = (nuint)(len - 32);
-            if (len <= 64)
-            {
-                Vector256<byte> v0 = Vector256.LoadUnsafe(ref src);
-                Vector256<byte> v1 = Vector256.LoadUnsafe(ref Unsafe.Add(ref src, tail));
-                v0.StoreUnsafe(ref dst);
-                v1.StoreUnsafe(ref Unsafe.Add(ref dst, tail));
-                return;
-            }
-            Vector256<byte> a0 = Vector256.LoadUnsafe(ref src);
-            Vector256<byte> a1 = Vector256.LoadUnsafe(ref Unsafe.Add(ref src, 32));
-            Vector256<byte> a2 = Vector256.LoadUnsafe(ref Unsafe.Add(ref src, tail));
-            a0.StoreUnsafe(ref dst);
-            a1.StoreUnsafe(ref Unsafe.Add(ref dst, 32));
-            a2.StoreUnsafe(ref Unsafe.Add(ref dst, tail));
-            return;
-        }
-        if (Sse2.IsSupported && len >= 16)
-        {
-            if (len <= 32)
-            {
-                nuint tail = (nuint)(len - 16);
-                Vector128<byte> v0 = Vector128.LoadUnsafe(ref src);
-                Vector128<byte> v1 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, tail));
-                v0.StoreUnsafe(ref dst);
-                v1.StoreUnsafe(ref Unsafe.Add(ref dst, tail));
-                return;
-            }
         }
         Unsafe.CopyBlockUnaligned(ref dst, ref src, (uint)len);
     }
@@ -558,7 +522,6 @@ internal sealed class ActiveTier
     private int _entryCount;
     private int _dataPos;
     private int _liveCount;
-    internal int ReadHits;
     internal int WriteOps;
     internal int LastProbeWriteOps;
 
@@ -768,21 +731,29 @@ internal sealed class CompiledInlineTier
     public const int SlotSize = 128;
     public const int SlotShift = 7;
     public const int HeaderSize = 32;
+    /// <summary>Fixed response offset for canonical inline entries with 0..2 TTLs (4 bytes at [32..35] hold TtlOffset0/TtlOffset1).</summary>
+    public const int FixedInlineRespOffset = 36;
+    /// <summary>16-byte-aligned question offset within a 128B slot (FixedInlineRespOffset + DnsHeader.Size = 48).</summary>
+    public const int FixedInlineQuestionOffset = 48;
     public const int InlinePayloadCapacity = SlotSize - HeaderSize; // 96 bytes
     public const int MaxInlineOverflowKeyLen = 88; // bytes 40..127
 
     // KeyLenAndFlags (ushort at offset 30):
-    // [0..8]   KeyLen (0..511)
-    // [9..11]  KeyFlags (0..7: CD=1, DO=2, EDNS=4)
-    // [12]     OverflowBit (1 = response in OverflowSlab; 0 = inline canonical at offset 32)
-    // [13]     CanonicalBit (1 = key[0..keyLen-2] == response[12..])
-    // [14..15] TtlMode (0 = 0 TTLs, 1 = 1 TTL at [32], 2 = 2 TTLs at [32..35], 3 = ushort count at [32] + offsets)
+    // [0..8]  KeyLen (0..511)
+    // [9..11] KeyFlags (0..7: CD=1, DO=2, EDNS=4)
+    // [12]    OverflowBit (1 = response in OverflowSlab; 0 = inline canonical)
+    // [13]    CanonicalBit (1 = key[0..keyLen-2] == response[12..])
+    // [14]    MultiTtlBit (0 = 0..2 TTLs at [32..35] with fixed respOff=36; 1 = >=3 TTLs: count at [32], offsets at [34..])
+    // [15]    FastCopy32To64Bit (1 = CanonicalBit && !MultiTtlBit && 32 <= respLen <= 64)
     public const ushort KeyLenMask = 0x01FF;
+    public const ushort KeyLenAndFlagsMask = 0x0FFF;
     public const int KeyFlagsShift = 9;
     public const ushort OverflowBit = 0x1000;
     public const ushort CanonicalBit = 0x2000;
+    public const ushort MultiTtlBit = 0x4000;
+    public const ushort FastCopy32To64Bit = 0x8000;
     public const ushort CanonicalInlineCheckMask = 0x3FFF;
-    public const int TtlModeShift = 14;
+    public const ushort FastInlineTagBits = CanonicalBit | FastCopy32To64Bit; // 0xA000 (Overflow=0, MultiTtl=0)
 
     // Header field byte offsets within each 128-byte slot
     public const int OffHash = 0;
@@ -793,6 +764,7 @@ internal sealed class CompiledInlineTier
     public const int OffReplacedOffsetMs = 24;
     public const int OffRespLen = 28;
     public const int OffKeyLenAndFlags = 30;
+    public const int OffInlineTtlPair = 32; // uint: low ushort = TtlOffset0 (0 if none), high ushort = TtlOffset1 (0 if <=1)
 
     // Overflow descriptor field offsets (when OverflowBit != 0)
     public const int OffOverflowSlabOffset = 32; // uint
@@ -803,33 +775,160 @@ internal sealed class CompiledInlineTier
 
     internal readonly byte[] Slots;
     internal readonly int BaseOffset;
+    /// <summary>Direct aligned address of pinned <see cref="Slots"/> (0 only if unpinned); saves 2 loads + null check on hot path.</summary>
+    internal readonly nint AlignedSlotsAddr;
     internal readonly int SlotCount;
     internal readonly int Mask;
     internal byte[] OverflowSlab;
     internal readonly int InitialLiveCount;
 
-    public CompiledInlineTier(int slotCount, byte[] overflowSlab, int initialLiveCount)
+    /// <summary>When non-null, this tier is a compact L0 hot promotion table backed by <see cref="FallbackGen2"/>.</summary>
+    internal readonly CompiledInlineTier? FallbackGen2;
+    /// <summary>1 while collecting 1-in-32 hit samples to decide whether to compile an L0 hot promotion table.</summary>
+    internal byte HotSamplingActive;
+    private int[]? _hotSamples;
+    private int _hotSamplePos;
+    private int _hotBuilding;
+    internal long HotWindowStartHits;
+    internal int HotSampledMisses;
+
+    public CompiledInlineTier(int slotCount, byte[] overflowSlab, int initialLiveCount, CompiledInlineTier? fallbackGen2 = null)
     {
         slotCount = Math.Max(16, (int)BitOperations.RoundUpToPowerOf2((uint)slotCount));
         SlotCount = slotCount;
         Mask = slotCount - 1;
         OverflowSlab = overflowSlab;
         InitialLiveCount = initialLiveCount;
+        FallbackGen2 = fallbackGen2;
+        HotSamplingActive = fallbackGen2 is null && initialLiveCount >= 1024 ? (byte)1 : (byte)0;
 
-        if (slotCount >= 512)
+        // Allocate pinned in POH (collected normally by GC when unreferenced) so AlignedSlotsAddr
+        // stays 128-byte aligned and immovable for the lifetime of this immutable tier.
+        Slots = GC.AllocateArray<byte>(slotCount * SlotSize + SlotSize, pinned: true);
+        unsafe
         {
-            Slots = GC.AllocateArray<byte>(slotCount * SlotSize + SlotSize, pinned: true);
-            unsafe
+            nuint ptr = (nuint)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(Slots));
+            int off = (int)((SlotSize - (ptr & (SlotSize - 1))) & (SlotSize - 1));
+            BaseOffset = off;
+            AlignedSlotsAddr = (nint)(ptr + (nuint)off);
+        }
+    }
+
+    internal const int HotSampleWindow = 1024;
+
+    /// <summary>Records one sampled slot index; returns true for the single thread that completes the sample window.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal bool RecordHotSample(int slotIdx, long threadHitCount)
+    {
+        byte mode = Volatile.Read(ref HotSamplingActive);
+        if (mode == 0) return false;
+        if (mode == 2)
+        {
+            // Lock-free, contention-free cooldown using caller's thread-local hit count (zero shared writes on 16 cores!).
+            if ((threadHitCount & 262_143L) == 0L)
             {
-                nuint ptr = (nuint)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(Slots));
-                BaseOffset = (int)((SlotSize - (ptr & (SlotSize - 1))) & (SlotSize - 1));
+                Volatile.Write(ref _hotSamplePos, 0);
+                Volatile.Write(ref _hotBuilding, 0);
+                Volatile.Write(ref HotSamplingActive, 1);
+            }
+            return false;
+        }
+        int[]? samples = Volatile.Read(ref _hotSamples);
+        if (samples is null)
+        {
+            int[] created = new int[HotSampleWindow];
+            samples = Interlocked.CompareExchange(ref _hotSamples, created, null) ?? created;
+        }
+        int pos = Interlocked.Increment(ref _hotSamplePos) - 1;
+        if ((uint)pos < (uint)samples.Length)
+        {
+            samples[pos] = slotIdx;
+            if (pos == samples.Length - 1)
+            {
+                Volatile.Write(ref HotSamplingActive, 0);
+                return Interlocked.CompareExchange(ref _hotBuilding, 1, 0) == 0;
             }
         }
-        else
+        return false;
+    }
+
+    internal void EnterHotSamplingCooldown()
+    {
+        Volatile.Write(ref _hotBuilding, 0);
+        Volatile.Write(ref HotSamplingActive, 2);
+    }
+
+    /// <summary>
+    /// Compiles a compact L1D/L1-dTLB-resident L0 hot table from the sampled slot indices if the workload
+    /// exhibits strong temporal locality (repeated hits on a compact working set). Returns null for uniform spread traffic.
+    /// </summary>
+    internal CompiledInlineTier? TryCompileHotTier()
+    {
+        int[]? samples = _hotSamples;
+        if (samples is null) return null;
+
+        Array.Sort(samples);
+
+        // Collect unique slot indices appearing >= 2 times (strong signal of a hot key).
+        Span<int> hotSlots = stackalloc int[512];
+        int hotCount = 0;
+        int repeatedSamples = 0;
+        int i = 0;
+        while (i < samples.Length)
         {
-            Slots = GC.AllocateArray<byte>(slotCount * SlotSize, pinned: false);
-            BaseOffset = 0;
+            int s = samples[i];
+            int j = i + 1;
+            while (j < samples.Length && samples[j] == s) j++;
+            int freq = j - i;
+            if (freq >= 2)
+            {
+                repeatedSamples += freq;
+                if (hotCount < hotSlots.Length)
+                    hotSlots[hotCount++] = s;
+            }
+            i = j;
         }
+
+        // Require meaningful locality (>= 25% of sampled hits on repeated hot keys, and <= 384 distinct hot keys).
+        if (hotCount == 0 || hotCount > 384 || repeatedSamples < HotSampleWindow / 4)
+            return null;
+
+        // Pick a generous low-load power-of-two slot count (256..1024 slots = 32..128 KB, 8..32 pages, ~94-97% probe-1!).
+        int targetSlots = Math.Clamp((int)BitOperations.RoundUpToPowerOf2((uint)(hotCount * 10)), 256, 1024);
+        var hotTier = new CompiledInlineTier(targetSlots, [], hotCount, fallbackGen2: this);
+        int hotMask = hotTier.Mask;
+        ref byte srcBase = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Slots), (nuint)BaseOffset);
+        ref byte dstBase = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(hotTier.Slots), (nuint)hotTier.BaseOffset);
+
+        int inserted = 0;
+        for (int k = 0; k < hotCount; k++)
+        {
+            int srcIdx = hotSlots[k];
+            if ((uint)srcIdx >= (uint)SlotCount) continue;
+            ref byte srcSlot = ref Unsafe.Add(ref srcBase, (nuint)srcIdx << SlotShift);
+            uint hash = Unsafe.ReadUnaligned<uint>(ref srcSlot);
+            if (hash == 0u) continue;
+            uint st = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref srcSlot, OffState)));
+            if ((st & (CacheEntryState.DeadMask | CacheEntryState.OriginMask)) != 0u) continue;
+            ushort klf = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref srcSlot, OffKeyLenAndFlags));
+            if ((klf & FastInlineTagBits) != FastInlineTagBits || (klf & (OverflowBit | MultiTtlBit)) != 0) continue;
+
+            int dstIdx = (int)hash & hotMask;
+            while (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref dstBase, (nuint)dstIdx << SlotShift)) != 0u)
+                dstIdx = (dstIdx + 1) & hotMask;
+            Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dstBase, (nuint)dstIdx << SlotShift), ref srcSlot, SlotSize);
+            inserted++;
+        }
+
+        return inserted > 0 ? hotTier : null;
+    }
+
+    /// <summary>Re-arms hot-key sampling after a workload shift detaches an obsolete L0 hot table.</summary>
+    internal void ResetHotSampling()
+    {
+        Volatile.Write(ref _hotSamplePos, 0);
+        Volatile.Write(ref _hotBuilding, 0);
+        Volatile.Write(ref HotSamplingActive, InitialLiveCount >= 1024 ? (byte)1 : (byte)0);
     }
 
     public long AllocatedBytes => Slots.Length + (long)OverflowSlab.Length;
@@ -859,10 +958,10 @@ internal sealed class CompiledInlineTier
         ReadOnlySpan<byte> key,
         ReadOnlySpan<byte> response,
         int ttlCount,
-        out int ttlMode,
+        out bool multiTtl,
         out int respOffsetInSlot)
     {
-        ttlMode = 0;
+        multiTtl = false;
         respOffsetInSlot = 0;
         int keyLen = key.Length;
         if (keyPrefixLength != 0 || keyLen < 6 || keyLen > KeyLenMask) return false;
@@ -872,13 +971,13 @@ internal sealed class CompiledInlineTier
         int payloadNeeded;
         if (ttlCount <= 2)
         {
-            ttlMode = ttlCount;
-            respOffsetInSlot = HeaderSize + (ttlCount << 1);
-            payloadNeeded = (ttlCount << 1) + response.Length;
+            multiTtl = false;
+            respOffsetInSlot = FixedInlineRespOffset;
+            payloadNeeded = 4 + response.Length; // Fixed 4B TTL offset pair at [32..35] + response at [36..]
         }
         else
         {
-            ttlMode = 3;
+            multiTtl = true;
             respOffsetInSlot = HeaderSize + 2 + (ttlCount << 1);
             payloadNeeded = 2 + (ttlCount << 1) + response.Length;
         }
@@ -922,21 +1021,28 @@ internal sealed class CompiledInlineTier
         Unsafe.WriteUnaligned(ref Unsafe.Add(ref slotRef, OffRespLen), (ushort)response.Length);
 
         int keyLen = key.Length;
-        if (CanStoreCanonicalInline(keyPrefixLength, key, response, ttls.Length, out int ttlMode, out int respOff))
+        if (CanStoreCanonicalInline(keyPrefixLength, key, response, ttls.Length, out bool multiTtl, out int respOff))
         {
             byte keyFlags = key[keyLen - 1];
-            ushort klf = (ushort)((keyLen & KeyLenMask) | (keyFlags << KeyFlagsShift) | CanonicalBit | (ttlMode << TtlModeShift));
+            ushort fastCopy = !multiTtl && (uint)(response.Length - 32) <= 32u ? FastCopy32To64Bit : (ushort)0;
+            ushort klf = (ushort)((keyLen & KeyLenMask) | (keyFlags << KeyFlagsShift) | CanonicalBit | (multiTtl ? MultiTtlBit : (ushort)0) | fastCopy);
             Unsafe.WriteUnaligned(ref Unsafe.Add(ref slotRef, OffKeyLenAndFlags), klf);
-            if (ttlMode == 1)
+            if (!multiTtl)
             {
-                Unsafe.WriteUnaligned(ref Unsafe.Add(ref slotRef, HeaderSize), ttls[0]);
+                uint ttlPair = 0u;
+                if (ttls.Length >= 1)
+                {
+                    if (ttls[0] == 0 || ttls[0] > response.Length - 4) throw new InvalidOperationException("Invalid TTL offset.");
+                    ttlPair = ttls[0];
+                }
+                if (ttls.Length == 2)
+                {
+                    if (ttls[1] == 0 || ttls[1] > response.Length - 4) throw new InvalidOperationException("Invalid TTL offset.");
+                    ttlPair |= (uint)ttls[1] << 16;
+                }
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref slotRef, OffInlineTtlPair), ttlPair);
             }
-            else if (ttlMode == 2)
-            {
-                Unsafe.WriteUnaligned(ref Unsafe.Add(ref slotRef, HeaderSize), ttls[0]);
-                Unsafe.WriteUnaligned(ref Unsafe.Add(ref slotRef, HeaderSize + 2), ttls[1]);
-            }
-            else if (ttlMode == 3)
+            else
             {
                 Unsafe.WriteUnaligned(ref Unsafe.Add(ref slotRef, HeaderSize), (ushort)ttls.Length);
                 MemoryMarshal.AsBytes(ttls).CopyTo(MemoryMarshal.CreateSpan(ref Unsafe.Add(ref slotRef, HeaderSize + 2), ttls.Length * 2));
@@ -945,7 +1051,8 @@ internal sealed class CompiledInlineTier
         }
         else
         {
-            ushort klf = (ushort)((keyLen & KeyLenMask) | OverflowBit);
+            int keyFlags = keyLen > 0 ? (key[keyLen - 1] & 7) : 0;
+            ushort klf = (ushort)((keyLen & KeyLenMask) | (keyFlags << KeyFlagsShift) | OverflowBit);
             Unsafe.WriteUnaligned(ref Unsafe.Add(ref slotRef, OffKeyLenAndFlags), klf);
             int slabOff = overflowPos;
             Unsafe.WriteUnaligned(ref Unsafe.Add(ref slotRef, OffOverflowSlabOffset), (uint)slabOff);
@@ -994,9 +1101,8 @@ internal sealed class CompiledInlineTier
                 ushort klf = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, OffKeyLenAndFlags));
                 if ((klf & CanonicalInlineCheckMask) == expectedCanonical)
                 {
-                    int ttlMode = klf >> TtlModeShift;
-                    int respOff = ttlMode < 3
-                        ? HeaderSize + (ttlMode << 1)
+                    int respOff = (klf & MultiTtlBit) == 0
+                        ? FixedInlineRespOffset
                         : HeaderSize + 2 + (Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, HeaderSize)) << 1);
                     if (MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref slotRef, respOff + 12), keyLen - 1)
                         .SequenceEqual(key[..(keyLen - 1)]))
@@ -1038,14 +1144,15 @@ internal sealed class CompiledInlineTier
 
         if ((klf & OverflowBit) == 0)
         {
-            int ttlMode = klf >> TtlModeShift;
             int ttlCount;
-            int ttlOff = HeaderSize;
+            int ttlOff;
             int respOff;
-            if (ttlMode < 3)
+            if ((klf & MultiTtlBit) == 0)
             {
-                ttlCount = ttlMode;
-                respOff = HeaderSize + (ttlMode << 1);
+                uint ttlPair = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref slotRef, OffInlineTtlPair));
+                ttlCount = ttlPair == 0u ? 0 : (ttlPair >> 16) == 0u ? 1 : 2;
+                ttlOff = OffInlineTtlPair;
+                respOff = FixedInlineRespOffset;
             }
             else
             {

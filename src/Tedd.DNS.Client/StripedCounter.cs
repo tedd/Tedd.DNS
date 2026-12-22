@@ -1,122 +1,182 @@
-using System.Collections.Concurrent;
-using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Tedd.DNS.Client;
 
-/// <summary>
-/// A monotonic counter for many threads with zero per-increment P/Invokes or atomic RMWs on 64-bit runtimes.
-/// Each thread claims an exclusive 128-byte-padded slot once for its lifetime and increments it with a plain
-/// 64-bit store; overflow threads beyond the slot table fall back to a shared atomic counter.
-/// </summary>
-internal sealed class StripedCounter
+internal static class StripedCounterRegistry
 {
-    /// <summary>Longs between two slots: 128 bytes (two cache lines), avoiding false sharing and adjacent-line prefetching.</summary>
-    private const int Stride = 16;
+    /// <summary>Longs between two exclusive slots: 64 bytes (one x64 cache line), preventing false sharing.</summary>
+    internal const int Stride = 8;
+    internal const int StrideShift = 3;
 
-    private static readonly int s_slotCount = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Clamp(Environment.ProcessorCount * 2, 16, 256));
-    private static readonly ConcurrentStack<int> s_freeSlots = new();
-    private static int s_nextSlot;
+    /// <summary>
+    /// 256 direct-mapped exclusive slots indexed by the current thread's 64 KB stack region
+    /// (<c>(nuint)&amp;local &gt;&gt; 16</c>). Because every live OS thread owns strictly disjoint
+    /// 64 KB-aligned virtual stack pages, claiming a slot write-once with the stack page tag guarantees
+    /// 100% single-writer ownership with ZERO function calls and ZERO atomics on the hot path.
+    /// </summary>
+    internal const int DirectSlots = 256;
+    internal const int DirectMask = DirectSlots - 1;
+    internal const int OverflowIndex = DirectSlots * Stride;
+    internal const int ArrayLength = (DirectSlots + 1) * Stride;
 
-    [ThreadStatic]
-    private static int t_slot;
+    /// <summary>
+    /// Byte offset into <c>long[]</c> directly extracted from bits 20..27 of the stack pointer
+    /// (<c>(sp &gt;&gt; 14) &amp; 0x3FC0</c>): 256 consecutive 1 MB OS thread stacks map to 256 distinct
+    /// 64-byte cache lines in 2 instructions with zero collisions, executable in parallel with <c>sp &gt;&gt; 16</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static nuint SlotByteOffsetForStackPointer(nuint stackPointer)
+        => (nuint)(((ulong)stackPointer >> 14) & 0x3FC0UL);
 
-    [ThreadStatic]
-    private static ThreadSlotLease? t_lease;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static nuint SlotByteOffsetForStackPage(ulong stackPage)
+        => (nuint)((stackPage << 2) & 0x3FC0UL);
+}
 
-    /// <summary>Returns a thread's exclusive slot index to <see cref="s_freeSlots"/> when the thread exits.</summary>
-    private sealed class ThreadSlotLease(int slot)
-    {
-        ~ThreadSlotLease() => s_freeSlots.Push(slot);
-    }
-
-    // Slot 0 is unused padding away from the array header; indices 1.._exclusiveCount are exclusive per-thread slots.
+/// <summary>
+/// A single-field, zero-indirection, zero-call monotonic counter with 256 cache-line-isolated exclusive slots
+/// keyed by the calling thread's 64 KB stack page tag, plus an atomic overflow slot for rare hash collisions.
+/// </summary>
+internal readonly struct StripedCounter
+{
     private readonly long[] _slots;
-    private readonly int _exclusiveCount;
-    private long _overflow;
 
     public StripedCounter()
     {
-        _exclusiveCount = s_slotCount;
-        _slots = new long[(_exclusiveCount + 2) * Stride];
+        _slots = new long[StripedCounterRegistry.ArrayLength];
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int AcquireSlotSlow()
-    {
-        if (s_freeSlots.TryPop(out int recycled))
-        {
-            t_slot = recycled;
-            t_lease = new ThreadSlotLease(recycled);
-            return recycled;
-        }
-        int allocated = Interlocked.Increment(ref s_nextSlot);
-        if (allocated <= s_slotCount)
-        {
-            t_slot = allocated;
-            t_lease = new ThreadSlotLease(allocated);
-            return allocated;
-        }
-        // Beyond fixed table capacity: mark with -1 so this thread uses _overflow without retrying.
-        t_slot = -1;
-        return -1;
-    }
+    /// <summary>Exposes the underlying slot array for zero-call leaf hit increments.</summary>
+    internal long[] Slots => _slots;
+
+    public static void WarmupCurrentThread() { }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Increment()
+    public unsafe void Increment()
     {
-        int slot = t_slot;
-        if (slot == 0) slot = AcquireSlotSlow();
-        if (IntPtr.Size == 8 && (uint)(slot - 1) < (uint)_exclusiveCount)
+        if (IntPtr.Size == 8)
         {
-            ref long target = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_slots), (nuint)slot * Stride);
-            target++;
+            Unsafe.SkipInit(out int stackMarker);
+            ulong stackPage = (ulong)(nuint)Unsafe.AsPointer(ref stackMarker) >> 16;
+            ref long slot = ref Unsafe.AddByteOffset(ref MemoryMarshal.GetArrayDataReference(_slots), StripedCounterRegistry.SlotByteOffsetForStackPage(stackPage));
+            if (Unsafe.Add(ref slot, 1) == (long)stackPage)
+            {
+                slot++;
+                return;
+            }
+            ClaimAndIncrementSlow(stackPage);
             return;
         }
-        IncrementOverflow(slot);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Add(long value)
-    {
-        int slot = t_slot;
-        if (slot == 0) slot = AcquireSlotSlow();
-        if (IntPtr.Size == 8 && (uint)(slot - 1) < (uint)_exclusiveCount)
-        {
-            ref long target = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_slots), (nuint)slot * Stride);
-            target += value;
-            return;
-        }
-        AddOverflow(slot, value);
+        Interlocked.Increment(ref _slots[StripedCounterRegistry.OverflowIndex]);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void IncrementOverflow(int slot)
+    internal void ClaimAndIncrementSlow(ulong stackPage)
     {
-        if (IntPtr.Size != 8 && (uint)(slot - 1) < (uint)_exclusiveCount)
-            Interlocked.Increment(ref _slots[slot * Stride]);
-        else
-            Interlocked.Increment(ref _overflow);
+        if (IntPtr.Size == 8 && stackPage != 0UL)
+        {
+            ref long slot = ref Unsafe.AddByteOffset(ref MemoryMarshal.GetArrayDataReference(_slots), StripedCounterRegistry.SlotByteOffsetForStackPage(stackPage));
+            ref long ownerRef = ref Unsafe.Add(ref slot, 1);
+            long owner = Volatile.Read(ref ownerRef);
+            if (owner == 0L)
+            {
+                owner = Interlocked.CompareExchange(ref ownerRef, (long)stackPage, 0L);
+                if (owner == 0L) owner = (long)stackPage;
+            }
+            if (owner == (long)stackPage)
+            {
+                slot++;
+                return;
+            }
+        }
+        Interlocked.Increment(ref _slots[StripedCounterRegistry.OverflowIndex]);
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private void AddOverflow(int slot, long value)
-    {
-        if (IntPtr.Size != 8 && (uint)(slot - 1) < (uint)_exclusiveCount)
-            Interlocked.Add(ref _slots[slot * Stride], value);
-        else
-            Interlocked.Add(ref _overflow, value);
-    }
-
-    /// <summary>The cumulative sum of all slots.</summary>
+    /// <summary>The cumulative sum across all exclusive slots and the overflow slot.</summary>
     public long Read()
     {
-        long sum = Volatile.Read(ref _overflow);
         long[] slots = _slots;
-        int end = (_exclusiveCount + 1) * Stride;
-        for (int i = Stride; i < end; i += Stride)
+        long sum = Volatile.Read(ref slots[StripedCounterRegistry.OverflowIndex]);
+        for (int i = 0; i < StripedCounterRegistry.OverflowIndex; i += StripedCounterRegistry.Stride)
             sum += Volatile.Read(ref slots[i]);
         return sum;
+    }
+}
+
+/// <summary>
+/// A paired per-thread counter (first + second + owner tag stored side-by-side inside one 64-byte cache line)
+/// so <see cref="DnsTrafficMetrics.CountLookup"/> touches only one cache line with zero calls.
+/// </summary>
+internal readonly struct StripedCounterPair
+{
+    private readonly long[] _slots;
+
+    public StripedCounterPair()
+    {
+        _slots = new long[StripedCounterRegistry.ArrayLength];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public unsafe void IncrementLookupAndOptionalHit(bool hit)
+    {
+        if (IntPtr.Size == 8)
+        {
+            Unsafe.SkipInit(out int stackMarker);
+            ulong stackPage = (ulong)(nuint)Unsafe.AsPointer(ref stackMarker) >> 16;
+            ref long slot = ref Unsafe.AddByteOffset(ref MemoryMarshal.GetArrayDataReference(_slots), StripedCounterRegistry.SlotByteOffsetForStackPage(stackPage));
+            if (Unsafe.Add(ref slot, 2) == (long)stackPage)
+            {
+                slot++;
+                if (hit) Unsafe.Add(ref slot, 1)++;
+                return;
+            }
+            ClaimAndIncrementSlow(stackPage, hit);
+            return;
+        }
+        IncrementAtomic(hit);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ClaimAndIncrementSlow(ulong stackPage, bool hit)
+    {
+        if (IntPtr.Size == 8 && stackPage != 0UL)
+        {
+            ref long slot = ref Unsafe.AddByteOffset(ref MemoryMarshal.GetArrayDataReference(_slots), StripedCounterRegistry.SlotByteOffsetForStackPage(stackPage));
+            ref long ownerRef = ref Unsafe.Add(ref slot, 2);
+            long owner = Volatile.Read(ref ownerRef);
+            if (owner == 0L)
+            {
+                owner = Interlocked.CompareExchange(ref ownerRef, (long)stackPage, 0L);
+                if (owner == 0L) owner = (long)stackPage;
+            }
+            if (owner == (long)stackPage)
+            {
+                slot++;
+                if (hit) Unsafe.Add(ref slot, 1)++;
+                return;
+            }
+        }
+        IncrementAtomic(hit);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void IncrementAtomic(bool hit)
+    {
+        Interlocked.Increment(ref _slots[StripedCounterRegistry.OverflowIndex]);
+        if (hit) Interlocked.Increment(ref _slots[StripedCounterRegistry.OverflowIndex + 1]);
+    }
+
+    public (long First, long Second) ReadBoth()
+    {
+        long[] slots = _slots;
+        long s0 = Volatile.Read(ref slots[StripedCounterRegistry.OverflowIndex]);
+        long s1 = Volatile.Read(ref slots[StripedCounterRegistry.OverflowIndex + 1]);
+        for (int i = 0; i < StripedCounterRegistry.OverflowIndex; i += StripedCounterRegistry.Stride)
+        {
+            s0 += Volatile.Read(ref slots[i]);
+            s1 += Volatile.Read(ref slots[i + 1]);
+        }
+        return (s0, s1);
     }
 }

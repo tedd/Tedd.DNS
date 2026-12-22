@@ -159,7 +159,13 @@ public sealed class CachingDnsClient : IDnsClient
     private readonly Shard[] _shards = [new Shard()];
     private readonly CancellationTokenSource _lifetime = new();
 
+    [ThreadStatic]
+    private static uint t_overlayProbeCounter;
+
     private volatile CacheSnapshot _snapshot = CacheSnapshot.Empty;
+    private volatile CompiledInlineTier? _fastGen2;
+    private volatile CompiledInlineTier? _fastGen2WithMetrics;
+    private DnsTrafficMetrics? _metrics;
     private volatile bool _trackChanges;
     private List<ChangeRecord>? _changeRecords;
     private byte[]? _changeKeyArena;
@@ -200,6 +206,8 @@ public sealed class CachingDnsClient : IDnsClient
         _timestampFrequency = _time.TimestampFrequency;
         _useSystemClock = timeProvider is null || ReferenceEquals(timeProvider, TimeProvider.System);
         _keyPrefixLength = keyPrefixLength;
+        if (_useSystemClock) CachedSystemClock.EnsureStarted();
+        StripedCounter.WarmupCurrentThread();
         Upstream = new UpstreamClient(this);
     }
 
@@ -228,7 +236,33 @@ public sealed class CachingDnsClient : IDnsClient
     /// The traffic metrics that this cache adds to (lookups and their time, stores, removals), or null. Several caches can
     /// share one. Set it before the cache is in use.
     /// </summary>
-    public DnsTrafficMetrics? Metrics { get; set; }
+    public DnsTrafficMetrics? Metrics
+    {
+        get => _metrics;
+        set
+        {
+            lock (_writeLock)
+            {
+                _metrics = value;
+                RefreshFastGen2UnderLock(_snapshot);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void PublishSnapshotUnderLock(CacheSnapshot snap)
+    {
+        _snapshot = snap;
+        RefreshFastGen2UnderLock(snap);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void RefreshFastGen2UnderLock(CacheSnapshot snap)
+    {
+        CompiledInlineTier? steady = _useSystemClock && snap.Overlay is null && snap.Gen3 is null ? snap.Gen2 : null;
+        _fastGen2WithMetrics = steady;
+        _fastGen2 = _metrics is null ? steady : null;
+    }
 
     /// <summary>
     /// The upstream path of this cache: a query through it does not read the cache, stores the response, and has no
@@ -300,7 +334,7 @@ public sealed class CachingDnsClient : IDnsClient
     {
         ArgumentNullException.ThrowIfNull(consumer);
         if (!_trackChanges) return 0;
-        long now = Now, unixNow = _time.GetUtcNow().ToUnixTimeMilliseconds();
+        long now = NowExact, unixNow = _time.GetUtcNow().ToUnixTimeMilliseconds();
         int added = 0;
         Span<byte> keyScratch = stackalloc byte[PartitionPrefixLength + MaxKeyLength];
 
@@ -435,7 +469,7 @@ public sealed class CachingDnsClient : IDnsClient
     {
         if (key.Length is < 6 or > MaxKeyLength || response.Length > ushort.MaxValue || !DnsHeader.TryRead(response, out _)) return false;
         if (expiresAtUnixMs <= storedAtUnixMs) return false;
-        long now = Now, unixNow = _time.GetUtcNow().ToUnixTimeMilliseconds();
+        long now = NowExact, unixNow = _time.GetUtcNow().ToUnixTimeMilliseconds();
         // The clocks of two servers can differ: a time in the future is now.
         long storedAt = now - Math.Max(0, unixNow - storedAtUnixMs);
         long expiresAt = now + Math.Clamp(expiresAtUnixMs - unixNow, -(long.MaxValue / 4), (long)_options.MaxTtl * 1000);
@@ -605,7 +639,7 @@ public sealed class CachingDnsClient : IDnsClient
                 gen1 = new ActiveTier(targetCap, targetCap * 2, dataCap);
                 // Insert BEFORE publishing the new Gen 1 so readers never probe an empty overlay.
                 gen1.PutForWriter(-1, hash, key, response, ttls, storedAt, ttlMs, replacedOffsetMs, newState, out _);
-                _snapshot = new CacheSnapshot(snap.Gen2, new ActiveOverlay(gen1, freezing), snap.Gen3);
+                PublishSnapshotUnderLock(new CacheSnapshot(snap.Gen2, new ActiveOverlay(gen1, freezing), snap.Gen3));
                 // Mark older tier copy Superseded AFTER publishing Gen 1 so concurrent readers never miss!
                 MarkOlderSuperseded(freezing, frEntry, snap.Gen2, g2Slot, snap.Gen3, g3Chunk, g3Off);
             }
@@ -636,7 +670,41 @@ public sealed class CachingDnsClient : IDnsClient
                         cBucket = compacted.FindBucketForWriter(hash, key);
                     }
                     compacted.PutForWriter(cBucket, hash, key, response, ttls, storedAt, ttlMs, replacedOffsetMs, newState, out _);
-                    _snapshot = new CacheSnapshot(snap.Gen2, new ActiveOverlay(compacted, null), snap.Gen3);
+                    PublishSnapshotUnderLock(new CacheSnapshot(snap.Gen2, new ActiveOverlay(compacted, null), snap.Gen3));
+                    MarkOlderSuperseded(freezing, frEntry, snap.Gen2, g2Slot, snap.Gen3, g3Chunk, g3Off);
+                }
+                else if (freezing is null
+                    && gen2Count >= 8_192
+                    && !_lifetime.IsCancellationRequested
+                    && Volatile.Read(ref _activeRefreshes) == 0
+                    && Interlocked.CompareExchange(ref _bgCompiling, 1, 0) == 0)
+                {
+                    // Non-blocking freeze promotion: move full Gen 1 to Freezing, allocate a fresh Gen 1 for this
+                    // write, release _writeLock in <200 ns, and batch-compile into Gen 2/Gen 3 on the ThreadPool!
+                    int nextGen1Cap = ChooseGen1BucketCapacity(gen2Count);
+                    var nextGen1 = new ActiveTier(nextGen1Cap, nextGen1Cap * 2, Math.Max(payloadBytes * 2, nextGen1Cap * 160));
+                    nextGen1.PutForWriter(-1, hash, key, response, ttls, storedAt, ttlMs, replacedOffsetMs, newState, out _);
+                    long startEpoch = _structuralEpoch;
+                    long startDeleteVer = _deleteVersion;
+                    PublishSnapshotUnderLock(new CacheSnapshot(snap.Gen2, new ActiveOverlay(nextGen1, gen1), snap.Gen3));
+                    // Mark older copies superseded AFTER publishing nextGen1!
+                    if (g1Bucket >= 0)
+                        CacheEntryState.TryMarkDead(ref gen1.Entries[gen1.Buckets[g1Bucket].EntryIndex].State, CacheEntryState.Superseded);
+                    MarkOlderSuperseded(null, -1, snap.Gen2, g2Slot, snap.Gen3, g3Chunk, g3Off);
+                    var bgSnap = new CacheSnapshot(snap.Gen2, new ActiveOverlay(null, gen1), snap.Gen3);
+                    ThreadPool.UnsafeQueueUserWorkItem(
+                        static s => s.Client.CompleteFrozenBackgroundCompile(s.Snap, s.Frozen, s.Epoch, s.DelVer),
+                        (Client: this, Snap: bgSnap, Frozen: gen1, Epoch: startEpoch, DelVer: startDeleteVer),
+                        preferLocal: false);
+                }
+                else if (freezing is not null && gen1.BucketCapacity < 65_536)
+                {
+                    // Background compile is already in flight: expand Gen 1 in place (<0.5 ms) instead of blocking writers on a sync Gen 2 rebuild!
+                    int biggerCap = Math.Min(65_536, gen1.BucketCapacity * 2);
+                    ActiveTier expanded = gen1.CompactSelf(biggerCap);
+                    int eBucket = expanded.FindBucketForWriter(hash, key);
+                    expanded.PutForWriter(eBucket, hash, key, response, ttls, storedAt, ttlMs, replacedOffsetMs, newState, out _);
+                    PublishSnapshotUnderLock(new CacheSnapshot(snap.Gen2, new ActiveOverlay(expanded, freezing), snap.Gen3));
                     MarkOlderSuperseded(freezing, frEntry, snap.Gen2, g2Slot, snap.Gen3, g3Chunk, g3Off);
                 }
                 else
@@ -728,7 +796,7 @@ public sealed class CachingDnsClient : IDnsClient
         }
 
         _structuralEpoch++;
-        _snapshot = new CacheSnapshot(newGen2, new ActiveOverlay(nextGen1, null), newGen3);
+        PublishSnapshotUnderLock(new CacheSnapshot(newGen2, new ActiveOverlay(nextGen1, null), newGen3));
         // Mark old snapshot's copies superseded too (for any reader still finishing on old snap)
         MarkOlderSuperseded(freezing, frEntry, snap.Gen2, g2Slot, snap.Gen3, g3Chunk, g3Off);
     }
@@ -793,78 +861,93 @@ public sealed class CachingDnsClient : IDnsClient
                 startEpoch = _structuralEpoch;
                 startDeleteVer = _deleteVersion;
                 // Freeze Gen 1 so concurrent writers allocate a fresh Gen 1 without stalling.
-                _snapshot = new CacheSnapshot(snap.Gen2, new ActiveOverlay(null, frozen), snap.Gen3);
+                PublishSnapshotUnderLock(new CacheSnapshot(snap.Gen2, new ActiveOverlay(null, frozen), snap.Gen3));
             }
 
             // Compile off the write lock so neither readers nor writers block!
-            (CompiledInlineTier? newGen2, CompiledArchiveTier? newGen3, _) = BuildCompiledTiers(
-                snap.Gen2, frozen, null, snap.Gen3,
-                now: 0, retention: 0, filterPastRetention: false, maxLimit: int.MaxValue, metrics: null, countMetrics: false);
-
-            lock (_writeLock)
-            {
-                if (_lifetime.IsCancellationRequested
-                    || _structuralEpoch != startEpoch
-                    || _deleteVersion != startDeleteVer)
-                {
-                    // Structural mutation or deletion happened concurrently: keep existing snapshot cleanly
-                    // (except if Freezing is still our frozen tier, leave it until next compile or promote).
-                    CacheSnapshot cur = _snapshot;
-                    if (cur.Overlay is { } cov && ReferenceEquals(cov.Freezing, frozen))
-                    {
-                        // Reconcile by synchronously rebuilding under lock only if nothing invalidated it.
-                        if (!_lifetime.IsCancellationRequested && _structuralEpoch == startEpoch)
-                        {
-                            (CompiledInlineTier? g2Sync, CompiledArchiveTier? g3Sync, int liveSync) = BuildCompiledTiers(
-                                cur.Gen2, cur.Overlay.Gen1, cur.Overlay.Freezing, cur.Gen3,
-                                now: 0, retention: 0, filterPastRetention: false, maxLimit: int.MaxValue, metrics: null, countMetrics: false);
-                            _structuralEpoch++;
-                            _snapshot = liveSync == 0 ? CacheSnapshot.Empty : new CacheSnapshot(g2Sync, null, g3Sync);
-                            Volatile.Write(ref _entryCount, liveSync);
-                        }
-                    }
-                    return;
-                }
-
-                CacheSnapshot latest = _snapshot;
-                ActiveTier? concurrentGen1 = latest.Overlay?.Gen1;
-                if (concurrentGen1 is not null)
-                {
-                    // Supersede any keys written concurrently into concurrentGen1 while we were compiling!
-                    int used = concurrentGen1.EntryCount;
-                    for (int i = 0; i < used; i++)
-                    {
-                        ref ActiveTier.Entry e = ref concurrentGen1.Entries[i];
-                        if ((Volatile.Read(ref e.State) & CacheEntryState.DeadMask) != 0u) continue;
-                        ReadOnlySpan<byte> k = concurrentGen1.GetKeySpan(in e);
-                        if (newGen2 is not null)
-                        {
-                            int sIdx = newGen2.TryFindSlot(e.Hash, k);
-                            if (sIdx >= 0)
-                            {
-                                ref byte sRef = ref newGen2.GetSlotRef(sIdx);
-                                CacheEntryState.TryMarkDead(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState)), CacheEntryState.Superseded);
-                            }
-                        }
-                        if (newGen3 is not null && newGen3.TryFind(e.Hash, k, out int nc, out int no))
-                        {
-                            ref byte eRef = ref newGen3.GetEntryRef(nc, no);
-                            CacheEntryState.TryMarkDead(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState)), CacheEntryState.Superseded);
-                        }
-                    }
-                    _structuralEpoch++;
-                    _snapshot = new CacheSnapshot(newGen2, new ActiveOverlay(concurrentGen1, null), newGen3);
-                }
-                else
-                {
-                    _structuralEpoch++;
-                    _snapshot = newGen2 is null && newGen3 is null ? CacheSnapshot.Empty : new CacheSnapshot(newGen2, null, newGen3);
-                }
-            }
+            FinishBackgroundCompileWork(snap, frozen, startEpoch, startDeleteVer);
         }
         finally
         {
             Volatile.Write(ref _bgCompiling, 0);
+        }
+    }
+
+    private void CompleteFrozenBackgroundCompile(CacheSnapshot snap, ActiveTier frozen, long startEpoch, long startDeleteVer)
+    {
+        try
+        {
+            if (_lifetime.IsCancellationRequested) return;
+            FinishBackgroundCompileWork(snap, frozen, startEpoch, startDeleteVer);
+        }
+        finally
+        {
+            Volatile.Write(ref _bgCompiling, 0);
+        }
+    }
+
+    private void FinishBackgroundCompileWork(CacheSnapshot snap, ActiveTier frozen, long startEpoch, long startDeleteVer)
+    {
+        (CompiledInlineTier? newGen2, CompiledArchiveTier? newGen3, _) = BuildCompiledTiers(
+            snap.Gen2, frozen, null, snap.Gen3,
+            now: 0, retention: 0, filterPastRetention: false, maxLimit: int.MaxValue, metrics: null, countMetrics: false);
+
+        lock (_writeLock)
+        {
+            if (_lifetime.IsCancellationRequested
+                || _structuralEpoch != startEpoch
+                || _deleteVersion != startDeleteVer)
+            {
+                CacheSnapshot cur = _snapshot;
+                if (cur.Overlay is { } cov && ReferenceEquals(cov.Freezing, frozen))
+                {
+                    if (!_lifetime.IsCancellationRequested && _structuralEpoch == startEpoch)
+                    {
+                        (CompiledInlineTier? g2Sync, CompiledArchiveTier? g3Sync, int liveSync) = BuildCompiledTiers(
+                            cur.Gen2, cur.Overlay.Gen1, cur.Overlay.Freezing, cur.Gen3,
+                            now: 0, retention: 0, filterPastRetention: false, maxLimit: int.MaxValue, metrics: null, countMetrics: false);
+                        _structuralEpoch++;
+                        PublishSnapshotUnderLock(liveSync == 0 ? CacheSnapshot.Empty : new CacheSnapshot(g2Sync, null, g3Sync));
+                        Volatile.Write(ref _entryCount, liveSync);
+                    }
+                }
+                return;
+            }
+
+            CacheSnapshot latest = _snapshot;
+            ActiveTier? concurrentGen1 = latest.Overlay?.Gen1;
+            if (concurrentGen1 is not null)
+            {
+                // Supersede any keys written concurrently into concurrentGen1 while we were compiling!
+                int used = concurrentGen1.EntryCount;
+                for (int i = 0; i < used; i++)
+                {
+                    ref ActiveTier.Entry e = ref concurrentGen1.Entries[i];
+                    if ((Volatile.Read(ref e.State) & CacheEntryState.DeadMask) != 0u) continue;
+                    ReadOnlySpan<byte> k = concurrentGen1.GetKeySpan(in e);
+                    if (newGen2 is not null)
+                    {
+                        int sIdx = newGen2.TryFindSlot(e.Hash, k);
+                        if (sIdx >= 0)
+                        {
+                            ref byte sRef = ref newGen2.GetSlotRef(sIdx);
+                            CacheEntryState.TryMarkDead(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref sRef, CompiledInlineTier.OffState)), CacheEntryState.Superseded);
+                        }
+                    }
+                    if (newGen3 is not null && newGen3.TryFind(e.Hash, k, out int nc, out int no))
+                    {
+                        ref byte eRef = ref newGen3.GetEntryRef(nc, no);
+                        CacheEntryState.TryMarkDead(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref eRef, CompiledArchiveTier.OffState)), CacheEntryState.Superseded);
+                    }
+                }
+                _structuralEpoch++;
+                PublishSnapshotUnderLock(new CacheSnapshot(newGen2, new ActiveOverlay(concurrentGen1, null), newGen3));
+            }
+            else
+            {
+                _structuralEpoch++;
+                PublishSnapshotUnderLock(newGen2 is null && newGen3 is null ? CacheSnapshot.Empty : new CacheSnapshot(newGen2, null, newGen3));
+            }
         }
     }
 
@@ -1269,7 +1352,7 @@ public sealed class CachingDnsClient : IDnsClient
         {
             _structuralEpoch++;
             _deleteVersion++;
-            _snapshot = CacheSnapshot.Empty;
+            PublishSnapshotUnderLock(CacheSnapshot.Empty);
             Volatile.Write(ref _entryCount, 0);
             ClearChangeBuffersUnderLock();
         }
@@ -1294,6 +1377,7 @@ public sealed class CachingDnsClient : IDnsClient
             {
                 _deleteVersion++;
                 Interlocked.Add(ref _entryCount, -removed);
+                RefreshFastGen2UnderLock(_snapshot);
                 CompactIfMostlyDeadUnderLock();
             }
         }
@@ -1338,6 +1422,7 @@ public sealed class CachingDnsClient : IDnsClient
             {
                 _deleteVersion++;
                 Interlocked.Add(ref _entryCount, -removed);
+                RefreshFastGen2UnderLock(_snapshot);
                 CompactIfMostlyDeadUnderLock();
             }
         }
@@ -1386,7 +1471,7 @@ public sealed class CachingDnsClient : IDnsClient
                 }
                 _structuralEpoch++;
                 _deleteVersion++;
-                _snapshot = CacheSnapshot.Empty;
+                PublishSnapshotUnderLock(CacheSnapshot.Empty);
                 Volatile.Write(ref _entryCount, 0);
                 ClearChangeBuffersUnderLock();
                 return total;
@@ -1406,6 +1491,7 @@ public sealed class CachingDnsClient : IDnsClient
                 {
                     _deleteVersion++;
                     Interlocked.Add(ref _entryCount, -removed);
+                    RefreshFastGen2UnderLock(_snapshot);
                     CompactIfMostlyDeadUnderLock();
                 }
                 return removed;
@@ -1559,7 +1645,7 @@ public sealed class CachingDnsClient : IDnsClient
         if (live <= 0)
         {
             _structuralEpoch++;
-            _snapshot = CacheSnapshot.Empty;
+            PublishSnapshotUnderLock(CacheSnapshot.Empty);
             Volatile.Write(ref _entryCount, 0);
             return;
         }
@@ -1571,16 +1657,23 @@ public sealed class CachingDnsClient : IDnsClient
                 snap.Gen2, snap.Overlay?.Gen1, snap.Overlay?.Freezing, snap.Gen3,
                 now: 0, retention: 0, filterPastRetention: false, maxLimit: int.MaxValue, metrics: null, countMetrics: false);
             _structuralEpoch++;
-            _snapshot = rebuilt == 0 ? CacheSnapshot.Empty : new CacheSnapshot(g2, null, g3);
+            PublishSnapshotUnderLock(rebuilt == 0 ? CacheSnapshot.Empty : new CacheSnapshot(g2, null, g3));
             Volatile.Write(ref _entryCount, rebuilt);
         }
     }
 
-    /// <summary>The time in milliseconds of a monotonic clock.</summary>
+    /// <summary>The time in milliseconds of a monotonic clock (cached 15 ms system tick on reads, exact on custom TimeProvider).</summary>
     private long Now
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => _useSystemClock ? Environment.TickCount64 : GetCustomNowMs();
+        get => _useSystemClock ? Volatile.Read(ref CachedTickHolder.TickMs) : GetCustomNowMs();
+    }
+
+    /// <summary>Exact monotonic millisecond clock that also refreshes <see cref="CachedTickHolder.TickMs"/> on writes/maintenance.</summary>
+    private long NowExact
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _useSystemClock ? CachedSystemClock.Refresh() : GetCustomNowMs();
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1690,22 +1783,451 @@ public sealed class CachingDnsClient : IDnsClient
     /// </summary>
     /// <returns>The response length, or 0 for a miss.</returns>
     [SkipLocalsInit]
-    public int TryGetCached(ReadOnlySpan<byte> query, Span<byte> responseBuffer)
+    public unsafe int TryGetCached(ReadOnlySpan<byte> query, Span<byte> responseBuffer)
     {
-        if (Metrics is { } metrics)
+        CompiledInlineTier? gen2 = _fastGen2;
+        int qLen = query.Length;
+        // ZERO-CALL, ZERO-SPILL LEAF HOT PATH: steady-state Gen 2 canonical inline lookup for plain queries
+        // with 16..32 byte questions ([QNAME][QTYPE][QCLASS], i.e. nameLen = 12..28, qLen = 28..44).
+        // Fixed response offset 36 (16B-aligned question at 48), single-compare klf tag, 2-load Vector128
+        // question compare, 2-load Vector256 copy, zero-STLF ID/RD/TTL patch, zero-call stack-page hit increment.
+        if (Sse42.X64.IsSupported && Avx.IsSupported && BitConverter.IsLittleEndian
+            && gen2 is not null && (uint)(qLen - 28) <= 16u)
+        {
+            ref byte qRef = ref MemoryMarshal.GetReference(query);
+            if ((Unsafe.Add(ref qRef, 2) & 0xF8) != 0) return 0;
+            if (Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref qRef, 4)) != 0x0000_0000_0000_0100UL)
+                return TryGetCachedSlowDispatch(query, responseBuffer);
+
+            uint keyFlags = (uint)(Unsafe.Add(ref qRef, 3) & 0x10) >> 4;
+            uint questionLen = (uint)(qLen - DnsHeader.Size);
+            nuint qTail = (nuint)(qLen - 28); // questionLen - 16 (0..16)
+            ref byte questionRef = ref Unsafe.Add(ref qRef, DnsHeader.Size);
+
+            ulong w0 = Unsafe.ReadUnaligned<ulong>(ref questionRef) | DnsCacheSimd.AsciiCaseBitMask;
+            ulong w2 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref questionRef, qTail)) | DnsCacheSimd.AsciiCaseBitMask;
+            uint c0 = (uint)Sse42.X64.Crc32(DnsCacheSimd.HashSeed0 ^ questionLen, w0 + (w2 << 1));
+            ulong w1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref questionRef, 8)) | DnsCacheSimd.AsciiCaseBitMask;
+            ulong w3 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref questionRef, qTail + 8)) | DnsCacheSimd.AsciiCaseBitMask;
+            uint c1 = (uint)Sse42.X64.Crc32(DnsCacheSimd.HashSeed1 ^ keyFlags, w1 + (w3 << 2));
+            uint hash = (c0 ^ c1) | 0x8000_0000u;
+
+            // Single 16-bit tag verifies KeyLen, KeyFlags, Overflow=0, Canonical=1, MultiTtl=0 (respOff=36), RespLen in 32..64!
+            uint expectedFast = (questionLen + 1u) | (keyFlags << CompiledInlineTier.KeyFlagsShift) | CompiledInlineTier.FastInlineTagBits;
+            // gen2 is kept live through HotSamplingActive check below, so pinned AlignedSlotsAddr is 100% GC-safe.
+            ref byte baseRef = ref Unsafe.AsRef<byte>((void*)gen2.AlignedSlotsAddr);
+            int mask = gen2.Mask;
+            int idx = (int)hash & mask;
+
+            while (true)
+            {
+                ref byte slotRef = ref Unsafe.Add(ref baseRef, (nuint)idx << CompiledInlineTier.SlotShift);
+                uint bh = Unsafe.ReadUnaligned<uint>(ref slotRef);
+                if (bh == 0u)
+                    return FinishMissOrHotFallback(gen2, hash, expectedFast, query, responseBuffer);
+
+                if (bh == hash)
+                {
+                    uint klf = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffKeyLenAndFlags));
+                    if (klf == expectedFast)
+                    {
+                        ref byte storedQuestion = ref Unsafe.Add(ref slotRef, CompiledInlineTier.FixedInlineQuestionOffset);
+                        Vector128<byte> d0 = Vector128.LoadUnsafe(ref questionRef) ^ Vector128.LoadUnsafe(ref storedQuestion);
+                        Vector128<byte> d1 = Vector128.LoadUnsafe(ref Unsafe.Add(ref questionRef, qTail)) ^ Vector128.LoadUnsafe(ref Unsafe.Add(ref storedQuestion, qTail));
+                        Vector128<byte> diff = d0 | d1;
+                        if (diff == Vector128<byte>.Zero)
+                        {
+                            uint state = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffState)));
+                            if ((state & (CacheEntryState.DeadMask | CacheEntryState.OriginMask)) != 0u)
+                                return (state & CacheEntryState.Deleted) != 0u ? 0 : TryGetCachedSlowDispatch(query, responseBuffer);
+
+                            long elapsedMs = Volatile.Read(ref CachedTickHolder.TickMs) - Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffStoredAt));
+                            if (elapsedMs >= (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs)))
+                                return TryGetCachedSlowDispatch(query, responseBuffer);
+
+                            DnsCacheOptions opts = _options;
+                            if (((ulong)(uint)opts.KeepFreshCount | (ulong)opts.RefreshAgeSeconds) != 0UL)
+                                return TryGetCachedSlowDispatch(query, responseBuffer);
+
+                            int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffRespLen));
+                            if (respLen > responseBuffer.Length) return 0;
+
+                            ref byte srcRef = ref Unsafe.Add(ref slotRef, CompiledInlineTier.FixedInlineRespOffset);
+                            ref byte dstRef = ref MemoryMarshal.GetReference(responseBuffer);
+                            nuint rTail = (nuint)(respLen - 32);
+                            Vector256<byte> v0 = Vector256.LoadUnsafe(ref srcRef);
+                            Vector256<byte> v1 = Vector256.LoadUnsafe(ref Unsafe.Add(ref srcRef, rTail));
+                            v0.StoreUnsafe(ref dstRef);
+                            v1.StoreUnsafe(ref Unsafe.Add(ref dstRef, rTail));
+
+                            // Patch query ID and RD bit reading byte 2 from read-only srcRef (ZERO STLF stall!).
+                            Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<ushort>(ref Unsafe.Subtract(ref questionRef, DnsHeader.Size)));
+                            Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref srcRef, 2) & 0xFE) | (Unsafe.Add(ref Unsafe.Subtract(ref questionRef, DnsHeader.Size), 2) & 0x01));
+
+                            // Age TTL(s) reading original TTL from read-only srcRef (ZERO STLF stall!).
+                            uint ttlPair = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffInlineTtlPair));
+                            if (elapsedMs >= 1000L && ttlPair != 0u)
+                            {
+                                uint ageSeconds = (uint)elapsedMs / 1000u;
+                                AgeSingleTtlFromSrcBranchless(ref srcRef, ref dstRef, (nuint)(ttlPair & 0xFFFFu), ageSeconds);
+                                nuint off1Ttl = (nuint)(ttlPair >> 16);
+                                if (off1Ttl != 0)
+                                    AgeSingleTtlFromSrcBranchless(ref srcRef, ref dstRef, off1Ttl, ageSeconds);
+                            }
+
+                            // Zero-call thread-exclusive hit increment via current thread's 64 KB stack page tag.
+                            Unsafe.SkipInit(out int stackMarker);
+                            nuint sp = (nuint)Unsafe.AsPointer(ref stackMarker);
+                            ulong stackPage = (ulong)sp >> 16;
+                            ref long hitSlot = ref Unsafe.AddByteOffset(
+                                ref MemoryMarshal.GetArrayDataReference(_hits.Slots),
+                                StripedCounterRegistry.SlotByteOffsetForStackPointer(sp));
+                            if (Unsafe.Add(ref hitSlot, 1) == (long)stackPage)
+                            {
+                                hitSlot++;
+                                // Reading HotSamplingActive also keeps 'gen2' GC-alive through the entire lookup!
+                                if (gen2.HotSamplingActive != 0 && (hitSlot & 31L) == 0L)
+                                    return FinishHitSampleSlow(gen2, idx, hitSlot, respLen);
+                                return respLen;
+                            }
+                            GC.KeepAlive(gen2);
+                            return FinishHitClaimSlow(stackPage, respLen);
+                        }
+                        if ((diff & Vector128.Create(unchecked((byte)~0x20))) == Vector128<byte>.Zero)
+                            return TryGetCachedSlowDispatch(query, responseBuffer);
+                    }
+                    else if ((klf & CompiledInlineTier.KeyLenAndFlagsMask) == (expectedFast & CompiledInlineTier.KeyLenAndFlagsMask))
+                    {
+                        return TryGetCachedSlowDispatch(query, responseBuffer);
+                    }
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        return TryGetCachedSlowDispatch(query, responseBuffer);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int FinishHitClaimSlow(ulong stackPage, int respLen)
+    {
+        _hits.ClaimAndIncrementSlow(stackPage);
+        return respLen;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int FinishHitSampleSlow(CompiledInlineTier gen2, int slotIdx, long threadHitCount, int respLen)
+    {
+        if (gen2.RecordHotSample(slotIdx, threadHitCount) && !_lifetime.IsCancellationRequested)
+        {
+            long delVer = Volatile.Read(ref _deleteVersion);
+            long epoch = Volatile.Read(ref _structuralEpoch);
+            ThreadPool.UnsafeQueueUserWorkItem(
+                static s => s.Client.TryInstallHotTier(s.Gen2, s.Epoch, s.DelVer),
+                (Client: this, Gen2: gen2, Epoch: epoch, DelVer: delVer),
+                preferLocal: false);
+        }
+        return respLen;
+    }
+
+    private void TryInstallHotTier(CompiledInlineTier gen2, long expectedEpoch, long expectedDelVer)
+    {
+        if (_lifetime.IsCancellationRequested) return;
+        CompiledInlineTier? hotTier = gen2.TryCompileHotTier();
+        if (hotTier is null)
+        {
+            gen2.EnterHotSamplingCooldown();
+            return;
+        }
+
+        lock (_writeLock)
+        {
+            if (_lifetime.IsCancellationRequested
+                || _structuralEpoch != expectedEpoch
+                || _deleteVersion != expectedDelVer
+                || !_useSystemClock)
+                return;
+
+            CacheSnapshot snap = _snapshot;
+            if (snap.Overlay is not null || snap.Gen3 is not null || !ReferenceEquals(snap.Gen2, gen2))
+                return;
+
+            hotTier.HotWindowStartHits = _hits.Read();
+            _fastGen2WithMetrics = hotTier;
+            if (_metrics is null) _fastGen2 = hotTier;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int FinishMissOrHotFallback(CompiledInlineTier table, uint hash, uint expectedFast, ReadOnlySpan<byte> query, Span<byte> responseBuffer)
+    {
+        if (table.FallbackGen2 is { } gen2)
+        {
+            // Periodically monitor windowed L0 hot miss rate (1-in-64 misses, zero contention) to adapt to workload shifts.
+            if ((hash & 63u) == 0u)
+            {
+                int sm = Interlocked.Increment(ref table.HotSampledMisses);
+                if ((sm & 255) == 0)
+                {
+                    long nowHits = _hits.Read();
+                    long prevHits = Interlocked.Exchange(ref table.HotWindowStartHits, nowHits);
+                    long windowHits = nowHits - prevHits;
+                    // 256 sampled misses * 64 = 16,384 L0 misses in this window; detach if miss rate > 50% (< 32,768 total hits).
+                    if (windowHits < 32_768L)
+                    {
+                        lock (_writeLock)
+                        {
+                            if (ReferenceEquals(_fastGen2WithMetrics, table))
+                            {
+                                gen2.EnterHotSamplingCooldown();
+                                _fastGen2WithMetrics = gen2;
+                                if (ReferenceEquals(_fastGen2, table)) _fastGen2 = gen2;
+                            }
+                        }
+                    }
+                }
+            }
+            return ProbeFallbackGen2WithHash(gen2, hash, expectedFast, query, responseBuffer);
+        }
+
+        int nameLen = query.Length - 16;
+        ref byte qnameRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(query), DnsHeader.Size);
+        if (Unsafe.Add(ref qnameRef, (nuint)(nameLen - 1)) != 0 || DnsCacheSimd.HasEmbeddedZero8To32(ref qnameRef, nameLen))
+            return TryGetCachedZeroCopy(query, responseBuffer);
+        return 0;
+    }
+
+    /// <summary>Probes the full Gen 2 table directly after an L0 hot-tier miss using the already-computed hash.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int ProbeFallbackGen2WithHash(CompiledInlineTier gen2, uint hash, uint expectedFast, ReadOnlySpan<byte> query, Span<byte> responseBuffer)
+    {
+        int qLen = query.Length;
+        ref byte qRef = ref MemoryMarshal.GetReference(query);
+        ref byte questionRef = ref Unsafe.Add(ref qRef, DnsHeader.Size);
+        nuint qTail = (nuint)(qLen - 28);
+        ref byte baseRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(gen2.Slots), (nuint)gen2.BaseOffset);
+        int mask = gen2.Mask;
+        int idx = (int)hash & mask;
+
+        while (true)
+        {
+            ref byte slotRef = ref Unsafe.Add(ref baseRef, (nuint)idx << CompiledInlineTier.SlotShift);
+            uint bh = Unsafe.ReadUnaligned<uint>(ref slotRef);
+            if (bh == 0u)
+            {
+                int nameLen = qLen - 16;
+                if (Unsafe.Add(ref questionRef, (nuint)(nameLen - 1)) != 0 || DnsCacheSimd.HasEmbeddedZero8To32(ref questionRef, nameLen))
+                    return TryGetCachedZeroCopy(query, responseBuffer);
+                return 0;
+            }
+            if (bh == hash)
+            {
+                uint klf = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffKeyLenAndFlags));
+                if (klf == expectedFast)
+                {
+                    ref byte storedQuestion = ref Unsafe.Add(ref slotRef, CompiledInlineTier.FixedInlineQuestionOffset);
+                    Vector128<byte> d0 = Vector128.LoadUnsafe(ref questionRef) ^ Vector128.LoadUnsafe(ref storedQuestion);
+                    Vector128<byte> d1 = Vector128.LoadUnsafe(ref Unsafe.Add(ref questionRef, qTail)) ^ Vector128.LoadUnsafe(ref Unsafe.Add(ref storedQuestion, qTail));
+                    Vector128<byte> diff = d0 | d1;
+                    if (diff == Vector128<byte>.Zero)
+                    {
+                        uint state = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffState)));
+                        if ((state & (CacheEntryState.DeadMask | CacheEntryState.OriginMask)) != 0u)
+                            return (state & CacheEntryState.Deleted) != 0u ? 0 : TryGetCachedZeroCopy(query, responseBuffer);
+
+                        long elapsedMs = Volatile.Read(ref CachedTickHolder.TickMs) - Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffStoredAt));
+                        if (elapsedMs >= (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs)))
+                            return TryGetCachedZeroCopy(query, responseBuffer);
+
+                        DnsCacheOptions opts = _options;
+                        if (((ulong)(uint)opts.KeepFreshCount | (ulong)opts.RefreshAgeSeconds) != 0UL)
+                            return TryGetCachedZeroCopy(query, responseBuffer);
+
+                        int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffRespLen));
+                        if (respLen > responseBuffer.Length) return 0;
+
+                        ref byte srcRef = ref Unsafe.Add(ref slotRef, CompiledInlineTier.FixedInlineRespOffset);
+                        ref byte dstRef = ref MemoryMarshal.GetReference(responseBuffer);
+                        nuint rTail = (nuint)(respLen - 32);
+                        Vector256<byte> v0 = Vector256.LoadUnsafe(ref srcRef);
+                        Vector256<byte> v1 = Vector256.LoadUnsafe(ref Unsafe.Add(ref srcRef, rTail));
+                        v0.StoreUnsafe(ref dstRef);
+                        v1.StoreUnsafe(ref Unsafe.Add(ref dstRef, rTail));
+
+                        Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<ushort>(ref qRef));
+                        Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref srcRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
+
+                        uint ttlPair = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffInlineTtlPair));
+                        if (elapsedMs >= 1000L && ttlPair != 0u)
+                        {
+                            uint ageSeconds = (uint)elapsedMs / 1000u;
+                            AgeSingleTtlFromSrcBranchless(ref srcRef, ref dstRef, (nuint)(ttlPair & 0xFFFFu), ageSeconds);
+                            nuint off1Ttl = (nuint)(ttlPair >> 16);
+                            if (off1Ttl != 0)
+                                AgeSingleTtlFromSrcBranchless(ref srcRef, ref dstRef, off1Ttl, ageSeconds);
+                        }
+
+                        _hits.Increment();
+                        return respLen;
+                    }
+                    if ((diff & Vector128.Create(unchecked((byte)~0x20))) == Vector128<byte>.Zero)
+                        return TryGetCachedZeroCopy(query, responseBuffer);
+                }
+                else if ((klf & CompiledInlineTier.KeyLenAndFlagsMask) == (expectedFast & CompiledInlineTier.KeyLenAndFlagsMask))
+                {
+                    return TryGetCachedZeroCopy(query, responseBuffer);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AgeSingleTtlFromSrcBranchless(ref byte srcRef, ref byte dstRef, nuint offset, uint ageSeconds)
+    {
+        uint ttl = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref srcRef, offset)));
+        long rem = (long)ttl - ageSeconds;
+        uint aged = (uint)(rem & ~(rem >> 63));
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstRef, offset), BinaryPrimitives.ReverseEndianness(aged));
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int TryGetCachedSlowDispatch(ReadOnlySpan<byte> query, Span<byte> responseBuffer)
+    {
+        if (_metrics is { } metrics)
             return TryGetCachedWithMetrics(metrics, query, responseBuffer);
         return TryGetCachedZeroCopy(query, responseBuffer);
     }
 
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private int TryGetCachedWithMetrics(DnsTrafficMetrics metrics, ReadOnlySpan<byte> query, Span<byte> responseBuffer)
+    private unsafe int TryGetCachedWithMetrics(DnsTrafficMetrics metrics, ReadOnlySpan<byte> query, Span<byte> responseBuffer)
     {
         long start = DnsTrafficMetrics.SampleLookup() ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        int length = TryGetCachedZeroCopy(query, responseBuffer);
+        int length;
+        CompiledInlineTier? gen2 = _fastGen2WithMetrics;
+        int qLen = query.Length;
+        if (Sse42.X64.IsSupported && Avx.IsSupported && BitConverter.IsLittleEndian
+            && gen2 is not null && (uint)(qLen - 28) <= 16u)
+        {
+            length = TryGetCachedFastForMetrics(gen2, query, responseBuffer);
+        }
+        else
+        {
+            length = TryGetCachedZeroCopy(query, responseBuffer);
+        }
         if (start != 0) metrics.RecordLookupTime(start);
         metrics.CountLookup(length > 0);
         return length;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private unsafe int TryGetCachedFastForMetrics(CompiledInlineTier gen2, ReadOnlySpan<byte> query, Span<byte> responseBuffer)
+    {
+        int qLen = query.Length;
+        ref byte qRef = ref MemoryMarshal.GetReference(query);
+        if ((Unsafe.Add(ref qRef, 2) & 0xF8) != 0) return 0;
+        if (Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref qRef, 4)) != 0x0000_0000_0000_0100UL)
+            return TryGetCachedZeroCopy(query, responseBuffer);
+
+        uint keyFlags = (uint)(Unsafe.Add(ref qRef, 3) & 0x10) >> 4;
+        uint questionLen = (uint)(qLen - DnsHeader.Size);
+        nuint qTail = (nuint)(qLen - 28);
+        ref byte questionRef = ref Unsafe.Add(ref qRef, DnsHeader.Size);
+
+        ulong w0 = Unsafe.ReadUnaligned<ulong>(ref questionRef) | DnsCacheSimd.AsciiCaseBitMask;
+        ulong w2 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref questionRef, qTail)) | DnsCacheSimd.AsciiCaseBitMask;
+        uint c0 = (uint)Sse42.X64.Crc32(DnsCacheSimd.HashSeed0 ^ questionLen, w0 + (w2 << 1));
+        ulong w1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref questionRef, 8)) | DnsCacheSimd.AsciiCaseBitMask;
+        ulong w3 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref questionRef, qTail + 8)) | DnsCacheSimd.AsciiCaseBitMask;
+        uint c1 = (uint)Sse42.X64.Crc32(DnsCacheSimd.HashSeed1 ^ keyFlags, w1 + (w3 << 2));
+        uint hash = (c0 ^ c1) | 0x8000_0000u;
+
+        uint expectedFast = (questionLen + 1u) | (keyFlags << CompiledInlineTier.KeyFlagsShift) | CompiledInlineTier.FastInlineTagBits;
+        ref byte baseRef = ref Unsafe.AsRef<byte>((void*)gen2.AlignedSlotsAddr);
+        int mask = gen2.Mask;
+        int idx = (int)hash & mask;
+
+        while (true)
+        {
+            ref byte slotRef = ref Unsafe.Add(ref baseRef, (nuint)idx << CompiledInlineTier.SlotShift);
+            uint bh = Unsafe.ReadUnaligned<uint>(ref slotRef);
+            if (bh == 0u)
+                return FinishMissOrHotFallback(gen2, hash, expectedFast, query, responseBuffer);
+
+            if (bh == hash)
+            {
+                uint klf = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffKeyLenAndFlags));
+                if (klf == expectedFast)
+                {
+                    ref byte storedQuestion = ref Unsafe.Add(ref slotRef, CompiledInlineTier.FixedInlineQuestionOffset);
+                    Vector128<byte> d0 = Vector128.LoadUnsafe(ref questionRef) ^ Vector128.LoadUnsafe(ref storedQuestion);
+                    Vector128<byte> d1 = Vector128.LoadUnsafe(ref Unsafe.Add(ref questionRef, qTail)) ^ Vector128.LoadUnsafe(ref Unsafe.Add(ref storedQuestion, qTail));
+                    Vector128<byte> diff = d0 | d1;
+                    if (diff == Vector128<byte>.Zero)
+                    {
+                        uint state = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffState)));
+                        if ((state & (CacheEntryState.DeadMask | CacheEntryState.OriginMask)) != 0u)
+                            return (state & CacheEntryState.Deleted) != 0u ? 0 : TryGetCachedZeroCopy(query, responseBuffer);
+
+                        long elapsedMs = Volatile.Read(ref CachedTickHolder.TickMs) - Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffStoredAt));
+                        if (elapsedMs >= (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs)))
+                            return TryGetCachedZeroCopy(query, responseBuffer);
+
+                        DnsCacheOptions opts = _options;
+                        if (((ulong)(uint)opts.KeepFreshCount | (ulong)opts.RefreshAgeSeconds) != 0UL)
+                            return TryGetCachedZeroCopy(query, responseBuffer);
+
+                        int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffRespLen));
+                        if (respLen > responseBuffer.Length) return 0;
+
+                        ref byte srcRef = ref Unsafe.Add(ref slotRef, CompiledInlineTier.FixedInlineRespOffset);
+                        ref byte dstRef = ref MemoryMarshal.GetReference(responseBuffer);
+                        nuint rTail = (nuint)(respLen - 32);
+                        Vector256<byte> v0 = Vector256.LoadUnsafe(ref srcRef);
+                        Vector256<byte> v1 = Vector256.LoadUnsafe(ref Unsafe.Add(ref srcRef, rTail));
+                        v0.StoreUnsafe(ref dstRef);
+                        v1.StoreUnsafe(ref Unsafe.Add(ref dstRef, rTail));
+
+                        Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<ushort>(ref qRef));
+                        Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref srcRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
+
+                        uint ttlPair = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffInlineTtlPair));
+                        if (elapsedMs >= 1000L && ttlPair != 0u)
+                        {
+                            uint ageSeconds = (uint)elapsedMs / 1000u;
+                            AgeSingleTtlFromSrcBranchless(ref srcRef, ref dstRef, (nuint)(ttlPair & 0xFFFFu), ageSeconds);
+                            nuint off1Ttl = (nuint)(ttlPair >> 16);
+                            if (off1Ttl != 0)
+                                AgeSingleTtlFromSrcBranchless(ref srcRef, ref dstRef, off1Ttl, ageSeconds);
+                        }
+
+                        Unsafe.SkipInit(out int stackMarker);
+                        nuint sp = (nuint)Unsafe.AsPointer(ref stackMarker);
+                        ulong stackPage = (ulong)sp >> 16;
+                        ref long hitSlot = ref Unsafe.AddByteOffset(
+                            ref MemoryMarshal.GetArrayDataReference(_hits.Slots),
+                            StripedCounterRegistry.SlotByteOffsetForStackPointer(sp));
+                        if (Unsafe.Add(ref hitSlot, 1) == (long)stackPage)
+                        {
+                            hitSlot++;
+                            if (gen2.HotSamplingActive != 0 && (hitSlot & 31L) == 0L)
+                                return FinishHitSampleSlow(gen2, idx, hitSlot, respLen);
+                            return respLen;
+                        }
+                        GC.KeepAlive(gen2);
+                        return FinishHitClaimSlow(stackPage, respLen);
+                    }
+                    if ((diff & Vector128.Create(unchecked((byte)~0x20))) == Vector128<byte>.Zero)
+                        return TryGetCachedZeroCopy(query, responseBuffer);
+                }
+                else if ((klf & CompiledInlineTier.KeyLenAndFlagsMask) == (expectedFast & CompiledInlineTier.KeyLenAndFlagsMask))
+                {
+                    return TryGetCachedZeroCopy(query, responseBuffer);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
     /// <summary>
@@ -1761,7 +2283,7 @@ public sealed class CachingDnsClient : IDnsClient
         }
 
         ref byte qnameRef = ref Unsafe.Add(ref qRef, DnsHeader.Size);
-        uint hash = DnsCacheSimd.HashQNameAndMeta(ref qnameRef, nameLen, qtypeClass, keyFlags, out Vector128<byte> qLo, out Vector128<byte> qHi);
+        uint hash = DnsCacheSimd.HashQuestionAndFlags(ref qnameRef, nameLen + 4, keyFlags);
 
         CacheSnapshot snap = _snapshot;
         if (snap.Overlay is not null)
@@ -1785,13 +2307,13 @@ public sealed class CachingDnsClient : IDnsClient
                     ushort klf = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffKeyLenAndFlags));
                     if ((klf & CompiledInlineTier.CanonicalInlineCheckMask) == expectedCanonical)
                     {
-                        int ttlMode = klf >> CompiledInlineTier.TtlModeShift;
-                        int respOff = ttlMode < 3
-                            ? CompiledInlineTier.HeaderSize + (ttlMode << 1)
+                        bool multiTtl = (klf & CompiledInlineTier.MultiTtlBit) != 0;
+                        int respOff = !multiTtl
+                            ? CompiledInlineTier.FixedInlineRespOffset
                             : CompiledInlineTier.HeaderSize + 2 + (Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize)) << 1);
-                        if (DnsCacheSimd.EqualsQuestionFolded(ref Unsafe.Add(ref slotRef, respOff + 12), ref qnameRef, nameLen, qtypeClass, qLo, qHi))
+                        if (DnsCacheSimd.EqualsQuestionFolded(ref Unsafe.Add(ref slotRef, respOff + 12), ref qnameRef, nameLen, qtypeClass))
                         {
-                            int served = ServeGen2InlineHitZeroCopy(ref slotRef, ttlMode, respOff, query, responseBuffer);
+                            int served = ServeGen2InlineHitZeroCopy(ref slotRef, multiTtl, respOff, query, responseBuffer);
                             if (served >= 0) return served;
                             return TryGetCachedFallback(query, responseBuffer);
                         }
@@ -1810,7 +2332,7 @@ public sealed class CachingDnsClient : IDnsClient
         if (snap.Gen3 is not null)
             return TryGetCachedFallback(query, responseBuffer);
 
-        if (DnsCacheSimd.HasEmbeddedZero(ref qnameRef, nameLen, qLo, qHi))
+        if (DnsCacheSimd.HasEmbeddedZero(ref qnameRef, nameLen))
             return TryGetCachedFallback(query, responseBuffer);
 
         return 0;
@@ -1819,7 +2341,7 @@ public sealed class CachingDnsClient : IDnsClient
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int ServeGen2InlineHitZeroCopy(
         ref byte slotRef,
-        int ttlMode,
+        bool multiTtl,
         int respOff,
         ReadOnlySpan<byte> query,
         Span<byte> responseBuffer)
@@ -1830,54 +2352,65 @@ public sealed class CachingDnsClient : IDnsClient
             return (state & CacheEntryState.Superseded) != 0u ? -2 : 0;
 
         long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffStoredAt));
-        long expiresAt = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs));
+        int ttlMs = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs));
         long now = Now;
-        if (now >= expiresAt)
-            return HandleExpiredGen2InlineCompact(ref slotRef, ttlMode, respOff, query, responseBuffer);
+        long elapsedMs = now - storedAt;
+        if (elapsedMs >= (long)ttlMs)
+            return HandleExpiredGen2InlineCompact(ref slotRef, multiTtl, respOff, query, responseBuffer);
 
         int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffRespLen));
         if (respLen > responseBuffer.Length) return 0;
 
+        ref byte srcRef = ref Unsafe.Add(ref slotRef, respOff);
         ref byte dstRef = ref MemoryMarshal.GetReference(responseBuffer);
-        DnsCacheSimd.CopyInlineResponse(ref Unsafe.Add(ref slotRef, respOff), ref dstRef, respLen);
+        DnsCacheSimd.CopyInlineResponse(ref srcRef, ref dstRef, respLen);
 
-        // Stamp query ID and RD bit.
+        // Stamp query ID and RD bit (read byte 2 from srcRef to avoid STLF hazard!).
         ref byte qRef = ref MemoryMarshal.GetReference(query);
         Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<ushort>(ref qRef));
-        Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref dstRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
+        Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref srcRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
 
-        // Age TTLs inline (unrolled for 1-TTL and 2-TTL common cases).
-        long elapsedMs = now - storedAt;
-        if (elapsedMs >= 1000L && ttlMode != 0)
+        // Age TTLs inline (elapsedMs < ttlMs <= int.MaxValue, so (uint)elapsedMs / 1000u cannot overflow!).
+        if (elapsedMs >= 1000L)
         {
-            uint ageSeconds = (uint)Math.Min(uint.MaxValue, (ulong)elapsedMs / 1000UL);
-            if (ttlMode == 1)
+            if (!multiTtl)
             {
-                uint off = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize));
-                if (off <= (uint)respLen - 4u) AgeSingleTtl(ref dstRef, off, ageSeconds);
-            }
-            else if (ttlMode == 2)
-            {
-                uint maxOff = (uint)respLen - 4u;
-                uint off0 = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize));
-                uint off1 = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize + 2));
-                if (off0 <= maxOff) AgeSingleTtl(ref dstRef, off0, ageSeconds);
-                if (off1 <= maxOff) AgeSingleTtl(ref dstRef, off1, ageSeconds);
+                uint ttlPair = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffInlineTtlPair));
+                if (ttlPair != 0u)
+                {
+                    uint ageSeconds = (uint)elapsedMs / 1000u;
+                    AgeSingleTtlFromSrcBranchless(ref srcRef, ref dstRef, (nuint)(ttlPair & 0xFFFFu), ageSeconds);
+                    nuint off1 = (nuint)(ttlPair >> 16);
+                    if (off1 != 0) AgeSingleTtlFromSrcBranchless(ref srcRef, ref dstRef, off1, ageSeconds);
+                }
             }
             else
             {
-                AgeGen2InlineMultiTtls(ref slotRef, responseBuffer[..respLen], ageSeconds);
+                AgeGen2InlineMultiTtls(ref slotRef, responseBuffer[..respLen], (uint)elapsedMs / 1000u);
             }
         }
 
         _hits.Increment();
+        DnsCacheOptions opts = _options;
+        if (((ulong)(uint)opts.KeepFreshCount | (ulong)opts.RefreshAgeSeconds | (state & CacheEntryState.OriginMask)) != 0UL)
+            HandlePostHitFeaturesSlow(ref slotRef, state, now, query);
+        return respLen;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void HandlePostHitFeaturesSlow(ref byte slotRef, uint state, long now, ReadOnlySpan<byte> query)
+    {
+        ref uint stateRef = ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffState));
+        long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffStoredAt));
         if (_options.KeepFreshCount > 0)
             CacheEntryState.RecordUse(ref stateRef, state);
         if ((state & CacheEntryState.OriginMask) != 0u && Metrics is { } m)
             RecordSavedIfEligible(ref stateRef, state, storedAt, Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffReplacedOffsetMs)), now, m);
         if (_options.RefreshAgeSeconds > 0)
+        {
+            long expiresAt = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs));
             TryTriggerRefreshAheadCompact(ref slotRef, storedAt, expiresAt, now, query);
-        return respLen;
+        }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1948,7 +2481,7 @@ public sealed class CachingDnsClient : IDnsClient
 
         ref byte qRef = ref MemoryMarshal.GetReference(query);
         Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<ushort>(ref qRef));
-        Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref dstRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
+        Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref srcRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
 
         long elapsedMs = now - storedAt;
         if (elapsedMs >= 1000L && ttlCount != 0)
@@ -1959,7 +2492,7 @@ public sealed class CachingDnsClient : IDnsClient
             for (int i = 0; i < ttlCount; i++)
             {
                 uint offset = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref ttlBaseRef, (nuint)(i << 1)));
-                if (offset <= maxOffset) AgeSingleTtl(ref dstRef, offset, ageSeconds);
+                if (offset <= maxOffset) AgeSingleTtlFromSrcBranchless(ref srcRef, ref dstRef, offset, ageSeconds);
             }
         }
 
@@ -1983,11 +2516,15 @@ public sealed class CachingDnsClient : IDnsClient
             nuint limit = (nuint)(nameLen - 16);
             while (off < limit)
             {
-                if (DnsCacheSimd.FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref queryQNameRef, off))) != Vector128.LoadUnsafe(ref Unsafe.Add(ref storedRef, off)))
+                Vector128<byte> qv = Vector128.LoadUnsafe(ref Unsafe.Add(ref queryQNameRef, off));
+                Vector128<byte> sv = Vector128.LoadUnsafe(ref Unsafe.Add(ref storedRef, off));
+                if (qv != sv && DnsCacheSimd.FoldAscii128(qv) != sv)
                     return false;
                 off += 16;
             }
-            return DnsCacheSimd.FoldAscii128(Vector128.LoadUnsafe(ref Unsafe.Add(ref queryQNameRef, limit))) == Vector128.LoadUnsafe(ref Unsafe.Add(ref storedRef, limit));
+            Vector128<byte> qTail = Vector128.LoadUnsafe(ref Unsafe.Add(ref queryQNameRef, limit));
+            Vector128<byte> sTail = Vector128.LoadUnsafe(ref Unsafe.Add(ref storedRef, limit));
+            return qTail == sTail || DnsCacheSimd.FoldAscii128(qTail) == sTail;
         }
         for (int i = 0; i < nameLen; i++)
         {
@@ -2062,7 +2599,7 @@ public sealed class CachingDnsClient : IDnsClient
     [MethodImpl(MethodImplOptions.NoInlining)]
     private int HandleExpiredGen2InlineCompact(
         ref byte slotRef,
-        int ttlMode,
+        bool multiTtl,
         int respOff,
         ReadOnlySpan<byte> query,
         Span<byte> responseBuffer)
@@ -2073,7 +2610,7 @@ public sealed class CachingDnsClient : IDnsClient
         uint state = Volatile.Read(ref Unsafe.As<byte, uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffState)));
         long storedAt = Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffStoredAt));
         long expiresAt = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs));
-        return HandleExpiredGen2Inline(ref slotRef, ttlMode, respOff, state, storedAt, expiresAt, Now, hash, key[..keyLen], query, responseBuffer, LookupMode.Normal, allowRefresh: true);
+        return HandleExpiredGen2Inline(ref slotRef, multiTtl, respOff, state, storedAt, expiresAt, Now, hash, key[..keyLen], query, responseBuffer, LookupMode.Normal, allowRefresh: true);
     }
 
     [SkipLocalsInit]
@@ -2147,7 +2684,7 @@ public sealed class CachingDnsClient : IDnsClient
         else ttl = Math.Max(ttl, _options.MinTtl);
         if (ttl == 0) return;
 
-        long now = Now;
+        long now = NowExact;
         if (Volatile.Read(ref _entryCount) >= _options.MaxEntries) Evict();
         else Cleanup(now);
 
@@ -2208,13 +2745,13 @@ public sealed class CachingDnsClient : IDnsClient
                 ushort klf = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffKeyLenAndFlags));
                 if ((klf & CompiledInlineTier.CanonicalInlineCheckMask) == expectedCanonical)
                 {
-                    int ttlMode = klf >> CompiledInlineTier.TtlModeShift;
-                    int respOff = ttlMode < 3
-                        ? CompiledInlineTier.HeaderSize + (ttlMode << 1)
+                    bool multiTtl = (klf & CompiledInlineTier.MultiTtlBit) != 0;
+                    int respOff = !multiTtl
+                        ? CompiledInlineTier.FixedInlineRespOffset
                         : CompiledInlineTier.HeaderSize + 2 + (Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize)) << 1);
                     if (MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref slotRef, respOff + 12), keyLen - 1).SequenceEqual(key[..(keyLen - 1)]))
                     {
-                        return ServeGen2InlineHit(ref slotRef, ttlMode, respOff, hash, key, query, responseBuffer, mode, allowRefresh);
+                        return ServeGen2InlineHit(ref slotRef, multiTtl, respOff, hash, key, query, responseBuffer, mode, allowRefresh);
                     }
                 }
                 else if ((klf & (CompiledInlineTier.OverflowBit | CompiledInlineTier.KeyLenMask)) == (CompiledInlineTier.OverflowBit | keyLen))
@@ -2230,7 +2767,7 @@ public sealed class CachingDnsClient : IDnsClient
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int ServeGen2InlineHit(
         ref byte slotRef,
-        int ttlMode,
+        bool multiTtl,
         int respOff,
         uint hash,
         ReadOnlySpan<byte> key,
@@ -2248,39 +2785,38 @@ public sealed class CachingDnsClient : IDnsClient
         long expiresAt = storedAt + (long)Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffTtlMs));
         long now = Now;
         if (now >= expiresAt)
-            return HandleExpiredGen2Inline(ref slotRef, ttlMode, respOff, state, storedAt, expiresAt, now, hash, key, query, responseBuffer, mode, allowRefresh);
+            return HandleExpiredGen2Inline(ref slotRef, multiTtl, respOff, state, storedAt, expiresAt, now, hash, key, query, responseBuffer, mode, allowRefresh);
 
         int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffRespLen));
         if (respLen > responseBuffer.Length) return 0;
 
+        ref byte srcRef = ref Unsafe.Add(ref slotRef, respOff);
         ref byte dstRef = ref MemoryMarshal.GetReference(responseBuffer);
-        DnsCacheSimd.CopyInlineResponse(ref Unsafe.Add(ref slotRef, respOff), ref dstRef, respLen);
+        DnsCacheSimd.CopyInlineResponse(ref srcRef, ref dstRef, respLen);
 
         // Stamp query ID and RD bit.
         ref byte qRef = ref MemoryMarshal.GetReference(query);
         Unsafe.WriteUnaligned(ref dstRef, Unsafe.ReadUnaligned<ushort>(ref qRef));
-        Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref dstRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
+        Unsafe.Add(ref dstRef, 2) = (byte)((Unsafe.Add(ref srcRef, 2) & 0xFE) | (Unsafe.Add(ref qRef, 2) & 0x01));
 
-        // Age TTLs inline (unrolled for 1-TTL and 2-TTL common cases!).
+        // Age TTLs inline.
         long elapsedMs = now - storedAt;
-        if (elapsedMs >= 1000L && ttlMode != 0)
+        if (elapsedMs >= 1000L)
         {
-            uint ageSeconds = (uint)Math.Min(uint.MaxValue, (ulong)elapsedMs / 1000UL);
-            if (ttlMode == 1)
+            if (!multiTtl)
             {
-                uint off = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize));
-                if (off <= (uint)respLen - 4u) AgeSingleTtl(ref dstRef, off, ageSeconds);
-            }
-            else if (ttlMode == 2)
-            {
-                uint maxOff = (uint)respLen - 4u;
-                uint off0 = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize));
-                uint off1 = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize + 2));
-                if (off0 <= maxOff) AgeSingleTtl(ref dstRef, off0, ageSeconds);
-                if (off1 <= maxOff) AgeSingleTtl(ref dstRef, off1, ageSeconds);
+                uint ttlPair = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffInlineTtlPair));
+                if (ttlPair != 0u)
+                {
+                    uint ageSeconds = (uint)Math.Min(uint.MaxValue, (ulong)elapsedMs / 1000UL);
+                    AgeSingleTtlFromSrcBranchless(ref srcRef, ref dstRef, (nuint)(ttlPair & 0xFFFFu), ageSeconds);
+                    nuint off1 = (nuint)(ttlPair >> 16);
+                    if (off1 != 0) AgeSingleTtlFromSrcBranchless(ref srcRef, ref dstRef, off1, ageSeconds);
+                }
             }
             else
             {
+                uint ageSeconds = (uint)Math.Min(uint.MaxValue, (ulong)elapsedMs / 1000UL);
                 int ttlCount = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize));
                 ReadOnlySpan<ushort> ttls = MemoryMarshal.Cast<byte, ushort>(
                     MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize + 2), ttlCount << 1));
@@ -2340,7 +2876,7 @@ public sealed class CachingDnsClient : IDnsClient
     [MethodImpl(MethodImplOptions.NoInlining)]
     private int HandleExpiredGen2Inline(
         ref byte slotRef,
-        int ttlMode,
+        bool multiTtl,
         int respOff,
         uint state,
         long storedAt,
@@ -2359,13 +2895,21 @@ public sealed class CachingDnsClient : IDnsClient
         int repOff = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffReplacedOffsetMs));
         int respLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffRespLen));
         ReadOnlySpan<byte> storedResp = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref slotRef, respOff), respLen);
-        ReadOnlySpan<ushort> ttls = ttlMode == 0
-            ? default
-            : ttlMode < 3
-                ? MemoryMarshal.Cast<byte, ushort>(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize), ttlMode << 1))
-                : MemoryMarshal.Cast<byte, ushort>(MemoryMarshal.CreateReadOnlySpan(
-                    ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize + 2),
-                    Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize)) << 1));
+        ReadOnlySpan<ushort> ttls;
+        if (!multiTtl)
+        {
+            uint ttlPair = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffInlineTtlPair));
+            int ttlCount = ttlPair == 0u ? 0 : (ttlPair >> 16) == 0u ? 1 : 2;
+            ttls = ttlCount == 0
+                ? default
+                : MemoryMarshal.Cast<byte, ushort>(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref slotRef, CompiledInlineTier.OffInlineTtlPair), ttlCount << 1));
+        }
+        else
+        {
+            ttls = MemoryMarshal.Cast<byte, ushort>(MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize + 2),
+                Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref slotRef, CompiledInlineTier.HeaderSize)) << 1));
+        }
 
         return ServeCommonEntry(ref stateRef, ref nextRefreshRef, state, storedAt, ttlMs, repOff, storedResp, ttls, hash, key, query, responseBuffer, mode, allowRefresh);
     }
@@ -2392,9 +2936,9 @@ public sealed class CachingDnsClient : IDnsClient
         ActiveOverlay ov = snap.Overlay!;
         if (ov.Gen1 is { } g1)
         {
-            // Track read probes over Gen 1 to trigger background batch-compilation once writes settle.
-            int probes = ++g1.ReadHits;
-            if ((probes & 2047) == 0)
+            // Thread-local read probe counter triggers background batch-compilation once writes settle,
+            // with zero shared-cache-line writes across concurrent reader threads!
+            if ((++t_overlayProbeCounter & 2047u) == 0u)
                 TryScheduleBackgroundCompile(g1);
 
             int eIdx = g1.TryFind(hash, key);
@@ -2731,7 +3275,7 @@ public sealed class CachingDnsClient : IDnsClient
 
     private void UnlockNextRefreshAfterFailure(uint hash, ReadOnlySpan<byte> key, long expectedStoredAt)
     {
-        long retryAt = Now + RefreshRetryMilliseconds;
+        long retryAt = NowExact + RefreshRetryMilliseconds;
         lock (_writeLock)
         {
             CacheSnapshot snap = _snapshot;
@@ -2836,7 +3380,7 @@ public sealed class CachingDnsClient : IDnsClient
         else ttl = Math.Max(ttl, _options.MinTtl);
         if (ttl == 0) return false;
 
-        long now = Now;
+        long now = NowExact;
         if (Volatile.Read(ref _entryCount) >= _options.MaxEntries) Evict();
         else Cleanup(now);
 
@@ -2870,7 +3414,7 @@ public sealed class CachingDnsClient : IDnsClient
         int top = _options.KeepFreshCount;
         int totalEntries = Volatile.Read(ref _entryCount);
         if (top <= 0 || totalEntries == 0 || _lifetime.IsCancellationRequested) return 0;
-        long now = Now;
+        long now = NowExact;
 
         CacheSnapshot snap = _snapshot;
 
@@ -3096,7 +3640,7 @@ public sealed class CachingDnsClient : IDnsClient
     }
 
     /// <summary>Removes the entries past their grace period now. A periodic removal also runs as responses are stored.</summary>
-    public void RemoveExpired() => RemovePastRetention(Now);
+    public void RemoveExpired() => RemovePastRetention(NowExact);
 
     /// <summary>
     /// Applies the limits of <see cref="Options"/> now, for a limit that became lower. Without this call a lower limit
@@ -3108,7 +3652,7 @@ public sealed class CachingDnsClient : IDnsClient
         if (Interlocked.Exchange(ref _evicting, 1) != 0) return false;
         try
         {
-            long now = Now;
+            long now = NowExact;
             long retention = RetentionMilliseconds;
             int limit = Math.Max(1, _options.MaxEntries);
             DnsTrafficMetrics? metrics = Metrics;
@@ -3121,7 +3665,7 @@ public sealed class CachingDnsClient : IDnsClient
                     now, retention, filterPastRetention: true, maxLimit: limit, metrics, countMetrics: true);
                 _structuralEpoch++;
                 _deleteVersion++;
-                _snapshot = liveCount == 0 ? CacheSnapshot.Empty : new CacheSnapshot(newGen2, null, newGen3);
+                PublishSnapshotUnderLock(liveCount == 0 ? CacheSnapshot.Empty : new CacheSnapshot(newGen2, null, newGen3));
                 Volatile.Write(ref _entryCount, liveCount);
             }
             return true;
@@ -3171,6 +3715,7 @@ public sealed class CachingDnsClient : IDnsClient
                 Interlocked.Add(ref _entryCount, -removed);
                 if (metrics is not null)
                     for (int i = 0; i < removed; i++) metrics.CountExpired();
+                RefreshFastGen2UnderLock(_snapshot);
                 CompactIfMostlyDeadUnderLock();
             }
         }
@@ -3245,7 +3790,7 @@ public sealed class CachingDnsClient : IDnsClient
         if (Interlocked.Exchange(ref _evicting, 1) != 0) return;
         try
         {
-            long now = Now;
+            long now = NowExact;
             long retention = RetentionMilliseconds;
             int target = Math.Max(0, _options.MaxEntries - Math.Max(1, _options.MaxEntries / 10));
             DnsTrafficMetrics? metrics = Metrics;
@@ -3258,7 +3803,7 @@ public sealed class CachingDnsClient : IDnsClient
                     now, retention, filterPastRetention: true, maxLimit: target, metrics, countMetrics: true);
                 _structuralEpoch++;
                 _deleteVersion++;
-                _snapshot = liveCount == 0 ? CacheSnapshot.Empty : new CacheSnapshot(newGen2, null, newGen3);
+                PublishSnapshotUnderLock(liveCount == 0 ? CacheSnapshot.Empty : new CacheSnapshot(newGen2, null, newGen3));
                 Volatile.Write(ref _entryCount, liveCount);
             }
         }

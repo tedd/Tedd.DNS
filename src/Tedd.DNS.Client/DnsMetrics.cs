@@ -196,6 +196,13 @@ public enum CacheRefreshReason : byte
     Grace = 3,
 }
 
+/// <summary>Cctor-free TLS tick counter for <see cref="DnsTrafficMetrics.SampleLookup"/>.</summary>
+internal static class DnsMetricsTls
+{
+    [ThreadStatic]
+    internal static int LookupTick;
+}
+
 /// <summary>
 /// Counters and latencies of the DNS traffic of a server, which the answer caches and the upstream clients fill. A
 /// sampler calls <see cref="TakeInterval"/> at a fixed interval to keep a history.
@@ -205,8 +212,6 @@ public sealed class DnsTrafficMetrics
     /// <summary>One in this many cache lookups is timed: two clock reads cost more than a part of the lookup itself.</summary>
     public const int LookupSampleRate = 8;
 
-    [ThreadStatic] private static int t_lookupTick;
-
     private sealed class ServerState
     {
         public LatencyRecorder Latency = new();
@@ -215,15 +220,15 @@ public sealed class DnsTrafficMetrics
 
     private LatencyRecorder _upstream = new(), _lookup = new();
     private long _upstreamFailures, _staleAnswers, _inserted, _replaced, _expired, _evicted;
-    // Each cache lookup counts: one exclusive padded slot per thread (monotonic cumulative read -> delta on TakeInterval).
-    private readonly StripedCounter _lookups = new(), _hits = new();
+    // Lookups and hits share one exclusive 128B-padded slot per thread (one TLS read, one cache line!).
+    private readonly StripedCounterPair _lookupAndHits = new();
     private long _lastLookups, _lastHits;
     private readonly long[] _refreshes = new long[4], _saved = new long[4];
     private readonly ConcurrentDictionary<string, ServerState> _servers = new(StringComparer.Ordinal);
 
     /// <summary>True for the lookups that are timed (one in <see cref="LookupSampleRate"/> on each thread).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool SampleLookup() => (++t_lookupTick & (LookupSampleRate - 1)) == 0;
+    public static bool SampleLookup() => (++DnsMetricsTls.LookupTick & (LookupSampleRate - 1)) == 0;
 
     public void RecordUpstream(long startTimestamp, bool failed)
     {
@@ -240,11 +245,8 @@ public sealed class DnsTrafficMetrics
     }
 
     public void RecordLookupTime(long startTimestamp) => Volatile.Read(ref _lookup).RecordSince(startTimestamp);
-    public void CountLookup(bool hit)
-    {
-        _lookups.Increment();
-        if (hit) _hits.Increment();
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void CountLookup(bool hit) => _lookupAndHits.IncrementLookupAndOptionalHit(hit);
 
     public void CountStaleAnswer() => Interlocked.Increment(ref _staleAnswers);
     public void CountStore(bool newKey) => Interlocked.Increment(ref newKey ? ref _inserted : ref _replaced);
@@ -264,9 +266,8 @@ public sealed class DnsTrafficMetrics
         LatencyRecorder upstream = Interlocked.Exchange(ref _upstream, new LatencyRecorder());
         LatencyRecorder lookup = Interlocked.Exchange(ref _lookup, new LatencyRecorder());
         UpstreamServerSnapshot[] servers = TakeServerSnapshots();
-        long totalLookups = _lookups.Read();
+        (long totalLookups, long totalHits) = _lookupAndHits.ReadBoth();
         long prevLookups = Interlocked.Exchange(ref _lastLookups, totalLookups);
-        long totalHits = _hits.Read();
         long prevHits = Interlocked.Exchange(ref _lastHits, totalHits);
         return new DnsTrafficInterval(upstream.ToSnapshot(), lookup.ToSnapshot(),
             Interlocked.Exchange(ref _upstreamFailures, 0), Math.Max(0, totalLookups - prevLookups), Math.Max(0, totalHits - prevHits),
