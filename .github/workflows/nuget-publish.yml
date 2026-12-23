@@ -83,7 +83,8 @@ jobs:
         env:
           TEDD_DNS_TEST_ROOT: ${{ runner.temp }}/dns-release/test-data
         run: |
-          dotnet test Tedd.DNS.slnx --configuration Release --no-build --artifacts-path "$env:RUNNER_TEMP/dns-release/artifacts" --results-directory "$env:RUNNER_TEMP/dns-release/results" --logger "console;verbosity=minimal" --logger trx
+          # One test project at a time: together they load the runner so much that tests with a time limit fail.
+          dotnet test Tedd.DNS.slnx -m:1 --configuration Release --no-build --artifacts-path "$env:RUNNER_TEMP/dns-release/artifacts" --results-directory "$env:RUNNER_TEMP/dns-release/results" --logger "console;verbosity=minimal" --logger trx
           if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
       - uses: actions/upload-artifact@v7
         if: failure()
