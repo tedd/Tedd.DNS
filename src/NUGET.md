@@ -122,6 +122,14 @@ await using var server = new DnsServer(handler, DnsListenEndpoint.Loopback(5335)
 server.Start();
 ```
 
+A handler that returns `null` sends no response. A request that is not a well-formed DNS message gets the response
+FORMERR. To change that, set `OnMalformedRequest`, or override `HandleMalformedAsync` in a class that derives from
+`DnsMessageHandler`. The return value is the response length, and 0 sends no response:
+
+```csharp
+var quiet = new DelegateDnsHandler(Answer) { OnMalformedRequest = (context, request, response) => 0 };
+```
+
 For the highest volume, implement `IDnsRequestHandler`. It gets the request and the response as `Memory<byte>`, and a
 forwarder then needs no copy:
 

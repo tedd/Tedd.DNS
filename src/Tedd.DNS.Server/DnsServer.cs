@@ -81,7 +81,7 @@ public abstract class DnsMessageHandler : IDnsRequestHandler
     public async ValueTask<int> HandleAsync(DnsRequestContext context, Memory<byte> request, Memory<byte> response, CancellationToken cancellationToken)
     {
         if (!DnsMessage.TryParse(request.Span, out DnsMessage? message))
-            return DnsResponses.WriteEmpty(request.Span, response.Span, DnsResponseCode.FormatError);
+            return await HandleMalformedAsync(context, request, response, cancellationToken).ConfigureAwait(false);
         DnsMessage? reply = await HandleAsync(context, message, cancellationToken).ConfigureAwait(false);
         // Write() drops records that do not fit the buffer and sets the TC bit.
         return reply is null ? 0 : reply.Write(response.Span);
@@ -90,6 +90,19 @@ public abstract class DnsMessageHandler : IDnsRequestHandler
     /// <summary>Handles one request.</summary>
     /// <returns>The response, or null to send no response. <see cref="DnsMessage.CreateResponse"/> makes a skeleton.</returns>
     protected abstract ValueTask<DnsMessage?> HandleAsync(DnsRequestContext context, DnsMessage request, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Handles a request that is not a well-formed DNS message. The default writes a FORMERR response. Override this method
+    /// to write a different response, or to send none.
+    /// </summary>
+    /// <remarks>
+    /// The server drops a message that is shorter than a DNS header or has the QR bit set. Such a message does not arrive here.
+    /// </remarks>
+    /// <param name="request">The request as received. At least the header is complete.</param>
+    /// <param name="response">The destination for the response.</param>
+    /// <returns>The response length, or 0 to send no response.</returns>
+    protected virtual ValueTask<int> HandleMalformedAsync(DnsRequestContext context, Memory<byte> request, Memory<byte> response, CancellationToken cancellationToken)
+        => ValueTask.FromResult(DnsResponses.WriteEmpty(request.Span, response.Span, DnsResponseCode.FormatError));
 }
 
 /// <summary>A handler from a delegate.</summary>
@@ -105,6 +118,17 @@ public sealed class DelegateDnsHandler : DnsMessageHandler
         ArgumentNullException.ThrowIfNull(handler);
         _handler = (_, request, _) => ValueTask.FromResult(handler(request));
     }
+
+    /// <summary>
+    /// Called with the context, the request, and the response buffer for a request that is not a well-formed DNS message.
+    /// Returns the response length, or 0 to send no response. Without it, the response is FORMERR.
+    /// </summary>
+    public Func<DnsRequestContext, Memory<byte>, Memory<byte>, int>? OnMalformedRequest { get; init; }
+
+    protected override ValueTask<int> HandleMalformedAsync(DnsRequestContext context, Memory<byte> request, Memory<byte> response, CancellationToken cancellationToken)
+        => OnMalformedRequest is { } handler
+            ? ValueTask.FromResult(handler(context, request, response))
+            : base.HandleMalformedAsync(context, request, response, cancellationToken);
 
     protected override ValueTask<DnsMessage?> HandleAsync(DnsRequestContext context, DnsMessage request, CancellationToken cancellationToken)
         => _handler(context, request, cancellationToken);

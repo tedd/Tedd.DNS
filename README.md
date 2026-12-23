@@ -135,6 +135,14 @@ await using var server = new DnsServer(handler, DnsListenEndpoint.Loopback(5335)
 server.Start();
 ```
 
+A handler that returns `null` sends no response. A request that is not a well-formed DNS message gets the response
+FORMERR. To change that, set `OnMalformedRequest`, or override `HandleMalformedAsync` in a class that derives from
+`DnsMessageHandler`. The return value is the response length, and 0 sends no response:
+
+```csharp
+var quiet = new DelegateDnsHandler(Answer) { OnMalformedRequest = (context, request, response) => 0 };
+```
+
 For the highest volume, implement `IDnsRequestHandler`. It gets the request and the response as `Memory<byte>`, so a
 forwarder needs no copy:
 
@@ -356,7 +364,7 @@ The tests write their data below `TEDD_DNS_TEST_ROOT`, or below the temporary fo
 
 ## Status and limits
 
-The current version is 0.5.3.
+The current version is 0.5.4.
 
 - The target framework is .NET 10.
 - DNSSEC validation supports the RSA and ECDSA algorithms. Ed25519 and Ed448 are not supported.
