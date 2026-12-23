@@ -18,6 +18,7 @@ namespace Tedd.DNS.ModularServer.Tests;
 /// </para>
 /// </summary>
 [TestClass]
+[DoNotParallelize] // Loads each processor: tests with a time limit fail beside it.
 public sealed class InMemoryStressHarnessTests
 {
     public TestContext TestContext { get; set; } = null!;

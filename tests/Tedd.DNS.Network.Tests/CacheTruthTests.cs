@@ -12,6 +12,7 @@ namespace Tedd.DNS.Network.Tests;
 /// multi-tier, dynamic mutation, and linearizability tests for <see cref="CachingDnsClient"/>.
 /// </summary>
 [TestClass]
+[DoNotParallelize] // Compares cache states that change with the clock.
 public sealed class CacheTruthTests
 {
     public TestContext TestContext { get; set; } = null!;
